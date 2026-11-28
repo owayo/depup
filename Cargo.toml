@@ -1,6 +1,6 @@
 [package]
 name = "depup"
-version = "26.11.107"
+version = "26.11.108"
 edition = "2024"
 rust-version = "1.99"
 authors = ["owayo"]
