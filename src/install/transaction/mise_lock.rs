@@ -168,6 +168,9 @@ fn identity_fields(entry: &Entry) -> toml::Value {
     let mut value = entry.resolution.as_table().unwrap().clone();
     value.remove("version");
     value.remove("specifiers");
+    // mise can discover an unsupported target during install, even for an
+    // unchanged version. Keep it in the snapshot checked after lock repair.
+    value.remove("unsupported_platforms");
     if value
         .get("options")
         .and_then(toml::Value::as_table)
@@ -293,11 +296,17 @@ impl Preservation {
                             .map_err(|_| "Mise config is not UTF-8")?,
                     )
                     .map_err(|_| "Cannot parse mise config for lock context")?;
-                    if config
-                        .get("tools")
-                        .and_then(|tools| tools.get(&entry.tool))
-                        .is_some()
-                    {
+                    let declares_tool = |scope: &toml::Value| {
+                        scope
+                            .get("tools")
+                            .and_then(|tools| tools.get(&entry.tool))
+                            .is_some()
+                    };
+                    let task_declares_tool = config
+                        .get("tasks")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|tasks| tasks.values().any(declares_tool));
+                    if declares_tool(&config) || task_declares_tool {
                         execution_contexts.insert(ExecutionContext {
                             directory: context.directory.clone(),
                             environment: context.environment.clone(),

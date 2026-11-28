@@ -144,6 +144,14 @@ fn matching_prefers_the_exact_entry_then_the_same_specifiers_then_the_only_candi
         matching(&old, &after).unwrap().resolution,
         after[1].resolution
     );
+    let annotated = entries(concat!(
+        "[[tools.node]]\nversion = \"1.0.0\"\nbackend = \"core:node\"\nspecifiers = [\"^1\"]\n",
+        "unsupported_platforms = [\"windows-arm64\"]\n",
+    ));
+    assert_eq!(
+        matching(&old, &annotated).unwrap().resolution,
+        annotated[0].resolution
+    );
     // 版が変わっても、specifiers が同じものを選ぶ
     let after = entries(concat!(
         "[[tools.node]]\nversion = \"2.0.0\"\nbackend = \"core:node\"\nspecifiers = [\"^2\"]\n",

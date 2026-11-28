@@ -1038,6 +1038,46 @@ fn mise_platform_preservation_skips_complete_new_and_empty_locks() {
 }
 
 #[test]
+fn mise_install_preserves_tools_declared_only_by_a_task() {
+    for (task, declared) in [
+        ("tools.node = \"1.0.0\"", true),
+        ("description = \"node\"", false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let manifest = directory.join("mise.toml");
+        let lock = directory.join("mise.lock");
+        let before = format!(
+            "[tools]\npython = \"1.0.0\"\n[tasks.build]\n{task}\nrun = \"node --version\"\n"
+        );
+        let mut result = result();
+        update(&mut result, &manifest, Language::Mise, &before, "python");
+        let locked = platform_lock("1.0.0", &["linux-x64", "windows-x64"]);
+        fs::write(&lock, &locked).unwrap();
+        let plan = plan(vec![job(
+            directory,
+            Language::Mise,
+            std::slice::from_ref(&manifest),
+        )]);
+        let mut tx = InstallTransactions::begin(&plan, &result, directory);
+        let mut calls = 0;
+        tx.execute(|command| {
+            calls += 1;
+            success(command)
+        });
+        assert_eq!(calls, usize::from(declared));
+        assert_eq!(tx.rollback().has_failures(), !declared);
+        assert_eq!(fs::read_to_string(&lock).unwrap(), locked);
+        let version = if declared { "2.0.0" } else { "1.0.0" };
+        assert!(
+            fs::read_to_string(&manifest)
+                .unwrap()
+                .contains(&format!("python = \"{version}\""))
+        );
+    }
+}
+
+#[test]
 fn mise_install_rejects_lock_format_changes_before_platform_repair() {
     for old_format in [Some(2), None] {
         let temp = tempfile::tempdir().unwrap();
