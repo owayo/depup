@@ -16,6 +16,7 @@ pub(crate) struct PackageManagerSync {
     pub to: String,
     pub source_index: usize,
     pub journal: Option<ManifestJournal>,
+    pub pnpm_baseline: Option<crate::node_lock::PinBaseline>,
 }
 
 pub(super) struct SyncContext<'a> {
@@ -32,17 +33,13 @@ pub(super) struct PendingSync {
     written: Vec<u8>,
 }
 
-fn manager_name(tool: &str) -> Option<&'static str> {
+pub(crate) fn mise_package_manager(tool: &str) -> Option<&'static str> {
     match tool.split_once('[').map_or(tool, |(name, _)| name) {
         "npm" | "aqua:npm/cli" | "npm:npm" => Some("npm"),
         "pnpm" | "aqua:pnpm/pnpm" | "npm:pnpm" => Some("pnpm"),
         "yarn" | "aqua:yarnpkg/berry" | "npm:@yarnpkg/cli-dist" | "npm:yarn" => Some("yarn"),
         _ => None,
     }
-}
-
-pub(crate) fn is_mise_package_manager(tool: &str) -> bool {
-    manager_name(tool).is_some()
 }
 
 pub(crate) fn capture_package_manager_pins<'a>(
@@ -92,7 +89,7 @@ fn competing_declarations(project: &Path, manager: &str) -> Result<bool, String>
             }
         };
         count += count_mise_tool_declarations(split_utf8_bom(&content).1, |tool| {
-            manager_name(tool) == Some(manager)
+            mise_package_manager(tool) == Some(manager)
         })
         .map_err(|error| format!("cannot parse {}: {error}", crate::user_path::display(&path)))?;
         if count > 1 {
@@ -129,7 +126,7 @@ impl SyncContext<'_> {
             };
             Some((
                 index,
-                manager_name(&dependency.name)?,
+                mise_package_manager(&dependency.name)?,
                 dependency,
                 new_version,
             ))
@@ -218,6 +215,7 @@ impl SyncContext<'_> {
             to,
             source_index: index,
             journal: None,
+            pnpm_baseline: None,
         };
         Ok(Some(PendingSync {
             report,

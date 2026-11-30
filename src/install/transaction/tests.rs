@@ -245,6 +245,32 @@ fn success(command: &PreparedInstall) -> InstallResult {
 }
 
 #[test]
+fn pnpm_pin_baseline_rejects_lock_changes_before_and_after_preparing_the_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path();
+    let lock = directory.join("pnpm-lock.yaml");
+    let mut result = result();
+    node(&mut result, directory);
+    fs::write(&lock, "initial lock").unwrap();
+    let plan = plan(vec![job(
+        directory,
+        Language::Node,
+        &[directory.join("package.json")],
+    )]);
+    let baseline = crate::node_lock::PinBaseline {
+        directory: directory.into(),
+        snapshot: Ok(Some((b"initial lock".to_vec(), Default::default()))),
+    };
+    let tx = InstallTransactions::begin(&plan, &result, directory);
+    assert!(tx.checked_pin_baseline(&baseline).unwrap().is_some());
+    fs::write(&lock, "edited lock").unwrap();
+    assert!(tx.checked_pin_baseline(&baseline).is_err());
+    let tx = InstallTransactions::begin(&plan, &result, directory);
+    assert!(tx.checked_pin_baseline(&baseline).is_err());
+    assert_eq!(fs::read_to_string(lock).unwrap(), "edited lock");
+}
+
+#[test]
 fn mise_package_manager_and_node_dependency_writes_share_recovery() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path();

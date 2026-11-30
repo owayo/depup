@@ -57,6 +57,12 @@ esac
     }
 
     fn command_for(&self, tool: &str) -> Command {
+        let mut command = self.mise_command();
+        command.args(["--only", tool]);
+        command
+    }
+
+    fn mise_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_depup"));
         command
             .env_clear()
@@ -75,7 +81,7 @@ esac
                 self.config.join("mise/config.toml"),
             )
             .current_dir(&self.project)
-            .args(["--mise", "--only", tool, "--no-osv", "--verbose"]);
+            .args(["--mise", "--no-osv", "--verbose"]);
         command
     }
 
@@ -214,6 +220,58 @@ fn mise_package_manager_is_synchronized_before_install() {
         fs::read_to_string(project.project.join("during-install.json")).unwrap(),
         expected
     );
+}
+
+#[test]
+fn pnpm_boot_lock_updates_inside_the_install_transaction() {
+    for refresh in [false, true] {
+        let project = MiseProject::new();
+        project.stub_package_manager_versions();
+        fs::write(
+            project.project.join("mise.toml"),
+            "[tools]\npnpm = '12.15.0'\n",
+        )
+        .unwrap();
+        fs::write(
+            project.project.join("package.json"),
+            r#"{"name":"demo","packageManager":"pnpm@12.15.0","dependencies":{}}"#,
+        )
+        .unwrap();
+        let lock = project.project.join("pnpm-lock.yaml");
+        fs::write(&lock, "old pin").unwrap();
+        support::write_script(
+            &project.bin.join("pnpm"),
+            r#"#!/bin/sh
+if grep -q 'pnpm@12.18.0' package.json && [ "$(cat pnpm-lock.yaml)" = 'old pin' ]; then
+    printf '%s' "$1" > first-command
+    printf 'new pin' > pnpm-lock.yaml
+fi
+case "$1" in
+    config) printf null ;;
+    list) printf '[{"path":"%s","name":"demo"}]' "$PWD" ;;
+    --version) printf '12.18.0' ;;
+    update|install) exit 0 ;;
+    *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
+        let mut command = project.mise_command();
+        command.args([
+            "--node",
+            "--install",
+            "--include-pinned",
+            "--no-age",
+            "--json",
+        ]);
+        if refresh {
+            command.arg("--refresh-lock");
+        }
+        project.run(&mut command);
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "new pin");
+        let first = fs::read_to_string(project.project.join("first-command")).unwrap();
+        assert_eq!(first, if refresh { "update" } else { "--version" });
+    }
 }
 
 #[test]

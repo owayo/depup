@@ -2,7 +2,7 @@
 
 use super::{OrchestratorError, tauri_project_directory};
 use crate::cargo_scope::{CargoMembership, CargoRoot};
-use crate::domain::{Language, ManifestUpdateResult, UpdateSummary};
+use crate::domain::{Language, ManifestUpdateResult, UpdateResult, UpdateSummary};
 use crate::manifest::ManifestInfo;
 use crate::node_lock::NodeLockAuditResult;
 use crate::node_scope::{node_resolution_directory, node_scopes};
@@ -13,6 +13,50 @@ use indicatif::ProgressBar;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// pnpm 12 は固定版を変えた直後の list でも lock を書き換える。
+/// 同じ lock を使う Node の監査対象がある場合に、固定版を書き換える前のグラフを取っておく。
+pub(super) async fn pin_baselines(
+    summary: &UpdateSummary,
+    manifests: &[ManifestInfo],
+    pins: &BTreeMap<PathBuf, String>,
+    skip: &BTreeSet<PathBuf>,
+) -> BTreeMap<PathBuf, crate::node_lock::PinBaseline> {
+    let mut baselines = BTreeMap::new();
+    for manifest in summary.by_language(Language::Mise) {
+        let updates_pnpm = manifest.results.iter().any(|result| match result {
+            UpdateResult::Update { dependency, .. } => {
+                crate::manifest::mise_package_manager(&dependency.name) == Some("pnpm")
+            }
+            _ => false,
+        });
+        if !updates_pnpm || skip.contains(&manifest.path) {
+            continue;
+        }
+        let Some(project) = manifests
+            .iter()
+            .find(|info| info.path == manifest.path)
+            .and_then(|info| info.mise_project.as_ref())
+        else {
+            continue;
+        };
+        if !pins
+            .get(project)
+            .is_some_and(|pin| pin.starts_with("pnpm@"))
+        {
+            continue;
+        }
+        let directory = node_resolution_directory(&project.join("package.json"));
+        if summary
+            .by_language(Language::Node)
+            .any(|node| node_resolution_directory(&node.path) == directory)
+        {
+            let baseline = crate::node_lock::PinBaseline::read(directory).await;
+            baselines.insert(manifest.path.clone(), baseline);
+        }
+    }
+    baselines
+}
 
 pub(super) struct ScopeContext<'a> {
     pub manifests: &'a [ManifestInfo],

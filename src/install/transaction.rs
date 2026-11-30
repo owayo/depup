@@ -982,6 +982,18 @@ impl InstallTransactions {
         Ok(())
     }
 
+    pub(super) fn checked_pin_baseline<'a>(
+        &self,
+        baseline: &'a crate::node_lock::PinBaseline,
+    ) -> Result<Option<&'a (Vec<u8>, crate::node_lock::LockSnapshot)>, String> {
+        let snapshot = baseline.snapshot.as_ref().map_err(Clone::clone)?.as_ref();
+        self.check_lock(
+            &baseline.directory.join("pnpm-lock.yaml"),
+            snapshot.map(|(bytes, _)| bytes.as_slice()),
+        )?;
+        Ok(snapshot)
+    }
+
     pub(super) fn check_lock(&self, path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
         let key = resolved_path(path).map_err(|error| error.to_string())?;
         let record = self

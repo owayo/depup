@@ -14,6 +14,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallScope {
     Full,
+    /// pnpm 本体だけを同期するときは、プロジェクトの依存を再解決せず boot の固定版を反映する。
+    PnpmVersion,
     /// 明示的な lock の再解決。pnpm と Cargo だけが対応する。
     Refresh,
     /// 計画側がすでに確定したルートで、Cargo の全体更新を行う。
@@ -313,6 +315,9 @@ impl SystemPackageManager {
     ) -> Result<Vec<String>, String> {
         let mut args = self.get_install_command_args_for_policy(pm, policy);
         match (pm, scope) {
+            ("pnpm", InstallScope::PnpmVersion) => {
+                return Ok(vec!["pnpm".into(), "--version".into()]);
+            }
             ("cargo", InstallScope::Refresh) => {}
             ("pnpm", InstallScope::Refresh) => {
                 args = vec![

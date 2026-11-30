@@ -356,7 +356,25 @@ async fn run_with(
             continue;
         }
         progress.spinner(&format!("Reading {} lock refresh baseline", job.language));
-        match verifier.snapshot(job).await {
+        let baseline = if job.language == Language::Node
+            && let Some(pin) = result.pnpm_pin_baseline(&job.directory)
+        {
+            tx.checked_pin_baseline(pin)
+                .and_then(|snapshot| match snapshot {
+                    Some((bytes, node)) => Ok(Snapshot {
+                        bytes: Some(bytes.clone()),
+                        packages: crate::node_lock::osv_packages(node)?,
+                        protected: node.protected.clone(),
+                        node_direct: node.direct.clone(),
+                        node_direct_edges: node.direct_edges.clone(),
+                        ..Default::default()
+                    }),
+                    None => Ok(Snapshot::default()),
+                })
+        } else {
+            verifier.snapshot(job).await
+        };
+        match baseline {
             Ok(snapshot) => {
                 let checked = tx.check_lock(&lock_path(job), snapshot.bytes.as_deref());
                 if let Err(error) = checked {

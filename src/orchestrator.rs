@@ -113,6 +113,15 @@ pub struct OrchestratorResult {
 }
 
 impl OrchestratorResult {
+    pub(crate) fn pnpm_pin_baseline(
+        &self,
+        directory: &Path,
+    ) -> Option<&crate::node_lock::PinBaseline> {
+        self.package_manager_syncs()
+            .filter_map(|sync| sync.pnpm_baseline.as_ref())
+            .find(|baseline| baseline.directory == directory)
+    }
+
     pub(crate) fn package_manager_syncs(
         &self,
     ) -> impl Iterator<Item = &crate::manifest::PackageManagerSync> {
@@ -676,7 +685,7 @@ impl Orchestrator {
                 manifest
                     .dependencies
                     .iter()
-                    .any(|dep| crate::manifest::is_mise_package_manager(&dep.name))
+                    .any(|dep| crate::manifest::mise_package_manager(&dep.name).is_some())
                     .then_some(project)
             }));
         self.check_phase(parsed, progress, &mut summary, &mut errors, auditor)
@@ -721,7 +730,12 @@ impl Orchestrator {
         } else {
             BTreeSet::new()
         };
-        let write_results = self.write_phase(
+        let mut pnpm_baselines = if self.args.install && !self.args.dry_run {
+            node_preflight::pin_baselines(&summary, manifests, &initial_pins, &skip).await
+        } else {
+            BTreeMap::new()
+        };
+        let mut write_results = self.write_phase(
             &mut summary,
             progress,
             &mut errors,
@@ -729,6 +743,11 @@ impl Orchestrator {
             manifests,
             &initial_pins,
         );
+        for write in &mut write_results {
+            if let Some(sync) = &mut write.package_manager_sync {
+                sync.pnpm_baseline = pnpm_baselines.remove(&write.path);
+            }
+        }
 
         OrchestratorResult {
             summary,
