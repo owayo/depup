@@ -62,9 +62,7 @@ pub use pnpm_settings::{PnpmSettings, has_pnpm_workspace};
 pub use pyproject_toml::PyprojectTomlParser;
 pub use tool_versions::TOOL_VERSIONS_FILENAME;
 pub use writer::{ManifestWriter, WriteFailure, WriteResult, read_manifest, write_manifest};
-pub(crate) use writer::{
-    PackageManagerSync, capture_package_manager_pins, is_mise_package_manager,
-};
+pub(crate) use writer::{PackageManagerSync, capture_package_manager_pins, mise_package_manager};
 
 use crate::domain::{Dependency, Language};
 use crate::error::ManifestError;

@@ -118,6 +118,27 @@ pub(crate) struct LockSnapshot {
     sources: BTreeMap<(String, String), BTreeSet<String>>,
 }
 
+/// pnpm 本体の固定版を書き換える前に取得した、同じ解決範囲の lock とグラフ。
+#[derive(Debug)]
+pub(crate) struct PinBaseline {
+    pub directory: PathBuf,
+    pub snapshot: Result<Option<(Vec<u8>, LockSnapshot)>, String>,
+}
+
+impl PinBaseline {
+    pub async fn read(directory: PathBuf) -> Self {
+        let snapshot = match std::fs::symlink_metadata(directory.join("pnpm-lock.yaml")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => refresh_snapshot(&directory).await.map(Some),
+        };
+        Self {
+            directory,
+            snapshot,
+        }
+    }
+}
+
 /// グラフを読み、この lock の正確なバイト列をまだ表していることを検証する。
 pub(crate) async fn refresh_snapshot(directory: &Path) -> Result<(Vec<u8>, LockSnapshot), String> {
     let deadline = Instant::now() + NODE_AUDIT_BUDGET;

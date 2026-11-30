@@ -47,6 +47,7 @@ pub struct InstallOutcome {
 }
 
 /// 1 つのディレクトリ・言語の install。
+#[derive(Clone)]
 pub struct InstallJob {
     pub directory: PathBuf,
     pub language: Language,
@@ -156,6 +157,21 @@ impl InstallPlan {
         if orchestrator.refresh_lock_requested() {
             refresh::plan_jobs(&mut jobs, orchestrator, result, &node_audits);
         } else {
+            // Node 依存に更新がなくても、pnpm 12 は起動時に自身の解決版を lock に書く。
+            // 既存の lock を監査する範囲で、最初の起動も通常の復元対象に含める。
+            for audit in &node_audits {
+                if result.pnpm_pin_baseline(&audit.directory).is_some()
+                    && audit.directory.join("pnpm-lock.yaml").is_file()
+                    && !jobs.iter().any(|job| {
+                        job.language == Language::Node && job.directory == audit.directory
+                    })
+                {
+                    jobs.push(InstallJob {
+                        scope: Ok(InstallScope::PnpmVersion),
+                        ..audit.clone()
+                    });
+                }
+            }
             let languages: &[Language] = if only_mode {
                 &[Language::Rust, Language::Php]
             } else {

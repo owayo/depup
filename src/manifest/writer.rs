@@ -19,7 +19,7 @@ use std::path::Path;
 mod package_manager;
 use package_manager::SyncContext;
 pub(crate) use package_manager::{
-    PackageManagerSync, capture_package_manager_pins, is_mise_package_manager,
+    PackageManagerSync, capture_package_manager_pins, mise_package_manager,
 };
 
 /// マニフェストの書き込み成功時、install 開始前の正確なファイル状態。

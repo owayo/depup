@@ -188,8 +188,8 @@ pub(crate) async fn run_with(
     };
     tx.execute_linked_mise(&mut install);
     // 新しいパッケージマネージャーで、lockfile を書き換える前の版を読む。
-    let baselines = node_baselines(plan, &tx, checks, false).await;
-    let osv_baselines = node_baselines(plan, &tx, checks, true).await;
+    let baselines = node_baselines(plan, result, &mut tx, checks, false).await;
+    let osv_baselines = node_baselines(plan, result, &mut tx, checks, true).await;
     tx.execute(install);
     let mut audit_plan = plan.rust_audit_plan(orchestrator, result);
     // Cargo.lock を受け持つ単位がすでに失敗していれば、その lock は復元されるので監査しない。
@@ -292,7 +292,8 @@ fn note_direct_only_age(args: &CliArgs, plan: &InstallPlan, tx: &InstallTransact
 /// lockfile を監査する Node install について、実行前から lock された公開 npm の版。
 async fn node_baselines(
     plan: &InstallPlan,
-    tx: &InstallTransactions,
+    result: &OrchestratorResult,
+    tx: &mut InstallTransactions,
     checks: &impl Checks,
     osv: bool,
 ) -> BTreeMap<PathBuf, NodeBaseline> {
@@ -324,7 +325,18 @@ async fn node_baselines(
         if matches!(manager, "pnpm" | "npm") {
             baselines.insert(
                 job.directory.clone(),
-                if osv {
+                if let Some(pin) = result.pnpm_pin_baseline(&directory) {
+                    match tx.checked_pin_baseline(pin) {
+                        Ok(Some((_, snapshot))) if osv => crate::node_lock::osv_packages(snapshot)
+                            .map_or_else(NodeBaseline::Unknown, NodeBaseline::Known),
+                        Ok(Some((_, snapshot))) => NodeBaseline::Known(snapshot.packages.clone()),
+                        Ok(None) => NodeBaseline::Known(BTreeSet::new()),
+                        Err(reason) => {
+                            tx.fail_holder(&directory.join("pnpm-lock.yaml"), reason.clone());
+                            NodeBaseline::Unknown(reason)
+                        }
+                    }
+                } else if osv {
                     checks.node_osv_snapshot(&directory, manager, true).await
                 } else {
                     checks.node_baseline(&directory, manager).await
