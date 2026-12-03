@@ -97,6 +97,16 @@ case "$1" in
         printf '%s\n' '[{"version":"12.15.0"},{"version":"12.18.0"}]'
         ;;
     install) cp package.json during-install.json && [ "${FAIL_INSTALL:-}" != 1 ] ;;
+    ls)
+        printf '{"pnpm":[{"version":"12.18.0","source":{"type":"mise.toml","path":"%s/mise.toml"},"installed":true}]}\n' "$PWD"
+        ;;
+    which)
+        if [ -n "${MISE_STUB_PNPM:-}" ]; then
+            printf '%s\n' "$MISE_STUB_PNPM"
+        else
+            command -v "$3"
+        fi
+        ;;
     *) exit 1 ;;
 esac
 "#,
@@ -271,6 +281,106 @@ esac
         assert_eq!(fs::read_to_string(&lock).unwrap(), "new pin");
         let first = fs::read_to_string(project.project.join("first-command")).unwrap();
         assert_eq!(first, if refresh { "update" } else { "--version" });
+    }
+}
+
+/// 回帰テスト (#237): `mise exec -- depup` のように起動時の PATH に更新前の pnpm が残っていても、
+/// mise の宣言で更新した pnpm は mise が入れ直した実体で install し、lock も読む。
+/// 更新前の pnpm は `packageManager` の新しい固定版へ切り替えられずに失敗する
+#[test]
+fn mise_reinstalled_pnpm_runs_instead_of_the_startup_pnpm() {
+    for refresh in [false, true] {
+        let project = MiseProject::new();
+        project.stub_package_manager_versions();
+        fs::write(
+            project.project.join("mise.toml"),
+            "[tools]\npnpm = '12.15.0'\n",
+        )
+        .unwrap();
+        let package = project.project.join("package.json");
+        fs::write(
+            &package,
+            r#"{"name":"demo","packageManager":"pnpm@12.15.0","dependencies":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.project.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n",
+        )
+        .unwrap();
+        support::write_script(
+            &project.bin.join("pnpm"),
+            r#"#!/bin/sh
+if grep -q 'pnpm@12.18.0' package.json; then
+    printf '%s\n' "$1" >> old-pnpm-after-sync
+    echo 'pnpm 12.15.0 cannot switch to pnpm@12.18.0' >&2
+    exit 1
+fi
+case "$1" in
+    config) printf null ;;
+    list) printf '[{"path":"%s","name":"demo"}]' "$PWD" ;;
+    --version) printf '12.15.0' ;;
+    *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
+        let installed = project.bin.parent().unwrap().join("installs/pnpm/12.18.0");
+        fs::create_dir_all(&installed).unwrap();
+        let pnpm = installed.join("pnpm");
+        support::write_script(
+            &pnpm,
+            r#"#!/bin/sh
+printf '%s %s\n' "$1" "$(command -v pnpm)" >> new-pnpm-calls
+case "$1" in
+    config) printf null ;;
+    list) printf '[{"path":"%s","name":"demo"}]' "$PWD" ;;
+    --version) printf '12.18.0' ;;
+    update|install) exit 0 ;;
+    *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
+        let mut command = project.mise_command();
+        command.env("MISE_STUB_PNPM", &pnpm).args([
+            "--node",
+            "--install",
+            "--include-pinned",
+            "--no-age",
+            "--json",
+        ]);
+        if refresh {
+            command.arg("--refresh-lock");
+        }
+        project.run(&mut command);
+        assert!(
+            !project.project.join("old-pnpm-after-sync").exists(),
+            "the startup pnpm ran after the pin moved (refresh: {refresh})"
+        );
+        assert!(
+            fs::read_to_string(&package)
+                .unwrap()
+                .contains("pnpm@12.18.0")
+        );
+        let calls = fs::read_to_string(project.project.join("new-pnpm-calls")).unwrap();
+        // install の系統のコマンドは、子プロセスの PATH でも同じ pnpm を先に見つける
+        let installs: Vec<(&str, &str)> = calls
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(subcommand, _)| matches!(*subcommand, "--version" | "update" | "install"))
+            .collect();
+        assert_eq!(
+            installs.first().map(|(subcommand, _)| *subcommand),
+            Some(if refresh { "update" } else { "--version" }),
+            "{calls}"
+        );
+        assert!(
+            installs
+                .iter()
+                .all(|(_, found)| *found == pnpm.to_str().unwrap()),
+            "{calls}"
+        );
     }
 }
 

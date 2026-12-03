@@ -108,16 +108,12 @@ fn evaluate_targets(
     failures
 }
 
+/// 最終 lock が pnpm の更新先に届いたかを、`program` の pnpm で読んで確かめる。
 pub async fn verify_pnpm_update_targets(
     directory: &Path,
     summary: &mut UpdateSummary,
+    program: &Path,
 ) -> Vec<String> {
-    let program = which::which_in("pnpm", std::env::var_os("PATH"), directory)
-        .unwrap_or_else(|_| "pnpm".into());
-    verify_with(directory, summary, &program).await
-}
-
-async fn verify_with(directory: &Path, summary: &mut UpdateSummary, program: &Path) -> Vec<String> {
     if target_failures(summary, directory, &BTreeMap::new()).is_empty() {
         return Vec::new();
     }
@@ -197,7 +193,7 @@ mod tests {
             ));
             let mut summary = UpdateSummary::default();
             summary.add_manifest(manifest);
-            let failures = verify_with(&root, &mut summary, &program).await;
+            let failures = verify_pnpm_update_targets(&root, &mut summary, &program).await;
             assert_eq!(failures.len(), 1);
             assert_eq!(summary.total_updates(), 0);
             assert_eq!(summary.total_failed(), 1);

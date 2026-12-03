@@ -34,6 +34,32 @@ pub struct PreparedInstall {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     pub program: PathBuf,
+    /// 子プロセスの PATH の先頭に置くディレクトリ。mise が入れ直したパッケージマネージャーを
+    /// 起動するときに、lifecycle script が名前で呼んでも同じ版に届くようにする (#237)
+    pub path_prefix: Option<PathBuf>,
+}
+
+/// mise が入れ直した Node のパッケージマネージャーの実体 (#237)。
+///
+/// `mise exec -- depup` や PATH 方式の `mise activate` では、depup の起動時の PATH に
+/// 更新前の版のディレクトリが残る。この実行で mise の宣言を更新したマネージャーは、
+/// `mise install` の後に mise に解決し直させた実体を、install から最終検証まで共有する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedManager {
+    pub manager: &'static str,
+    /// 起動する実行ファイル
+    pub program: PathBuf,
+    /// 実行ファイルのあるディレクトリ ([`PreparedInstall::path_prefix`] に使う)
+    pub bin_dir: PathBuf,
+}
+
+/// `directory` を先頭に置いた子プロセス用の PATH。区切り文字を含むなどで組み立てられなければ `None`。
+pub(crate) fn prepend_path(directory: &Path) -> Option<std::ffi::OsString> {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(
+        std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&inherited)),
+    )
+    .ok()
 }
 
 /// パッケージマネージャの実行ファイルを PATH から解決する。
@@ -670,6 +696,7 @@ impl SystemPackageManager {
             package_manager: pm,
             argv: command_parts,
             env: self.get_install_env(pm, policy.install_min_age()),
+            path_prefix: None,
         }))
     }
 
@@ -705,6 +732,7 @@ impl SystemPackageManager {
             ],
             env: vec![],
             program: resolve_program(script, directory),
+            path_prefix: None,
         })
     }
 
@@ -730,11 +758,16 @@ impl SystemPackageManager {
         };
         let command_str = redact_install_output(&command_str, command_parts);
 
-        let output = Command::new(&prepared.program)
+        let mut command = Command::new(&prepared.program);
+        command
             .args(&prepared.argv[1..])
             .current_dir(&prepared.directory)
-            .envs(prepared.env.iter().cloned())
-            .output();
+            .envs(prepared.env.iter().cloned());
+        // 表示用の文字列には含めない (継承した PATH 全体を出すことになる)
+        if let Some(path) = prepared.path_prefix.as_deref().and_then(prepend_path) {
+            command.env("PATH", path);
+        }
+        let output = command.output();
         match output {
             Ok(output) => {
                 let stdout =

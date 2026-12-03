@@ -94,7 +94,14 @@ impl ExistingLockAuditor for PnpmLockAuditor {
         policy: &AgePolicy,
         bar: Option<&ProgressBar>,
     ) -> NodeLockAuditResult {
-        crate::node_lock::audit_node_lock(directory, "pnpm", policy, bar).await
+        crate::node_lock::audit_node_lock(
+            directory,
+            "pnpm",
+            &crate::package_manager::resolve_program("pnpm", directory),
+            policy,
+            bar,
+        )
+        .await
     }
 }
 

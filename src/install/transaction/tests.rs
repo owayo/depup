@@ -43,6 +43,7 @@ fn recovery_report_distinguishes_member_files_and_lists_each_scope_once() {
             skipped: false,
         }],
         node_managers: BTreeMap::new(),
+        resolved_managers: ResolvedManagers::default(),
     };
     let mut output = vec![];
     report.print(&mut output, false).unwrap();
@@ -114,6 +115,7 @@ fn normal_recovery_report_keeps_the_cause_once_and_does_not_claim_unrestored_fil
                 skipped: !recovered,
             }],
             node_managers: BTreeMap::from([(directory.clone(), (directory.clone(), "pnpm"))]),
+            resolved_managers: ResolvedManagers::default(),
         };
         let mut result = result();
         let mut manifest = ManifestUpdateResult::new(&path, Language::Node);
@@ -313,7 +315,16 @@ fn mise_package_manager_and_node_dependency_writes_share_recovery() {
     assert_eq!(tx.units.len(), 1);
     let mut calls = Vec::new();
     let mut runner = |command: &PreparedInstall| {
-        calls.push(command.language);
+        calls.push(command.argv[..2].join(" "));
+        if command.argv[..2] == ["mise", "ls"] {
+            // 更新した npm の宣言がこのディレクトリで使われないときは、起動時の npm のまま動かす
+            return InstallResult::success(
+                command.language,
+                command.argv.join(" "),
+                "{}".into(),
+                String::new(),
+            );
+        }
         if command.language == Language::Node {
             // A successful Node command can still rewrite the packageManager pin.
             let contents = fs::read_to_string(&package).unwrap();
@@ -323,7 +334,7 @@ fn mise_package_manager_and_node_dependency_writes_share_recovery() {
     };
     tx.execute_linked_mise(&mut runner);
     tx.execute(runner);
-    assert_eq!(calls, [Language::Mise, Language::Node]);
+    assert_eq!(calls, ["mise install", "mise ls", "npm install"]);
     let report = tx.rollback();
     assert!(report.has_install_failures());
     report.mark_summary(&mut result.summary);
@@ -3935,3 +3946,5 @@ fn uv_policy_error_keeps_excluded_and_nested_projects_independent() {
         assert_eq!(result.summary.total_updates(), 1);
     }
 }
+
+mod managers;

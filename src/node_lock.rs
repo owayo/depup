@@ -3,6 +3,7 @@
 //! pnpm は公式 CLI の lockfile-only graph、npm は shrinkwrap/package-lock v2/v3 を読む。
 //! マニフェストの候補を選ぶフィルタと分け、既存版・推移依存も検査する。
 
+use crate::package_manager::resolve_program;
 use crate::registry::{HttpClient, NpmAdapter};
 use crate::registry_sources::is_public_npm_registry;
 use crate::update::AgePolicy;
@@ -130,7 +131,10 @@ impl PinBaseline {
         let snapshot = match std::fs::symlink_metadata(directory.join("pnpm-lock.yaml")) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.to_string()),
-            Ok(_) => refresh_snapshot(&directory).await.map(Some),
+            // 固定版を書き換える前なので、起動時の PATH の pnpm (更新前の版) で読む。
+            Ok(_) => refresh_snapshot(&directory, &resolve_program("pnpm", &directory))
+                .await
+                .map(Some),
         };
         Self {
             directory,
@@ -140,14 +144,17 @@ impl PinBaseline {
 }
 
 /// グラフを読み、この lock の正確なバイト列をまだ表していることを検証する。
-pub(crate) async fn refresh_snapshot(directory: &Path) -> Result<(Vec<u8>, LockSnapshot), String> {
+///
+/// `program` は読み取りに使う pnpm。install と同じ実体を渡す (mise が入れ直した版など、#237)。
+pub(crate) async fn refresh_snapshot(
+    directory: &Path,
+    program: &Path,
+) -> Result<(Vec<u8>, LockSnapshot), String> {
     let deadline = Instant::now() + NODE_AUDIT_BUDGET;
     let path = directory.join("pnpm-lock.yaml");
     let bytes = read_lock(&path, deadline).await?;
-    let program = which::which_in("pnpm", std::env::var_os("PATH"), directory)
-        .unwrap_or_else(|_| "pnpm".into());
-    let mut snapshot = read_pnpm_graph(directory, &program, deadline).await?;
-    verify_pnpm_registry_sources(directory, &program, &mut snapshot, deadline).await?;
+    let mut snapshot = read_pnpm_graph(directory, program, deadline).await?;
+    verify_pnpm_registry_sources(directory, program, &mut snapshot, deadline).await?;
     if read_lock(&path, deadline).await? != bytes {
         return Err("pnpm-lock.yaml changed while reading the refresh snapshot".into());
     }
@@ -169,9 +176,12 @@ impl PublicationProvider for NpmAdapter {
 }
 
 /// age 無効時は lock を読まず、CLI も通信も起動しない。
+///
+/// `program` は pnpm の lock を読む実行ファイル (npm の lock は直接読むので使わない)。
 pub async fn audit_node_lock(
     directory: &Path,
     package_manager: &str,
+    program: &Path,
     policy: &AgePolicy,
     bar: Option<&ProgressBar>,
 ) -> NodeLockAuditResult {
@@ -201,11 +211,9 @@ pub async fn audit_node_lock(
     };
     let snapshot = match package_manager {
         "pnpm" => {
-            let program = which::which_in("pnpm", std::env::var_os("PATH"), directory)
-                .unwrap_or_else(|_| PathBuf::from("pnpm"));
             async {
-                let mut snapshot = read_pnpm_graph(directory, &program, deadline).await?;
-                verify_pnpm_registry_sources(directory, &program, &mut snapshot, deadline).await?;
+                let mut snapshot = read_pnpm_graph(directory, program, deadline).await?;
+                verify_pnpm_registry_sources(directory, program, &mut snapshot, deadline).await?;
                 Ok::<_, String>(snapshot)
             }
             .await
@@ -253,13 +261,12 @@ pub async fn audit_node_lock(
 ///
 /// manifest は depup が書き換えた後なので、lock との照合はしない。pnpm の警告も、版の集合の
 /// 取得を妨げない。lock が無ければ空、読めなければ `Unknown` (空とはみなさない)。
-pub async fn read_baseline(directory: &Path, package_manager: &str) -> NodeBaseline {
-    let program = which::which_in("pnpm", std::env::var_os("PATH"), directory)
-        .unwrap_or_else(|_| PathBuf::from("pnpm"));
-    baseline_with(directory, package_manager, &program).await
-}
-
-async fn baseline_with(directory: &Path, package_manager: &str, program: &Path) -> NodeBaseline {
+/// `program` は pnpm の lock を読む実行ファイル。
+pub async fn read_baseline(
+    directory: &Path,
+    package_manager: &str,
+    program: &Path,
+) -> NodeBaseline {
     let deadline = Instant::now() + NODE_AUDIT_BUDGET;
     let lock_name = match package_manager {
         "pnpm" => "pnpm-lock.yaml",

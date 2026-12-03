@@ -215,6 +215,8 @@ struct FakeVerification {
     rollback: Option<String>,
     cargo_audit: Option<LockAgeAuditResult>,
     external: Option<PathBuf>,
+    /// Node の lock を読む確認に渡された pnpm の実行ファイル (確認の名前と組で記録する)
+    programs: Mutex<Vec<(&'static str, PathBuf)>>,
 }
 
 #[async_trait(?Send)]
@@ -241,10 +243,14 @@ impl Verification for FakeVerification {
         }
         Ok(None)
     }
-    async fn snapshot(&self, job: &InstallJob) -> Result<Snapshot, String> {
+    async fn snapshot(&self, job: &InstallJob, pnpm: &Path) -> Result<Snapshot, String> {
         if job.language == Language::Rust {
             return cargo_snapshot(&lock_path(job));
         }
+        self.programs
+            .lock()
+            .unwrap()
+            .push(("snapshot", pnpm.into()));
         let content = std::fs::read_to_string(lock_path(job)).map_err(|error| error.to_string())?;
         let packages = crate::manifest::parse_registry_entries(&content)
             .into_iter()
@@ -313,7 +319,8 @@ impl Verification for FakeVerification {
             None,
         )
     }
-    async fn node_age(&self, _: &InstallJob, _: &Progress) -> NodeLockAuditResult {
+    async fn node_age(&self, _: &InstallJob, pnpm: &Path, _: &Progress) -> NodeLockAuditResult {
+        self.programs.lock().unwrap().push(("age", pnpm.into()));
         NodeLockAuditResult {
             errors: self
                 .age_error
@@ -470,6 +477,93 @@ async fn direct_zero_refresh_runs_once_and_materializes_only_verified_pnpm() {
     let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
     assert_eq!(json["summary"]["updates"], 0);
     assert_eq!(json["lock_refreshes"][0]["status"], "completed");
+}
+
+/// 回帰テスト (#237): mise の宣言で pnpm を更新したら、lock の再解決と最後の install も、
+/// その前後の lock の読み取りも、mise が入れ直した pnpm で行う
+#[tokio::test]
+async fn pnpm_refresh_runs_and_reads_with_the_pnpm_that_mise_reinstalled() {
+    use crate::manifest::{ManifestWriter, get_parser};
+    use crate::test_support::exec::{launchable, same_program};
+    use crate::test_support::mise::answer_reresolution;
+    let temp = tempfile::tempdir().unwrap();
+    let (mut result, mut plan) = fixture(temp.path(), &[(temp.path().into(), Language::Node)]);
+    let mise = temp.path().join("mise.toml");
+    let before = "[tools]\npnpm = '1.0.0'\n";
+    std::fs::write(&mise, before).unwrap();
+    let parser = get_parser(Language::Mise);
+    let mut update = ManifestUpdateResult::new(&mise, Language::Mise);
+    update.add_result(UpdateResult::update(
+        parser.parse(before).unwrap().remove(0),
+        "2.0.0",
+    ));
+    result.write_results.push(
+        ManifestWriter::new(false)
+            .apply_updates(&update, parser.as_ref())
+            .unwrap(),
+    );
+    result.summary.add_manifest(update);
+    plan.jobs.push(InstallJob {
+        directory: temp.path().into(),
+        language: Language::Mise,
+        manifests: vec![mise.clone()],
+        scope: Ok(InstallScope::Full),
+        policy: Ok(AgePolicy {
+            min_age: None,
+            evaluated_at: chrono::Utc::now(),
+            exemptions: Default::default(),
+        }),
+    });
+    let installs = tempfile::tempdir().unwrap();
+    let bin = installs.path().join("pnpm/2.0.0");
+    let pnpm = launchable(&bin, "pnpm");
+    let args = args(temp.path());
+    let orchestrator = Orchestrator::new(args.clone()).unwrap();
+    let verifier = FakeVerification::default();
+    let mut commands = Vec::new();
+    let outcome = run_with(
+        &args,
+        &orchestrator,
+        &plan,
+        &mut result,
+        &verifier,
+        |command| {
+            commands.push(command.argv[..2].join(" "));
+            if let Some(answer) =
+                answer_reresolution(command, ("pnpm", "2.0.0"), &mise, &bin.join("pnpm"))
+            {
+                return answer;
+            }
+            if command.language == Language::Node {
+                assert!(same_program(&command.program, &pnpm));
+                assert_eq!(command.path_prefix.as_deref(), Some(bin.as_path()));
+            }
+            resolved(command)
+        },
+    )
+    .await;
+    assert!(!outcome.install_failed && !outcome.audit_failed);
+    assert_eq!(
+        commands,
+        [
+            "mise install",
+            "mise ls",
+            "mise which",
+            "pnpm update",
+            "pnpm install"
+        ]
+    );
+    let programs = verifier.programs.lock().unwrap();
+    assert_eq!(
+        programs.iter().map(|(check, _)| *check).collect::<Vec<_>>(),
+        ["snapshot", "age", "snapshot"]
+    );
+    assert!(
+        programs
+            .iter()
+            .all(|(_, program)| same_program(program, &pnpm)),
+        "{programs:?}"
+    );
 }
 
 #[tokio::test]
@@ -974,8 +1068,8 @@ async fn real_cargo_refresh(case: &str, existing_young: bool, restored_young: bo
     }
     #[async_trait(?Send)]
     impl Verification for Local<'_> {
-        async fn snapshot(&self, job: &InstallJob) -> Result<Snapshot, String> {
-            self.system.snapshot(job).await
+        async fn snapshot(&self, job: &InstallJob, pnpm: &Path) -> Result<Snapshot, String> {
+            self.system.snapshot(job, pnpm).await
         }
         async fn cargo_age(
             &self,
@@ -1007,7 +1101,7 @@ async fn real_cargo_refresh(case: &str, existing_young: bool, restored_young: bo
             self.audits.lock().unwrap().push(result.clone());
             (result, receipt)
         }
-        async fn node_age(&self, _: &InstallJob, _: &Progress) -> NodeLockAuditResult {
+        async fn node_age(&self, _: &InstallJob, _: &Path, _: &Progress) -> NodeLockAuditResult {
             panic!("Cargo-only fixture")
         }
         async fn osv(&self, _: Language, name: &str, version: &str) -> Result<(), String> {

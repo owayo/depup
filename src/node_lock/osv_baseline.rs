@@ -1,18 +1,18 @@
 //! OSV の比較に使う、公開 npm の直接依存の解決版。
 use super::*;
 
+/// `program` は pnpm の lock を読む実行ファイル (npm の lock は直接読むので使わない)。
 pub(crate) async fn osv_lock_snapshot(
     directory: &Path,
     manager: &str,
     baseline: bool,
+    program: &Path,
 ) -> Result<(Vec<u8>, BTreeSet<(String, String)>), String> {
     if manager == "pnpm" {
         if baseline {
-            let program = which::which_in("pnpm", std::env::var_os("PATH"), directory)
-                .unwrap_or_else(|_| "pnpm".into());
-            return pnpm_osv_baseline(directory, &program).await;
+            return pnpm_osv_baseline(directory, program).await;
         }
-        let (bytes, snapshot) = refresh_snapshot(directory).await?;
+        let (bytes, snapshot) = refresh_snapshot(directory, program).await?;
         return Ok((bytes, osv_packages(&snapshot)?));
     }
     if manager != "npm" {
@@ -71,7 +71,9 @@ async fn read_direct(manifest: &Path) -> Result<BTreeMap<String, (String, String
         .resolve_package_manager(crate::domain::Language::Node, &directory)
         .map(|(_, manager)| manager);
     if manager == Some("pnpm") && directory.join("pnpm-lock.yaml").is_file() {
-        let (_, snapshot) = refresh_snapshot(&directory).await?;
+        // マニフェストを書き換える前の比較なので、起動時の PATH の pnpm で読む。
+        let (_, snapshot) =
+            refresh_snapshot(&directory, &resolve_program("pnpm", &directory)).await?;
         let importer = parent.canonicalize().map_err(|error| error.to_string())?;
         return Ok(snapshot
             .direct_edges
