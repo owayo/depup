@@ -299,6 +299,8 @@ When depup updates an exact npm, pnpm, or Yarn version in a mise config, it also
 
 When a pnpm pin changes, depup reads the original dependency graph before updating the pin. If the project already has a pnpm lockfile and its Node dependencies need no updates, depup runs `pnpm --version` to record the new package manager in the lockfile.
 
+With `--install`, `mise install` runs before the Node install of each project under the updated config's directory that uses the updated package manager, even if its `package.json` has no `packageManager` field. depup then asks mise which version applies in the project directory (`mise ls --current --json`). When the updated declaration applies, depup uses the executable reported by `mise which` for the install and for the later lockfile reads, audits, and verification, and puts its directory first on `PATH` for the install commands. On Windows, it uses the launchable file with that name in the same directory, such as `npm.cmd`. A stale package manager left on depup's own `PATH`, as under `mise exec -- depup` or a `PATH`-based `mise activate`, therefore never handles the new pin. If mise has not installed the declared version or cannot report its executable, depup restores that unit without running the Node install. Projects where a nearer mise config or the environment selects another version keep the package manager found on `PATH`.
+
 depup keeps the field and warns if it has a checksum for the old version, the project has competing mise declarations, or the change would downgrade the pin or exceed `--max-change`. Synchronization requires mise to update the corresponding tool version.
 
 #### Lockfile Platforms

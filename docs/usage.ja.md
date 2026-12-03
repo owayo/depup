@@ -413,6 +413,8 @@ Cargo の age 検証では、最終 lock に残った違反・未確認の版の
 
 mise では、`mise install` が成功しても既存の platform 情報が欠けていれば、対象のツールの lock を再生成します。元の platform 集合と lock の形式を保てない場合は、install 失敗と同じ復元処理を行います。詳しくは「[lock の platform 情報](ecosystems.ja.md#lock-の-platform-情報)」を参照してください。
 
+mise 設定の更新で Node のプロジェクトが使う npm・pnpm・Yarn の版が変わる場合は、そのプロジェクトの Node の install より先に `mise install` を実行し、Node の install では depup の `PATH` にある版ではなく mise が入れた版を使います。詳しくは「[Node のパッケージマネージャーの版](ecosystems.ja.md#node-のパッケージマネージャーの版)」を参照してください。
+
 install が失敗すると、そのプロジェクトのマニフェストと既知のパッケージマネージャー管理ファイルを復元します。最後に `Error: Some package manager installs failed` を出し、終了コード 1 で終わります。起動不能、ポリシーや実行範囲の準備エラー、保存用コピーの取得失敗、Gradle Wrapper の更新失敗も対象です。Cargo.lock、pnpm workspace、Tauri プロジェクト、Gradle Wrapper を共有する処理は、まとめて成功か復元にします。失敗した単位の残りの処理は実行しません。独立したプロジェクトの処理は続け、成功した変更を残します。
 
 mise や uv の共有範囲を有効な設定から安全に確認できない場合は、パッケージマネージャーの実行前に準備失敗として書き込みを復元します。workspace のルートから起動した場合も同様です。workspace の `**` などの複雑なパターン、mise の独自設定パスや入れ子の monorepo、`.mise/config.toml` など別の設定位置にある monorepo 設定が該当します。
