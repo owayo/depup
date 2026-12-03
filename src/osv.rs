@@ -7,7 +7,7 @@
 //! API はパブリックで、認証トークンは不要。
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -40,6 +40,11 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 /// 応答が遅れるので、大きな待ち行列は分けて、空いた枠で並列に送る
 /// (`benchmarks/osv-querybatch/`)。
 const MAX_BATCH_QUERIES: usize = 100;
+
+/// 1 つの照会で読む /v1/query のページの上限。OSV は記録が 1,000 件を超えるか、照会が
+/// 20 秒を超えると続きのページを返す。トークンを返し続ける応答で止まらなくならないよう、
+/// これを超えたら照会の失敗にする
+const MAX_QUERY_PAGES: usize = 20;
 
 /// API 呼び出しのタイムアウト
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -129,6 +134,9 @@ struct OsvPackageRef<'a> {
 struct OsvQuery<'a> {
     package: OsvPackageRef<'a>,
     version: &'a str,
+    /// 続きのページを取るときに、前の応答の `next_page_token` を入れる
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_token: Option<&'a str>,
 }
 
 impl<'a> OsvQuery<'a> {
@@ -137,6 +145,7 @@ impl<'a> OsvQuery<'a> {
         Self {
             package: OsvPackageRef { name, ecosystem },
             version,
+            page_token: None,
         }
     }
 }
@@ -188,6 +197,9 @@ struct OsvVuln {
 struct OsvResponse {
     #[serde(default)]
     vulns: Vec<OsvVuln>,
+    /// 続きのページがあるときのトークン (無いか空なら最後のページ)
+    #[serde(default)]
+    next_page_token: Option<String>,
 }
 
 impl OsvResponse {
@@ -381,6 +393,7 @@ impl OsvChecker {
     ///
     /// API 呼び出しに失敗した場合はエラーメッセージを返す
     /// (呼び出し側で「チェックスキップ」とするかは判断)。
+    /// 同じ ID の記録が複数あっても (続きのページに同じ記録が出た場合など)、ID は 1 回だけ返す。
     pub async fn check(
         &self,
         ecosystem: &str,
@@ -391,11 +404,12 @@ impl OsvChecker {
         Ok(if records.is_empty() {
             OsvCheck::Safe
         } else {
+            let mut seen = HashSet::new();
             OsvCheck::Vulnerable(
                 records
                     .into_iter()
                     .map(|record| record.id)
-                    .filter(|id| !id.is_empty())
+                    .filter(|id| !id.is_empty() && seen.insert(id.clone()))
                     .collect(),
             )
         })
@@ -573,15 +587,49 @@ impl OsvChecker {
     }
 
     /// OSV.dev に `name @ version` を問い合わせ、判定に使う脆弱性の一覧を返す。
+    ///
+    /// 応答に続きのページ (`next_page_token`) があれば、同じ照会に `page_token` を付けて
+    /// 最後のページまで読み、全ページの記録で判定する (#242)。途中のページを取れない、
+    /// 前に受け取ったトークンがまた返る、[`MAX_QUERY_PAGES`] を超える、のどれかなら、
+    /// 読めたページの記録は返さずに照会の失敗にする (一部の記録だけで脆弱性なしと判定しない)。
     async fn query(
         &self,
         ecosystem: &str,
         name: &str,
         version: &str,
     ) -> Result<Vec<Advisory>, String> {
+        let mut advisories = Vec::new();
+        let mut seen_tokens = HashSet::new();
+        let mut page_token = None;
+        for _ in 0..MAX_QUERY_PAGES {
+            let mut page = self
+                .query_page(ecosystem, name, version, page_token.as_deref())
+                .await?;
+            let next = page.next_page_token.take();
+            advisories.extend(page.into_advisories(ecosystem, name));
+            let Some(token) = next.filter(|token| !token.is_empty()) else {
+                return Ok(advisories);
+            };
+            if !seen_tokens.insert(token.clone()) {
+                return Err("OSV returned the same page token twice".to_string());
+            }
+            page_token = Some(token);
+        }
+        Err(format!("OSV returned more than {MAX_QUERY_PAGES} pages"))
+    }
+
+    /// /v1/query の 1 ページを取る。`page_token` が `None` なら最初のページ。
+    async fn query_page(
+        &self,
+        ecosystem: &str,
+        name: &str,
+        version: &str,
+        page_token: Option<&str>,
+    ) -> Result<OsvResponse, String> {
         let query = OsvQuery {
             package: OsvPackageRef { name, ecosystem },
             version,
+            page_token,
         };
 
         let response = self
@@ -596,12 +644,10 @@ impl OsvChecker {
             return Err(format!("OSV returned status {}", response.status()));
         }
 
-        let parsed: OsvResponse = response
+        response
             .json()
             .await
-            .map_err(|e| format!("OSV response parse error: {}", e))?;
-
-        Ok(parsed.into_advisories(ecosystem, name))
+            .map_err(|e| format!("OSV response parse error: {}", e))
     }
 
     /// 複数版が共存する lock では、パッケージ全体の前後の集合を比べる。
@@ -924,17 +970,23 @@ mod tests {
 
     #[test]
     fn test_query_serialization_shape() {
-        let query = OsvQuery {
+        let mut query = OsvQuery {
             package: OsvPackageRef {
                 name: "lodash",
                 ecosystem: "npm",
             },
             version: "4.17.20",
+            page_token: None,
         };
         let body = serde_json::to_string(&query).unwrap();
         assert!(body.contains("\"name\":\"lodash\""));
         assert!(body.contains("\"ecosystem\":\"npm\""));
         assert!(body.contains("\"version\":\"4.17.20\""));
+        // 最初のページの照会には page_token を付けない
+        assert!(!body.contains("page_token"));
+        query.page_token = Some("next");
+        let body = serde_json::to_string(&query).unwrap();
+        assert!(body.contains("\"page_token\":\"next\""));
     }
 
     /// 受けた要求に、少し遅らせて `body` を返すサーバを立てる。宛先の URL と、受けた接続の数を返す。
@@ -1055,10 +1107,15 @@ mod tests {
                         .iter()
                         .filter_map(|query| query["version"].as_str())
                         .collect();
+                    // 続きのページの要求は、付いていたトークンも記録する
+                    let page = body["page_token"]
+                        .as_str()
+                        .map(|token| format!(" page={token}"))
+                        .unwrap_or_default();
                     requests
                         .lock()
                         .unwrap()
-                        .push(format!("{path} {}", versions.join(",")));
+                        .push(format!("{path} {}{page}", versions.join(",")));
                     // 応答を遅らせ、ほかの照会が待ち行列に積まれるようにする
                     std::thread::sleep(delay);
                     let (status, text) = respond(&path, &body);
@@ -1435,5 +1492,154 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 1);
         assert!(ids(checker.advisories("crates.io", "library", "1.0.0").await).is_empty());
         assert_eq!(log.lock().unwrap().len(), 2);
+    }
+
+    /// /v1/query の応答に続きのページがあれば、同じ照会に page_token を付けて最後のページまで
+    /// 読み、全ページの記録で判定する。1 ページ目が記録の無いトークンだけでも続きを読み、
+    /// 空のトークンは最後のページとみなす (#242)。
+    #[tokio::test]
+    async fn every_page_of_a_query_is_read() {
+        let (url, log) = serve_osv(|_, body| {
+            // 最初のページの要求には page_token のキーそのものを付けない
+            let text = match body.get("page_token") {
+                None => r#"{"next_page_token":"page-2"}"#,
+                Some(token) if token == "page-2" => {
+                    r#"{"vulns":[{"id":"TEST-1"}],"next_page_token":"page-3"}"#
+                }
+                Some(token) if token == "page-3" => {
+                    r#"{"vulns":[{"id":"TEST-2"}],"next_page_token":""}"#
+                }
+                Some(_) => return ("400 Bad Request", String::new()),
+            };
+            ("200 OK", text.into())
+        });
+        let checker = OsvChecker::with_api(&url, MAX_CONCURRENT_REQUESTS);
+        assert_eq!(
+            ids(checker.advisories("crates.io", "library", "1.0.0").await),
+            ["TEST-1", "TEST-2"]
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "/v1/query 1.0.0",
+                "/v1/query 1.0.0 page=page-2",
+                "/v1/query 1.0.0 page=page-3",
+            ]
+        );
+    }
+
+    /// 途中のページを取れなければ、読めたページの記録を返さずに照会の失敗にする。失敗は
+    /// 覚えないので、次の呼び出しは 1 ページ目から問い合わせ直す。
+    #[tokio::test]
+    async fn a_failed_page_fails_the_query_until_asked_again() {
+        let (url, log) = serve_osv(|_, body| match body["page_token"].as_str() {
+            None => (
+                "200 OK",
+                r#"{"vulns":[{"id":"TEST-1"}],"next_page_token":"page-2"}"#.into(),
+            ),
+            Some(_) => ("503 Service Unavailable", String::new()),
+        });
+        let checker = OsvChecker::with_api(&url, MAX_CONCURRENT_REQUESTS);
+        for _ in 0..2 {
+            let error = checker
+                .advisories("crates.io", "library", "1.0.0")
+                .await
+                .unwrap_err();
+            assert_eq!(error, "OSV returned status 503 Service Unavailable");
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "/v1/query 1.0.0",
+                "/v1/query 1.0.0 page=page-2",
+                "/v1/query 1.0.0",
+                "/v1/query 1.0.0 page=page-2",
+            ]
+        );
+    }
+
+    /// 前に受け取ったトークンがまた返れば、読み終わらないので照会の失敗にする。
+    #[tokio::test]
+    async fn a_repeated_page_token_fails_the_query() {
+        let (url, log) = serve_osv(|_, body| {
+            let text = match body["page_token"].as_str() {
+                None => r#"{"vulns":[{"id":"TEST-1"}],"next_page_token":"page-2"}"#,
+                Some("page-2") => r#"{"vulns":[{"id":"TEST-2"}],"next_page_token":"page-3"}"#,
+                Some(_) => r#"{"vulns":[{"id":"TEST-3"}],"next_page_token":"page-2"}"#,
+            };
+            ("200 OK", text.into())
+        });
+        let checker = OsvChecker::with_api(&url, MAX_CONCURRENT_REQUESTS);
+        let error = checker
+            .advisories("crates.io", "library", "1.0.0")
+            .await
+            .unwrap_err();
+        assert_eq!(error, "OSV returned the same page token twice");
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "/v1/query 1.0.0",
+                "/v1/query 1.0.0 page=page-2",
+                "/v1/query 1.0.0 page=page-3",
+            ]
+        );
+    }
+
+    /// 続きのページは [`MAX_QUERY_PAGES`] ページ目まで読む。そのページで終われば成功し、
+    /// まだ続きがあれば、それ以上は送らずに照会の失敗にする。
+    #[tokio::test]
+    async fn a_query_reads_at_most_the_page_limit() {
+        for (last_token, expected) in [
+            ("", Ok(vec!["TEST-LAST".to_string()])),
+            (
+                "more",
+                Err(format!("OSV returned more than {MAX_QUERY_PAGES} pages")),
+            ),
+        ] {
+            let (url, log) = serve_osv_after(Duration::ZERO, move |_, body| {
+                let page = body["page_token"]
+                    .as_str()
+                    .map_or(1, |token| token.parse::<usize>().unwrap());
+                let text = if page < MAX_QUERY_PAGES {
+                    format!(r#"{{"next_page_token":"{}"}}"#, page + 1)
+                } else {
+                    format!(
+                        r#"{{"vulns":[{{"id":"TEST-LAST"}}],"next_page_token":"{last_token}"}}"#
+                    )
+                };
+                ("200 OK", text)
+            });
+            let checker = OsvChecker::with_api(&url, MAX_CONCURRENT_REQUESTS);
+            let result = checker.advisories("crates.io", "library", "1.0.0").await;
+            assert_eq!(
+                result.map(|records| records.into_iter().map(|record| record.id).collect()),
+                expected
+            );
+            assert_eq!(log.lock().unwrap().len(), MAX_QUERY_PAGES);
+        }
+    }
+
+    /// 同じ ID の記録が複数のページにあっても、勧告は記録ごとに残す (後の記録の別名や重大度を
+    /// 落とさない)。`check` が返す ID の一覧には 1 回だけ出す。
+    #[tokio::test]
+    async fn a_record_repeated_across_pages_keeps_its_aliases_and_is_listed_once() {
+        let (url, _) = serve_osv(|_, body| {
+            let text = match body["page_token"].as_str() {
+                None => r#"{"vulns":[{"id":"TEST-1"}],"next_page_token":"page-2"}"#,
+                Some(_) => r#"{"vulns":[{"id":"TEST-1","aliases":["MAL-2026-1"]}]}"#,
+            };
+            ("200 OK", text.into())
+        });
+        let checker = OsvChecker::with_api(&url, MAX_CONCURRENT_REQUESTS);
+        let advisories = checker
+            .advisories("crates.io", "library", "1.0.0")
+            .await
+            .unwrap();
+        assert_eq!(advisories.len(), 2);
+        assert!(advisories.iter().any(Advisory::malicious));
+        assert_eq!(
+            checker.check("crates.io", "library", "1.0.0").await,
+            Ok(OsvCheck::Vulnerable(vec!["TEST-1".to_string()]))
+        );
     }
 }
