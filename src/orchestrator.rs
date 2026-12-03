@@ -57,7 +57,7 @@ const DEFAULT_CONCURRENCY: usize = 10;
 /// アダプタ内の `CratesIoRateLimit` が実行全体で守る。
 const CRATES_IO_CONCURRENCY: usize = 8;
 
-/// バージョンチェックの並列度上限 (マニフェスト内の依存関係に対して)。
+/// バージョンチェックの並列度上限 (まとめて確かめる依存に対して。マニフェストをまたぐ)。
 /// 依存数が少ない場合はそれに合わせて並列度を下げる (`dep_count.clamp(1, 16)`)。
 ///
 /// 版の一覧の取得はレジストリ別のセマフォ (`DEFAULT_CONCURRENCY` / `CRATES_IO_CONCURRENCY`) が
@@ -66,10 +66,49 @@ const CRATES_IO_CONCURRENCY: usize = 8;
 /// (`benchmarks/version-check-concurrency/`)。
 const MAX_VERSION_CHECK_CONCURRENCY: usize = 16;
 
-/// マニフェスト内の依存数から並列度を計算する。
+/// まとめて確かめる依存の数から並列度を計算する。
 /// 最小 1、最大 `MAX_VERSION_CHECK_CONCURRENCY`。
 fn version_check_concurrency(dep_count: usize) -> usize {
     dep_count.clamp(1, MAX_VERSION_CHECK_CONCURRENCY)
+}
+
+/// check の段で、依存を確かめる前にマニフェストの順に済ませた準備。
+struct PreparedManifest<'a> {
+    info: &'a ManifestInfo,
+    judge: UpdateJudge,
+    adapter: Arc<dyn RegistryAdapter + Send + Sync>,
+    dependencies: Vec<PendingDependency>,
+}
+
+/// 確かめる依存と、確かめる前に決まったこと。
+struct PendingDependency {
+    dependency: Dependency,
+    /// 版を取得せずに skip する理由 (パッケージの指定 → マニフェスト → 取得元 → pnpm の overrides の順)
+    skip: Option<SkipReason>,
+    /// OSV の判定で比べる lock の版
+    osv_baseline: Option<String>,
+}
+
+/// 同じ並びで確かめる依存の数の列 (マニフェストの順)。
+///
+/// Swift 以外のマニフェストは、続くものをまとめて 1 つの並びにする。Swift はマニフェストごとに
+/// 並びを分け、前のマニフェストが終わってから始める。GitHub のタグの公開日の照会数の上限は、
+/// この実行で解決済みの公開日を数えないので、同じリポジトリを参照するマニフェストを同時に
+/// 確かめると、先に確かめたマニフェストのキャッシュを後のマニフェストが使えなくなる。
+fn check_batches(manifests: &[(Language, usize)]) -> Vec<usize> {
+    let mut batches = Vec::new();
+    let mut pending = 0;
+    for &(language, count) in manifests {
+        if language == Language::Swift {
+            batches.extend([pending, count]);
+            pending = 0;
+        } else {
+            pending += count;
+        }
+    }
+    batches.push(pending);
+    batches.retain(|&count| count > 0);
+    batches
 }
 
 pub use crate::cargo_rollback::audit::{
@@ -822,6 +861,10 @@ impl Orchestrator {
     }
 
     /// チェック phase: 各依存のバージョンを並列取得し、`judge` で判定して `summary` に集約する。
+    ///
+    /// 準備 (設定の解釈と通知・pnpm の overrides の確認・adapter の用意) はマニフェストの順に済ませ、
+    /// 依存はマニフェストをまたいで並列に確かめる (Swift は `check_batches`)。結果とエラーは
+    /// マニフェストの順・依存の順に集める。
     async fn check_phase<'a>(
         &self,
         parsed: Vec<ParsedManifest<'a>>,
@@ -837,122 +880,60 @@ impl Orchestrator {
         let mut pnpm_settings = BTreeMap::new();
         // 出した通知。同じ通知をマニフェストごとに繰り返さない (#108)
         let mut shown_notices = HashSet::new();
-        for ParsedManifest {
-            info,
-            dependencies,
-            skip_reason,
-        } in parsed
-        {
-            let osv_baselines = self.osv_baselines(info, &dependencies).await;
-            let dir = info.path.parent().unwrap_or(&self.args.path);
-            let (filter, policy, notices) = match self.manifest_filter(dir, info.language) {
-                Ok(resolved) => resolved,
-                Err(message) => {
-                    errors.push(OrchestratorError::ManifestParseError {
-                        path: info.path.display().to_string(),
-                        message,
-                    });
-                    continue;
-                }
-            };
-            // 設定を確かめてから通知する。止めたマニフェストについて、採らなかった設定を
-            // 使うような通知を出さない (#167)
-            for notice in unseen_notices(&mut shown_notices, notices) {
-                // 進捗バーの表示中は、バーと混ざらないように出す
-                progress.suspend(|| eprintln!("{notice}"));
-            }
-            let overrides = if info.language == Language::Node
-                && dependencies
-                    .iter()
-                    .any(|dependency| filter.package_filter_skip_reason(dependency).is_none())
-            {
-                let scope = crate::node_scope::node_resolution_directory(&info.path);
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    pnpm_settings.entry(scope.clone())
-                {
-                    entry.insert(auditor.overrides(&scope).await);
-                }
-                match &pnpm_settings[&scope] {
-                    Ok(settings) => Some(settings),
-                    Err(message) => {
-                        errors.push(OrchestratorError::ManifestParseError {
-                            path: info.path.display().to_string(),
-                            message: format!(
-                                "could not verify effective pnpm overrides: {message}"
-                            ),
-                        });
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            if filter.min_age.is_some()
-                && !filter.age_exempt.is_empty()
-                && !dependencies.is_empty()
-                && !matches!(
-                    info.language,
-                    Language::Rust | Language::Go | Language::Swift
+        let mut prepared = Vec::with_capacity(parsed.len());
+        for manifest in parsed {
+            prepared.push(
+                self.prepare_manifest_check(
+                    manifest,
+                    progress,
+                    &mut pnpm_settings,
+                    &mut shown_notices,
+                    auditor,
                 )
-            {
-                progress.suspend(|| eprintln!(
-                    "Notice: age_exempt.github is unavailable for other registries; their dependencies retain the age filter"
-                ));
-            }
-            // 私設のレジストリやリポジトリから取る依存は、公開レジストリの版で判定しない (#91)。
-            let sources = RegistrySources::for_manifest(info, &self.args.path);
-            let sources = &sources;
-            let package_filter = filter.clone();
-            let judge = UpdateJudge::with_time(filter, self.evaluated_at);
-            let judge = &judge;
-            let mut manifest_result = ManifestUpdateResult::new(&info.path, info.language);
-            // 複数 future から共有するため Arc に変換
-            let adapter: Arc<dyn RegistryAdapter + Send + Sync> = if info.language == Language::Mise
-            {
-                Arc::new(MiseAdapter::for_project(dir, policy.cutoff()))
-            } else if info.language == Language::Java {
-                Arc::new(MavenCentralAdapter::for_manifest(
-                    self.client.clone(),
-                    &info.path,
-                ))
-            } else {
-                Arc::from(self.get_adapter(info.language))
-            };
+                .await,
+            );
+        }
 
-            // 依存数に応じて並列度を調整 (1〜4)。
+        let ready: Vec<_> = prepared
+            .iter()
+            .filter_map(|item| item.as_ref().ok())
+            .collect();
+        let sizes: Vec<_> = ready
+            .iter()
+            .map(|manifest| (manifest.info.language, manifest.dependencies.len()))
+            .collect();
+        let mut pending = ready.iter().flat_map(|manifest| {
+            manifest
+                .dependencies
+                .iter()
+                .map(move |dependency| (*manifest, dependency))
+        });
+        let mut outcomes = Vec::with_capacity(total_deps);
+        for batch in check_batches(&sizes) {
             // 結果は入力順で返るため出力順は安定する (`buffered`: ordered)。
             // fetch_versions は内部でレジストリ別の Semaphore を持つため、
             // crates.io のレート制限などは従来どおり尊重される。
             // 各タスクの開始/OSV 開始/完了で `ProgressBar` を直接更新するため、
             // collect 前から `pos` と `msg` が動く。
-            let concurrency = version_check_concurrency(dependencies.len());
-            let results: Vec<OnePassResult> = stream::iter(dependencies)
-                .map(|dep| {
-                    let osv_baseline = osv_baselines.get(dep.manifest_name()).cloned();
-                    let adapter = Arc::clone(&adapter);
+            let tasks: Vec<_> = pending.by_ref().take(batch).collect();
+            let results: Vec<OnePassResult> = stream::iter(tasks)
+                .map(|(manifest, pending)| {
                     let bar = progress_bar.clone();
-                    let override_reason = overrides.and_then(|settings| settings.reason(&dep));
-                    let package_filter = package_filter.package_filter_skip_reason(&dep);
-                    let manifest_reason = skip_reason.clone();
-                    let source_reason = sources.skip_reason(&dep.name);
                     async move {
+                        let dep = pending.dependency.clone();
                         if let Some(ref b) = bar {
                             b.set_message(format!("Checking {}", dep.name));
                         }
-                        let result = if let Some(reason) = package_filter
-                            .or(manifest_reason)
-                            .or(source_reason)
-                            .or_else(|| override_reason.map(SkipReason::PnpmOverride))
-                        {
+                        let result = if let Some(reason) = pending.skip.clone() {
                             OnePassResult::new(UpdateResult::skip(dep, reason))
                         } else {
                             self.process_one_dependency(
                                 dep,
-                                &info.path,
-                                &*adapter,
-                                judge,
+                                &manifest.info.path,
+                                &*manifest.adapter,
+                                &manifest.judge,
                                 bar.as_ref(),
-                                osv_baseline,
+                                pending.osv_baseline.clone(),
                             )
                             .await
                         };
@@ -962,12 +943,25 @@ impl Orchestrator {
                         result
                     }
                 })
-                .buffered(concurrency)
+                .buffered(version_check_concurrency(batch))
                 .collect()
                 .await;
+            outcomes.extend(results);
+        }
 
-            // errors / manifest_result を順序を保って集約 (progress は並列タスク側で更新済み)
-            for result in results {
+        // errors / manifest_result を順序を保って集約 (progress は並列タスク側で更新済み)
+        let mut outcomes = outcomes.into_iter();
+        for item in prepared {
+            let manifest = match item {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
+            let mut manifest_result =
+                ManifestUpdateResult::new(&manifest.info.path, manifest.info.language);
+            for result in outcomes.by_ref().take(manifest.dependencies.len()) {
                 if let Some(err_msg) = result.fetch_error {
                     errors.push(OrchestratorError::RegistryError {
                         package: result.name.clone(),
@@ -980,6 +974,111 @@ impl Orchestrator {
             summary.add_manifest(manifest_result);
         }
         progress.finish_and_clear();
+    }
+
+    /// check の段で、1 つのマニフェストの依存を確かめる準備をする (マニフェストの順に呼ぶ)。
+    ///
+    /// 設定の通知と pnpm の overrides の確認はここで出す。設定を解釈できないなど依存を
+    /// 確かめずに止める場合は、そのマニフェストの位置に出すエラーを返す。
+    async fn prepare_manifest_check<'a>(
+        &self,
+        manifest: ParsedManifest<'a>,
+        progress: &mut Progress,
+        pnpm_settings: &mut BTreeMap<PathBuf, Result<crate::pnpm_overrides::PnpmOverrides, String>>,
+        shown_notices: &mut HashSet<String>,
+        auditor: &impl node_preflight::ExistingLockAuditor,
+    ) -> Result<PreparedManifest<'a>, OrchestratorError> {
+        let ParsedManifest {
+            info,
+            dependencies,
+            skip_reason,
+        } = manifest;
+        let osv_baselines = self.osv_baselines(info, &dependencies).await;
+        let dir = info.path.parent().unwrap_or(&self.args.path);
+        let (filter, policy, notices) =
+            self.manifest_filter(dir, info.language)
+                .map_err(|message| OrchestratorError::ManifestParseError {
+                    path: info.path.display().to_string(),
+                    message,
+                })?;
+        // 設定を確かめてから通知する。止めたマニフェストについて、採らなかった設定を
+        // 使うような通知を出さない (#167)
+        for notice in unseen_notices(shown_notices, notices) {
+            // 進捗バーの表示中は、バーと混ざらないように出す
+            progress.suspend(|| eprintln!("{notice}"));
+        }
+        let overrides = if info.language == Language::Node
+            && dependencies
+                .iter()
+                .any(|dependency| filter.package_filter_skip_reason(dependency).is_none())
+        {
+            let scope = crate::node_scope::node_resolution_directory(&info.path);
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                pnpm_settings.entry(scope.clone())
+            {
+                entry.insert(auditor.overrides(&scope).await);
+            }
+            match &pnpm_settings[&scope] {
+                Ok(settings) => Some(settings),
+                Err(message) => {
+                    return Err(OrchestratorError::ManifestParseError {
+                        path: info.path.display().to_string(),
+                        message: format!("could not verify effective pnpm overrides: {message}"),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        if filter.min_age.is_some()
+            && !filter.age_exempt.is_empty()
+            && !dependencies.is_empty()
+            && !matches!(
+                info.language,
+                Language::Rust | Language::Go | Language::Swift
+            )
+        {
+            progress.suspend(|| eprintln!(
+                "Notice: age_exempt.github is unavailable for other registries; their dependencies retain the age filter"
+            ));
+        }
+        // 私設のレジストリやリポジトリから取る依存は、公開レジストリの版で判定しない (#91)。
+        let sources = RegistrySources::for_manifest(info, &self.args.path);
+        let dependencies = dependencies
+            .into_iter()
+            .map(|dependency| {
+                let skip = filter
+                    .package_filter_skip_reason(&dependency)
+                    .or(skip_reason.clone())
+                    .or(sources.skip_reason(&dependency.name))
+                    .or_else(|| {
+                        overrides
+                            .and_then(|settings| settings.reason(&dependency))
+                            .map(SkipReason::PnpmOverride)
+                    });
+                PendingDependency {
+                    osv_baseline: osv_baselines.get(dependency.manifest_name()).cloned(),
+                    skip,
+                    dependency,
+                }
+            })
+            .collect();
+        let adapter: Arc<dyn RegistryAdapter + Send + Sync> = if info.language == Language::Mise {
+            Arc::new(MiseAdapter::for_project(dir, policy.cutoff()))
+        } else if info.language == Language::Java {
+            Arc::new(MavenCentralAdapter::for_manifest(
+                self.client.clone(),
+                &info.path,
+            ))
+        } else {
+            Arc::from(self.get_adapter(info.language))
+        };
+        Ok(PreparedManifest {
+            info,
+            judge: UpdateJudge::with_time(filter, self.evaluated_at),
+            adapter,
+            dependencies,
+        })
     }
 
     /// Tauri プロジェクトが含まれていれば、npm / crate のバージョンを同期する。
@@ -4643,6 +4742,122 @@ mod tests {
         assert!(second.is_ok());
         assert!(third.is_ok());
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// 依存をマニフェストをまたいで確かめても、結果はマニフェストの順に並び、それぞれ
+    /// 自分の依存だけを持つ。準備で止めたマニフェストのエラーは、その位置に出す。
+    #[tokio::test]
+    async fn dependencies_checked_across_manifests_stay_with_their_manifest() {
+        let dir = TempDir::new().unwrap();
+        for (member, dependencies) in [
+            ("a", "serde = \"1\"\nlog = \"0.4\"\n"),
+            ("b", "regex = \"1\"\n"),
+            ("c", "anyhow = \"1\"\n"),
+        ] {
+            fs::create_dir(dir.path().join(member)).unwrap();
+            fs::write(
+                dir.path().join(member).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{member}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependencies}"
+                ),
+            )
+            .unwrap();
+        }
+        // b の age の設定を解釈できないので、b の依存は確かめずに止める
+        fs::write(
+            dir.path().join("b").join(".npmrc"),
+            "minimum-release-age=one week\n",
+        )
+        .unwrap();
+        // 除外した依存は版を取得せずに skip するので、ネットワークに触れない
+        let args = make_args_with_path(
+            dir.path(),
+            &[
+                "--dry-run",
+                "--no-osv",
+                "--exclude",
+                "serde",
+                "--exclude",
+                "log",
+                "--exclude",
+                "regex",
+                "--exclude",
+                "anyhow",
+            ],
+        );
+        let directories: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|member| dir.path().join(member))
+            .collect();
+        let result = Orchestrator::new(args)
+            .unwrap()
+            .run_directories(&directories)
+            .await;
+
+        let manifests: Vec<_> = result
+            .summary
+            .manifests
+            .iter()
+            .map(|manifest| {
+                (
+                    manifest
+                        .path
+                        .strip_prefix(dir.path())
+                        .unwrap()
+                        .to_path_buf(),
+                    manifest
+                        .results
+                        .iter()
+                        .map(|result| result.package_name().to_string())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            manifests,
+            [
+                (
+                    Path::new("a").join("Cargo.toml"),
+                    vec!["log".to_string(), "serde".to_string()]
+                ),
+                (
+                    Path::new("c").join("Cargo.toml"),
+                    vec!["anyhow".to_string()]
+                ),
+            ]
+        );
+        assert!(
+            matches!(
+                &result.errors[..],
+                [OrchestratorError::ManifestParseError { path, message }]
+                    if Path::new(path).ends_with(Path::new("b").join("Cargo.toml"))
+                        && message.contains(".npmrc")
+            ),
+            "{:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn check_batches_keep_swift_manifests_apart() {
+        assert_eq!(check_batches(&[]), Vec::<usize>::new());
+        assert_eq!(
+            check_batches(&[(Language::Rust, 3), (Language::Node, 2), (Language::Go, 0)]),
+            [5]
+        );
+        // Swift のマニフェストは前後と並びを分け、Swift どうしも 1 つずつにする
+        assert_eq!(
+            check_batches(&[
+                (Language::Rust, 3),
+                (Language::Node, 2),
+                (Language::Swift, 4),
+                (Language::Swift, 1),
+                (Language::Rust, 0),
+                (Language::Go, 5),
+                (Language::Swift, 0),
+            ]),
+            [5, 4, 1, 5]
+        );
     }
 
     #[tokio::test]

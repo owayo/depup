@@ -1,0 +1,5 @@
+scenario,runs,before_median_seconds,before_min_seconds,before_max_seconds,after_median_seconds,after_min_seconds,after_max_seconds,time_reduction_percent
+sixty,10,2.562,1.973,6.882,2.510,2.256,11.913,2.01
+workspace4,10,3.335,2.310,7.636,2.269,2.082,3.001,31.95
+workspace12,10,6.083,5.495,11.872,2.357,2.194,6.384,61.25
+depup-own,10,0.410,0.371,0.695,0.430,0.392,0.945,-4.88
