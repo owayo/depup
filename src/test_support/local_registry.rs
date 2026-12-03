@@ -184,6 +184,13 @@ impl LocalRegistry {
         fs::write(&path, format!("{content}\n")).expect("yank 後の index を書けない");
         self
     }
+
+    /// 公開済みの crate の index ファイルの内容 (Cargo が読むものと同じ。crates.io の
+    /// sparse index の応答と同じ形)
+    pub fn index(&self, name: &str) -> String {
+        let path = self.path().join("index").join(index_relative_path(name));
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()))
+    }
 }
 
 /// crates.io と同じ index のパス規則 (名前を小文字にしてから、長さで振り分ける)

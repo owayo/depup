@@ -132,6 +132,127 @@ struct IndexRelease {
     pubtime: Option<String>,
 }
 
+/// sparse index の 1 行のうち、Cargo の依存解決に関わる部分 (#236)。
+#[derive(Deserialize)]
+struct IndexManifestRecord {
+    name: String,
+    vers: String,
+    #[serde(default)]
+    deps: Vec<IndexDependencyRecord>,
+    #[serde(default)]
+    features: std::collections::BTreeMap<String, Vec<String>>,
+    /// `dep:` / `?/` を使う機能は、古い Cargo が読めないよう別の表に入る
+    #[serde(default)]
+    features2: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    yanked: bool,
+}
+
+#[derive(Deserialize)]
+struct IndexDependencyRecord {
+    /// 依存元のコードでの名前 (リネームしていれば別名)
+    name: String,
+    req: String,
+    #[serde(default)]
+    features: Vec<String>,
+    #[serde(default)]
+    optional: bool,
+    #[serde(default = "default_true")]
+    default_features: bool,
+    #[serde(default)]
+    kind: Option<String>,
+    /// crates.io 以外の registry の index URL。null なら依存元と同じ registry
+    #[serde(default)]
+    registry: Option<String>,
+    /// リネームした依存の実パッケージ名
+    #[serde(default)]
+    package: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 公開済みの 1 版が宣言する依存の種類
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexDependencyKind {
+    Normal,
+    Build,
+    /// 依存元を依存として使う側の解決には入らない
+    Dev,
+}
+
+/// 公開済みの 1 版が宣言する依存 1 件
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDependency {
+    /// 依存元の機能やコードで使う名前 (リネームしていれば別名)
+    pub name: String,
+    /// 実パッケージ名
+    pub package: String,
+    /// 版の要求 (Cargo の書式)
+    pub requirement: String,
+    pub kind: IndexDependencyKind,
+    pub optional: bool,
+    /// 依存先で有効にする機能
+    pub features: Vec<String>,
+    pub default_features: bool,
+    /// 依存元と同じ registry (crates.io) の crate か
+    pub same_registry: bool,
+}
+
+/// sparse index に載った 1 版の依存と機能
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedRelease {
+    pub version: String,
+    pub yanked: bool,
+    pub dependencies: Vec<IndexDependency>,
+    /// `features` と `features2` を合わせた機能の表
+    pub features: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// sparse index の内容から、各版の依存と機能を読む。読めない行・別の名前の行があれば
+/// `None` (一部の版だけで判定しない)。
+pub(crate) fn index_releases(content: &str, package: &str) -> Option<Vec<PublishedRelease>> {
+    let mut releases = Vec::new();
+    for line in content.lines().filter(|line| !line.trim().is_empty()) {
+        let record: IndexManifestRecord = serde_json::from_str(line).ok()?;
+        if !record.name.eq_ignore_ascii_case(package) {
+            return None;
+        }
+        let mut features = record.features;
+        features.extend(record.features2);
+        releases.push(PublishedRelease {
+            version: record.vers,
+            yanked: record.yanked,
+            dependencies: record
+                .deps
+                .into_iter()
+                .map(|dependency| {
+                    let kind = match dependency.kind.as_deref() {
+                        Some("dev") => IndexDependencyKind::Dev,
+                        Some("build") => IndexDependencyKind::Build,
+                        _ => IndexDependencyKind::Normal,
+                    };
+                    IndexDependency {
+                        package: dependency
+                            .package
+                            .unwrap_or_else(|| dependency.name.clone()),
+                        name: dependency.name,
+                        requirement: dependency.req,
+                        kind,
+                        optional: dependency.optional,
+                        features: dependency.features,
+                        default_features: dependency.default_features,
+                        same_registry: dependency.registry.is_none(),
+                    }
+                })
+                .collect(),
+            features,
+        });
+    }
+    (!releases.is_empty()).then_some(releases)
+}
+
 fn index_path(name: &str) -> String {
     let name = name.to_ascii_lowercase();
     match name.len() {
@@ -289,6 +410,30 @@ impl CratesIoAdapter {
             .await
             .ok()?;
         index_candidates(&content, crate_name)
+    }
+
+    /// 公開済みの各版が宣言する依存と機能を sparse index から取る (#236)。
+    ///
+    /// 版の一覧 (`fetch_versions`) と違い、公開者の要否にかかわらず sparse index を使う。
+    /// 依存の宣言は Cargo 自身が解決に使う index のものと同じでなければならないため。
+    pub async fn fetch_published_releases(
+        &self,
+        crate_name: &str,
+    ) -> Result<Vec<PublishedRelease>, RegistryError> {
+        self.validate_crate_name(crate_name)?;
+        let content = self
+            .client
+            .get_text(
+                &self.index_file_url(crate_name),
+                crate_name,
+                self.registry_name(),
+            )
+            .await?;
+        index_releases(&content, crate_name).ok_or_else(|| RegistryError::InvalidResponse {
+            package: crate_name.to_string(),
+            registry: self.registry_name().to_string(),
+            message: "the sparse index entry could not be read".to_string(),
+        })
     }
 
     /// クレート名が crates.io の命名規則に収まっていることを検証する。
@@ -504,6 +649,122 @@ mod tests {
                 "{unusable:?}"
             );
         }
+    }
+
+    /// #236: Cargo の解決に使う依存の宣言を、別名・種類・registry・機能ごと読む
+    const PUBLISHED_INDEX: &str = concat!(
+        r#"{"name":"gpui-base","vers":"0.10.0","deps":["#,
+        r#"{"name":"gpui","req":"=0.3.12","features":["std"],"optional":false,"default_features":false,"target":null,"kind":"normal","registry":null,"package":"gpui-pre"},"#,
+        r#"{"name":"cc","req":"^1","kind":"build","target":"cfg(windows)"},"#,
+        r#"{"name":"tester","req":"^0.1","kind":"dev"},"#,
+        r#"{"name":"extra","req":"^2","optional":true},"#,
+        r#"{"name":"private","req":"^1","registry":"https://example.com/index"}"#,
+        r#"],"features":{"default":["std"]},"features2":{"extra":["dep:extra"]},"yanked":false}"#,
+        "\n",
+        r#"{"name":"GPUI-base","vers":"0.9.0","deps":[],"yanked":true}"#,
+        "\n",
+    );
+
+    #[test]
+    fn index_releases_read_dependency_declarations() {
+        let releases = index_releases(PUBLISHED_INDEX, "gpui-base").unwrap();
+        assert_eq!(releases.len(), 2);
+        let release = &releases[0];
+        assert_eq!(release.version, "0.10.0");
+        assert!(!release.yanked);
+        // 別名の依存は実パッケージ名でも引ける
+        assert_eq!(
+            release.dependencies[0],
+            IndexDependency {
+                name: "gpui".into(),
+                package: "gpui-pre".into(),
+                requirement: "=0.3.12".into(),
+                kind: IndexDependencyKind::Normal,
+                optional: false,
+                features: vec!["std".into()],
+                default_features: false,
+                same_registry: true,
+            }
+        );
+        let kinds: Vec<_> = release
+            .dependencies
+            .iter()
+            .map(|dependency| (dependency.package.as_str(), dependency.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("gpui-pre", IndexDependencyKind::Normal),
+                ("cc", IndexDependencyKind::Build),
+                ("tester", IndexDependencyKind::Dev),
+                ("extra", IndexDependencyKind::Normal),
+                ("private", IndexDependencyKind::Normal),
+            ]
+        );
+        // 省略した項目は Cargo と同じ既定値 (default_features は true)
+        assert!(release.dependencies[1].default_features);
+        assert!(release.dependencies[3].optional);
+        assert!(!release.dependencies[4].same_registry);
+        // `features2` の機能も同じ表に入る
+        assert_eq!(
+            release
+                .features
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["default", "extra"]
+        );
+        // yank 済みの版も残す (lock にある版の依存を確かめるため)。名前の大小は区別しない
+        assert_eq!(releases[1].version, "0.9.0");
+        assert!(releases[1].yanked);
+        // 一部の版だけでは判定しない
+        for unusable in ["", "\n", "not json", r#"{"name":"other","vers":"1.0.0"}"#] {
+            assert!(
+                index_releases(unusable, "gpui-base").is_none(),
+                "{unusable:?}"
+            );
+        }
+        let mixed = format!("{PUBLISHED_INDEX}not json\n");
+        assert!(index_releases(&mixed, "gpui-base").is_none());
+    }
+
+    /// #236: 公開者が要る実行でも、依存の宣言は Cargo と同じ sparse index から取る
+    #[tokio::test]
+    async fn published_releases_come_from_the_sparse_index() {
+        use crate::test_support::http::serve_responses;
+        let (base, handle) = serve_responses(vec![(
+            "GET /gp/ui/gpui-base ",
+            "200 OK\r\n",
+            PUBLISHED_INDEX,
+        )]);
+        let releases = served_adapter(&base)
+            .requiring_publishers(true)
+            .fetch_published_releases("gpui-base")
+            .await
+            .unwrap();
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0].dependencies[0].package, "gpui-pre");
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreadable_published_releases_are_an_error() {
+        use crate::test_support::http::serve_responses;
+        for (status, body) in [("404 Not Found\r\n", ""), ("200 OK\r\n", "not json")] {
+            let (base, handle) = serve_responses(vec![("GET /gp/ui/gpui-base ", status, body)]);
+            let result = served_adapter(&base)
+                .fetch_published_releases("gpui-base")
+                .await;
+            assert!(result.is_err(), "{status:?} {body:?}");
+            handle.join().unwrap();
+        }
+        // URL に埋め込めない名前は問い合わせない
+        assert!(
+            CratesIoAdapter::new(HttpClient::new().unwrap())
+                .fetch_published_releases("../serde")
+                .await
+                .is_err()
+        );
     }
 
     /// 決めた応答を返すサーバを、sparse index と API の両方の起点にする。
