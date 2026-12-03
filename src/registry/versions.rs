@@ -13,6 +13,9 @@ pub type VersionCache = Arc<Mutex<HashMap<(Language, String), Vec<VersionInfo>>>
 type VersionFetchLocks = Arc<Mutex<HashMap<(Language, String), Arc<Mutex<()>>>>>;
 /// (言語, パッケージのキャッシュキー, 版) → 公開日 (公開日が無いと分かった版は `None`)
 type ReleaseDates = Mutex<HashMap<(Language, String, String), Option<DateTime<Utc>>>>;
+/// crate 名 (小文字) → sparse index に載った各版の依存。取得できなかったときは理由
+pub(crate) type PublishedReleases =
+    Mutex<HashMap<String, Arc<Result<Vec<super::PublishedRelease>, String>>>>;
 
 /// 通常チェック・同期・lock 監査で同じ取得状態を共有する。
 pub(crate) struct VersionFetcher {
@@ -20,6 +23,9 @@ pub(crate) struct VersionFetcher {
     fetch_locks: VersionFetchLocks,
     /// 解決した公開日。レジストリが公開日を持たないと答えた版 (`None`) も覚え、問い合わせ直さない
     release_dates: ReleaseDates,
+    /// crates.io の各版が宣言する依存 (#236)。Cargo の直接依存の要求をそろえる段だけが、
+    /// 要る crate について遅延して取る。失敗も覚え、同じ実行で問い合わせ直さない
+    pub(crate) published: PublishedReleases,
     general_semaphore: Semaphore,
     crates_io_semaphore: Semaphore,
 }
@@ -42,6 +48,7 @@ impl VersionFetcher {
             cache: Arc::new(Mutex::new(HashMap::new())),
             fetch_locks: Arc::new(Mutex::new(HashMap::new())),
             release_dates: Mutex::new(HashMap::new()),
+            published: Mutex::new(HashMap::new()),
             general_semaphore: Semaphore::new(general_concurrency),
             crates_io_semaphore: Semaphore::new(crates_io_concurrency),
         }
@@ -182,6 +189,41 @@ impl VersionFetcher {
             .await
             .insert(Self::cache_key(adapter, package), versions.clone());
         Ok(versions)
+    }
+
+    /// crates.io の sparse index から、公開済みの各版が宣言する依存を取る (#236)。
+    /// 同じ crate の取得は実行全体で 1 回にまとめ、失敗も結果として共有する。
+    pub(crate) async fn published_releases(
+        &self,
+        adapter: &super::CratesIoAdapter,
+        package: &str,
+    ) -> Arc<Result<Vec<super::PublishedRelease>, String>> {
+        let key = package.to_ascii_lowercase();
+        if let Some(cached) = self.published.lock().await.get(&key) {
+            return Arc::clone(cached);
+        }
+        let fetch_lock = {
+            let mut locks = self.fetch_locks.lock().await;
+            Arc::clone(
+                locks
+                    .entry((Language::Rust, format!("\0index\0{key}")))
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = fetch_lock.lock().await;
+        if let Some(cached) = self.published.lock().await.get(&key) {
+            return Arc::clone(cached);
+        }
+        let result = {
+            let _permit = self.crates_io_semaphore.acquire().await.unwrap();
+            adapter
+                .fetch_published_releases(package)
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let result = Arc::new(result);
+        self.published.lock().await.insert(key, Arc::clone(&result));
+        result
     }
 
     /// 監査中に取得済みの版一覧 (レジストリへは問い合わせない)

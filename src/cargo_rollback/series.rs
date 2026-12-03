@@ -6,7 +6,7 @@
 
 /// Cargo が 1 つの lock に 1 版しか置けない semver 互換の系列。
 /// `1.2.3` → `Major(1)`、`0.2.3` → `Minor(2)`、`0.0.3` → `Patch(3)`。prerelease / build metadata は系列に影響しない
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SemverSeries {
     Major(u64),
     Minor(u64),
@@ -15,14 +15,20 @@ pub enum SemverSeries {
 
 /// `semver::Version` として読めなければ None
 pub fn semver_series(version: &str) -> Option<SemverSeries> {
-    let version = semver::Version::parse(version).ok()?;
-    Some(if version.major != 0 {
+    semver::Version::parse(version)
+        .ok()
+        .map(|version| version_series(&version))
+}
+
+/// 読み取り済みの版の系列
+pub fn version_series(version: &semver::Version) -> SemverSeries {
+    if version.major != 0 {
         SemverSeries::Major(version.major)
     } else if version.minor != 0 {
         SemverSeries::Minor(version.minor)
     } else {
         SemverSeries::Patch(version.patch)
-    })
+    }
 }
 
 /// 両方が読めて同じ系列なら true

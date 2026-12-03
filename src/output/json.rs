@@ -7,7 +7,8 @@
 #[cfg(test)]
 use crate::domain::Language;
 use crate::domain::{
-    GitReference, ManifestUpdateResult, SkipReason, SubmoduleResult, UpdateResult, UpdateSummary,
+    CargoRequirementConflict, GitReference, ManifestUpdateResult, SkipReason, SubmoduleResult,
+    UpdateResult, UpdateSummary,
 };
 use crate::orchestrator::OrchestratorResult;
 use crate::output::{OutputFormatter, Verbosity};
@@ -106,6 +107,9 @@ struct JsonUpdate {
     osv_risk_tradeoff: Option<crate::osv::RiskTradeoff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     age_exemption: Option<crate::update::AgeExemption>,
+    /// 同じ Cargo workspace の直接依存の要求に合わせて、judge の更新先から下げた理由 (#236)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cargo_requirement: Option<CargoRequirementConflict>,
     /// パッケージ名
     name: String,
     /// 種別: `registry` または `git`
@@ -173,6 +177,9 @@ struct JsonSkip {
     released_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     osv: Option<crate::domain::OsvBlocked>,
+    /// Cargo の直接依存の要求で据え置いた理由 (#236)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cargo_requirement: Option<CargoRequirementConflict>,
 }
 
 impl JsonFormatter {
@@ -201,6 +208,8 @@ impl JsonFormatter {
             SkipReason::ParseError(msg) => format!("parse_error: {}", msg),
             SkipReason::ChangeLevelLimited(level) => format!("change_level_limited: {}", level),
             SkipReason::TauriSync(series) => format!("tauri_sync: {series}"),
+            // 中身は `cargo_requirement` に構造化して出す (OSV の `osv` と同じ扱い)
+            SkipReason::CargoRequirement(_) => "cargo_requirement".to_string(),
         }
     }
 
@@ -212,6 +221,7 @@ impl JsonFormatter {
             age_exemption,
             write_error,
             osv_risk_tradeoff,
+            cargo_requirement,
             ..
         } = result
         else {
@@ -225,6 +235,7 @@ impl JsonFormatter {
             Some(JsonUpdate {
                 osv_risk_tradeoff: osv_risk_tradeoff.clone(),
                 age_exemption: age_exemption.clone(),
+                cargo_requirement: cargo_requirement.clone(),
                 name: dependency.name.clone(),
                 kind: "git",
                 from,
@@ -242,6 +253,7 @@ impl JsonFormatter {
             Some(JsonUpdate {
                 osv_risk_tradeoff: osv_risk_tradeoff.clone(),
                 age_exemption: age_exemption.clone(),
+                cargo_requirement: cargo_requirement.clone(),
                 name: dependency.name.clone(),
                 kind: "registry",
                 // `to` はレジストリが返す生の値なので、`from` も同じ書式
@@ -270,11 +282,13 @@ impl JsonFormatter {
         let skips: Vec<JsonSkip> = manifest
             .skips()
             .filter(|result| {
+                // OSV の候補枯渇と Cargo の要求による据え置きは、利用者が手を打つ診断なので常に出す
                 self.verbosity == Verbosity::Verbose
                     || matches!(
                         result,
                         UpdateResult::Skip {
-                            reason: SkipReason::KnownVulnerabilities(_),
+                            reason: SkipReason::KnownVulnerabilities(_)
+                                | SkipReason::CargoRequirement(_),
                             ..
                         }
                     )
@@ -297,6 +311,10 @@ impl JsonFormatter {
                             SkipReason::KnownVulnerabilities(diagnostic) => {
                                 Some(diagnostic.clone())
                             }
+                            _ => None,
+                        },
+                        cargo_requirement: match reason {
+                            SkipReason::CargoRequirement(conflict) => Some(conflict.clone()),
                             _ => None,
                         },
                     })

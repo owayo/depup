@@ -28,7 +28,8 @@ pub use summary::{
     SubmoduleOutcome, SubmoduleResult, UpdateSummary,
 };
 pub use update_result::{
-    AgeWaitingVersion, OsvBlocked, SkipReason, UpdateCancellation, UpdateResult,
+    AgeWaitingVersion, CargoRequirementConflict, OsvBlocked, SkipReason, UpdateCancellation,
+    UpdateResult,
 };
 pub(crate) use version_spec::is_partial_release;
 pub use version_spec::{

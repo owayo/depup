@@ -615,6 +615,91 @@ fn try_parse_git_source(table: &toml::map::Map<String, Value>) -> Option<GitSour
     Some(GitSource::new(url, reference))
 }
 
+/// Cargo.toml のうち、依存解決にどの宣言が効くかを決める表のキー (#236)。
+///
+/// `[workspace.dependencies]` の宣言は、どこかのパッケージが `workspace = true` で継承した
+/// ときだけ解決に入る。`[patch.crates-io]` と `[replace]` で差し替えた crate は、
+/// crates.io の公開版の依存の宣言で照合できない。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CargoResolutionKeys {
+    /// パッケージ自身の依存の表 (target 固有の表も含む) の依存キー
+    pub own: std::collections::BTreeSet<String>,
+    /// そのうち `workspace = true` で `[workspace.dependencies]` から継承したキー
+    pub inherited: std::collections::BTreeSet<String>,
+    /// `[workspace.dependencies]` の依存キー
+    pub workspace: std::collections::BTreeSet<String>,
+    /// `[patch.crates-io]` (crates.io の index の URL を書いた表も) と `[replace]` で
+    /// 差し替えた実パッケージ名 (小文字)
+    pub patched: std::collections::BTreeSet<String>,
+}
+
+/// Cargo.toml を TOML として読み、[`CargoResolutionKeys`] を返す。読めなければ `None`
+pub fn cargo_resolution_keys(content: &str) -> Option<CargoResolutionKeys> {
+    let toml = toml::from_str::<Value>(crate::manifest::split_utf8_bom(content).1).ok()?;
+    let mut keys = CargoResolutionKeys::default();
+    let mut read_package_table = |table: Option<&Value>| {
+        for (key, value) in table.and_then(Value::as_table).into_iter().flatten() {
+            keys.own.insert(key.clone());
+            if value.get("workspace").and_then(Value::as_bool) == Some(true) {
+                keys.inherited.insert(key.clone());
+            }
+        }
+    };
+    const SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    for section in SECTIONS {
+        read_package_table(toml.get(section));
+    }
+    for config in toml
+        .get("target")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values())
+    {
+        for section in SECTIONS {
+            read_package_table(config.get(section));
+        }
+    }
+    keys.workspace = toml
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Value::as_table)
+        .map(|table| table.keys().cloned().collect())
+        .unwrap_or_default();
+    let crates_io = |registry: &str| {
+        registry == "crates-io"
+            || registry.trim_end_matches('/') == "https://github.com/rust-lang/crates.io-index"
+            || registry.contains("index.crates.io")
+    };
+    for (registry, patches) in toml
+        .get("patch")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flatten()
+    {
+        if !crates_io(registry) {
+            continue;
+        }
+        for (key, value) in patches.as_table().into_iter().flatten() {
+            let package = value.get("package").and_then(Value::as_str).unwrap_or(key);
+            keys.patched.insert(package.to_ascii_lowercase());
+        }
+    }
+    // `[replace]` のキーは package ID の仕様 (`foo:1.0.0` / `foo@1.0.0` / `<URL>#foo@1.0.0`)
+    for spec in toml
+        .get("replace")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(|table| table.keys())
+    {
+        let spec = spec
+            .rsplit_once('#')
+            .map_or(spec.as_str(), |(_, name)| name);
+        let name = spec.split([':', '@']).next().unwrap_or(spec);
+        keys.patched.insert(name.to_ascii_lowercase());
+    }
+    Some(keys)
+}
+
 /// git 依存に対応する VersionSpec を組み立てる。
 /// raw/version は branch/tag/rev の表示名を保持する (更新判定・出力表示で利用)。
 fn git_reference_spec(reference: &GitReference) -> VersionSpec {
@@ -631,6 +716,43 @@ fn git_reference_spec(reference: &GitReference) -> VersionSpec {
 mod tests {
     use super::*;
     use crate::domain::VersionSpecKind;
+
+    /// #236: どの宣言が Cargo の解決に効くかを決める表のキー
+    #[test]
+    fn resolution_keys_separate_own_inherited_workspace_and_patched() {
+        let keys = cargo_resolution_keys(
+            "\u{feff}[package]\nname = \"app\"\n\n\
+             [dependencies]\nserde = \"1\"\ngpui = { workspace = true }\n\n\
+             [dev-dependencies]\ntester = \"0.1\"\n\n\
+             [build-dependencies]\ncc = { workspace = true, features = [\"parallel\"] }\n\n\
+             [target.'cfg(windows)'.dependencies]\nwinapi = \"0.3\"\n\n\
+             [workspace.dependencies]\ngpui = { package = \"gpui-pre\", version = \"=0.3.9\" }\n\
+             cc = \"1\"\nunused = \"2\"\n\n\
+             [patch.crates-io]\nPatched = { path = \"vendor/patched\" }\n\
+             renamed = { package = \"Real-Name\", git = \"https://example.com/real\" }\n\n\
+             [patch.'https://github.com/rust-lang/crates.io-index']\nindexed = { path = \"x\" }\n\n\
+             [patch.'https://example.com/other-index']\nother = { path = \"y\" }\n\n\
+             [replace]\n\"foo:0.1.0\" = { path = \"foo\" }\n\
+             \"https://github.com/rust-lang/crates.io-index#Bar@1.0.0\" = { path = \"bar\" }\n",
+        )
+        .unwrap();
+        let set = |items: &[&str]| -> std::collections::BTreeSet<String> {
+            items.iter().map(|item| item.to_string()).collect()
+        };
+        assert_eq!(keys.own, set(&["cc", "gpui", "serde", "tester", "winapi"]));
+        assert_eq!(keys.inherited, set(&["cc", "gpui"]));
+        assert_eq!(keys.workspace, set(&["cc", "gpui", "unused"]));
+        // crates.io の差し替えだけを、実パッケージ名 (小文字) で数える
+        assert_eq!(
+            keys.patched,
+            set(&["bar", "foo", "indexed", "patched", "real-name"])
+        );
+        assert!(cargo_resolution_keys("not = [toml").is_none());
+        assert_eq!(
+            cargo_resolution_keys("[package]\nname = \"empty\"\n"),
+            Some(CargoResolutionKeys::default())
+        );
+    }
 
     fn parse(content: &str) -> Result<Vec<Dependency>, ManifestError> {
         CargoTomlParser.parse(content)

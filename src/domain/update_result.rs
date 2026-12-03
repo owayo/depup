@@ -36,6 +36,23 @@ pub struct AgeWaitingVersion {
     pub eligible_at: DateTime<Utc>,
 }
 
+/// Cargo の同じ workspace の直接依存どうしの版の要求に合わせるため、judge が選んだ更新先を
+/// 変えた理由 (#236)。下げた更新と、据え置いた宣言の両方に付く。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CargoRequirementConflict {
+    /// judge が最初に選んだ更新先
+    pub candidate: String,
+    /// その更新先と両立しなかった要求 (`gpui-base 0.10.0 requires gpui-pre =0.3.12`)
+    pub requirements: Vec<String>,
+}
+
+impl fmt::Display for CargoRequirementConflict {
+    /// `0.3.13 (gpui-base 0.10.0 requires gpui-pre =0.3.12)`
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.candidate, self.requirements.join("; "))
+    }
+}
+
 /// 依存関係の更新がスキップされた理由
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +98,9 @@ pub enum SkipReason {
     /// Tauri の npm パッケージと tauri crate の major.minor を揃えるため、judge の更新を
     /// 取り消して今の版に据え置いた (内側の値は据え置いた major.minor。#154)
     TauriSync(String),
+    /// 同じ Cargo workspace の直接依存の要求 (公開版が課す要求や、同じ crate の別の宣言) と
+    /// 両立する更新先が無いので、今の要求に据え置いた (#236)
+    CargoRequirement(CargoRequirementConflict),
 }
 
 impl fmt::Display for SkipReason {
@@ -118,6 +138,9 @@ impl fmt::Display for SkipReason {
             }
             SkipReason::TauriSync(series) => {
                 write!(f, "held at {series} to match the other Tauri packages")
+            }
+            SkipReason::CargoRequirement(conflict) => {
+                write!(f, "Cargo requirements exclude {conflict}")
             }
         }
     }
@@ -158,6 +181,9 @@ pub enum UpdateResult {
         write_error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancellation: Option<UpdateCancellation>,
+        /// 同じ Cargo workspace の直接依存の要求に合わせて、judge の更新先から下げた (#236)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cargo_requirement: Option<CargoRequirementConflict>,
     },
     /// 依存関係の更新がスキップされた
     Skip {
@@ -191,6 +217,7 @@ impl UpdateResult {
             age_exemption: None,
             write_error: None,
             cancellation: None,
+            cargo_requirement: None,
         }
     }
 
@@ -219,7 +246,19 @@ impl UpdateResult {
             age_exemption: None,
             write_error: None,
             cancellation: None,
+            cargo_requirement: None,
         }
+    }
+
+    /// Cargo の直接依存の要求に合わせて更新先を下げた理由を紐付ける。`Skip` 結果に対しては no-op
+    pub fn with_cargo_requirement(mut self, conflict: CargoRequirementConflict) -> Self {
+        if let Self::Update {
+            cargo_requirement, ..
+        } = &mut self
+        {
+            *cargo_requirement = Some(conflict);
+        }
+        self
     }
 
     /// OSV チェックで除外した候補リストを Update 結果に紐付ける。

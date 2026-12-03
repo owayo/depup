@@ -39,7 +39,7 @@ pub use cargo_lock::{
     parse_lock_packages, parse_registry_entries, read_git_entries, read_lock_packages,
     read_registry_entries,
 };
-pub use cargo_toml::CargoTomlParser;
+pub use cargo_toml::{CargoResolutionKeys, CargoTomlParser, cargo_resolution_keys};
 pub use composer_json::ComposerJsonParser;
 pub(crate) use detector::strip_gradle_comments;
 pub use detector::{

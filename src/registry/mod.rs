@@ -23,7 +23,11 @@ mod rubygems;
 pub(crate) mod versions;
 
 pub use client::HttpClient;
-pub use crates_io::{CratesIoAdapter, CratesIoRateLimit};
+#[cfg(test)]
+pub(crate) use crates_io::index_releases;
+pub use crates_io::{
+    CratesIoAdapter, CratesIoRateLimit, IndexDependency, IndexDependencyKind, PublishedRelease,
+};
 pub(crate) use git_remote::redact_url;
 pub use git_remote::{GitRemote, GitRemoteError, GitRemoteRefs, parse_ls_remote_output};
 pub use github_tags::GitHubTagsAdapter;
