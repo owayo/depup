@@ -76,7 +76,57 @@ struct OsvResponse {
     vulns: Vec<OsvVuln>,
 }
 
+impl OsvResponse {
+    /// 判定に使う脆弱性の一覧にする。取り下げた記録と、RustSec の informational な記録は数えない。
+    fn into_advisories(self, ecosystem: &str, name: &str) -> Vec<Advisory> {
+        self.vulns
+            .into_iter()
+            .filter(|record| record.withdrawn.is_none() && !record.informational(ecosystem, name))
+            .map(|record| record.into_advisory(ecosystem, name))
+            .collect()
+    }
+}
+
 impl OsvVuln {
+    /// RustSec の informational な勧告 (`unmaintained`・`unsound`・`notice` など) か。
+    ///
+    /// RustSec は、保守の終了・健全性の問題・告知を脆弱性と分けて informational とし、
+    /// OSV では affected の `database_specific.informational` に種類を入れる。修正版の無い
+    /// 告知は全版に付くので、脆弱性として数えると、どの版へも更新できないうえに、候補を
+    /// 1 版ずつ問い合わせることになる (#240)。同じ問題を脆弱性として登録した別の
+    /// データベース (GHSA など) の記録は、別の要素として返るので、そちらで判定する。
+    /// 問い合わせたパッケージの affected で判定し、一致するものが無ければ全体で判定する。
+    fn informational(&self, ecosystem: &str, name: &str) -> bool {
+        let entries: Vec<_> = self.affected.as_array().into_iter().flatten().collect();
+        let matching: Vec<_> = entries
+            .iter()
+            .copied()
+            .filter(|affected| Self::is_package(affected, ecosystem, name))
+            .collect();
+        let considered = if matching.is_empty() {
+            entries
+        } else {
+            matching
+        };
+        considered.iter().any(|affected| {
+            affected
+                .pointer("/database_specific/informational")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| !kind.trim().is_empty())
+        })
+    }
+
+    fn is_package(affected: &serde_json::Value, ecosystem: &str, name: &str) -> bool {
+        affected
+            .pointer("/package/ecosystem")
+            .and_then(serde_json::Value::as_str)
+            == Some(ecosystem)
+            && affected
+                .pointer("/package/name")
+                .and_then(serde_json::Value::as_str)
+                == Some(name)
+    }
+
     fn into_advisory(self, ecosystem: &str, name: &str) -> Advisory {
         let ratings = |value: &serde_json::Value| -> Vec<policy::RawSeverity> {
             value
@@ -96,16 +146,7 @@ impl OsvVuln {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|affected| {
-                affected
-                    .pointer("/package/ecosystem")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(ecosystem)
-                    && affected
-                        .pointer("/package/name")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(name)
-            })
+            .filter(|affected| Self::is_package(affected, ecosystem, name))
             .flat_map(|affected| ratings(&affected["severity"]))
             .collect();
         let severity = if package_ratings.is_empty() {
@@ -275,12 +316,7 @@ impl OsvChecker {
             .await
             .map_err(|e| format!("OSV response parse error: {}", e))?;
 
-        let records = parsed
-            .vulns
-            .into_iter()
-            .filter(|record| record.withdrawn.is_none())
-            .map(|record| record.into_advisory(ecosystem, name))
-            .collect::<Vec<_>>();
+        let records = parsed.into_advisories(ecosystem, name);
         self.cache.lock().await.insert(key, records.clone());
         Ok(records)
     }
@@ -529,6 +565,78 @@ mod tests {
         assert_eq!(parsed.vulns.len(), 2);
         assert_eq!(parsed.vulns[0].id, "GHSA-xxxx-yyyy-zzzz");
         assert_eq!(parsed.vulns[1].id, "CVE-2024-12345");
+    }
+
+    /// OSV.dev が chrono 0.4.0 に返す形 (#240): 実際の脆弱性 1 件と、全版に付く
+    /// informational な勧告 1 件。取り下げた記録も混ぜる。
+    const CHRONO_RESPONSE: &str = r#"{"vulns":[
+        {"id":"RUSTSEC-2020-0159",
+         "affected":[{"package":{"name":"chrono","ecosystem":"crates.io"},
+                      "ranges":[{"type":"SEMVER","events":[{"introduced":"0.0.0-0"},{"fixed":"0.4.20"}]}],
+                      "database_specific":{"categories":["memory-corruption"],"cvss":null,"informational":null}}]},
+        {"id":"RUSTSEC-2026-0543",
+         "database_specific":{"license":"CC0-1.0"},
+         "affected":[{"package":{"name":"chrono","ecosystem":"crates.io"},
+                      "ranges":[{"type":"SEMVER","events":[{"introduced":"0.0.0-0"}]}],
+                      "database_specific":{"categories":[],"cvss":null,"informational":"unmaintained"}}]},
+        {"id":"GHSA-withdrawn","withdrawn":"2026-01-01T00:00:00Z",
+         "affected":[{"package":{"name":"chrono","ecosystem":"crates.io"}}]}
+    ]}"#;
+
+    fn advisory_ids(json: &str, ecosystem: &str, name: &str) -> Vec<String> {
+        serde_json::from_str::<OsvResponse>(json)
+            .unwrap()
+            .into_advisories(ecosystem, name)
+            .into_iter()
+            .map(|advisory| advisory.id)
+            .collect()
+    }
+
+    #[test]
+    fn informational_and_withdrawn_records_are_not_vulnerabilities() {
+        assert_eq!(
+            advisory_ids(CHRONO_RESPONSE, "crates.io", "chrono"),
+            ["RUSTSEC-2020-0159"]
+        );
+    }
+
+    #[test]
+    fn every_informational_kind_is_excluded_but_an_empty_kind_is_not() {
+        for (kind, counted) in [
+            ("\"unsound\"", false),
+            ("\"notice\"", false),
+            ("\"other-kind\"", false),
+            ("\"\"", true),
+            ("null", true),
+        ] {
+            let json = format!(
+                r#"{{"vulns":[{{"id":"RUSTSEC-0000-0001","affected":[{{
+                    "package":{{"name":"demo","ecosystem":"crates.io"}},
+                    "database_specific":{{"informational":{kind}}}}}]}}]}}"#
+            );
+            assert_eq!(
+                !advisory_ids(&json, "crates.io", "demo").is_empty(),
+                counted,
+                "informational = {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn informational_is_judged_on_the_queried_package_entry() {
+        // 別のパッケージの affected にだけ informational がある記録は、問い合わせた
+        // パッケージにとっては脆弱性のまま
+        let json = r#"{"vulns":[{"id":"RUSTSEC-0000-0002","affected":[
+            {"package":{"name":"other","ecosystem":"crates.io"},
+             "database_specific":{"informational":"unmaintained"}},
+            {"package":{"name":"demo","ecosystem":"crates.io"},
+             "database_specific":{"informational":null}}]}]}"#;
+        assert_eq!(
+            advisory_ids(json, "crates.io", "demo"),
+            ["RUSTSEC-0000-0002"]
+        );
+        // 問い合わせたパッケージの affected が無ければ、記録全体で判定する
+        assert!(advisory_ids(json, "crates.io", "absent").is_empty());
     }
 
     #[test]
