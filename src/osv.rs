@@ -15,7 +15,11 @@ mod policy;
 pub(crate) use policy::Assessment;
 pub use policy::{Advisory, AdvisoryGroup, RiskTradeoff, Severity};
 
-type AdvisoryCache = std::collections::HashMap<(String, String, String), Vec<Advisory>>;
+/// 照会の結果を (エコシステム, 名前, 版) ごとに持つ。同じ版を同時に問い合わせたときは
+/// 先の照会を待ち、POST を 1 回にまとめる。成功した結果 (脆弱性なしの空も) だけを覚え、
+/// 失敗は覚えないので、次の呼び出しが問い合わせ直す。
+type AdvisoryCache =
+    std::collections::HashMap<(String, String, String), Arc<tokio::sync::OnceCell<Vec<Advisory>>>>;
 #[cfg(test)]
 type MockAdvisories = std::collections::HashMap<String, Result<Vec<Advisory>, String>>;
 
@@ -37,6 +41,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct OsvChecker {
     client: Arc<Client>,
+    /// 照会の宛先 (テストでは手元のサーバへ向ける)
+    query_url: Arc<str>,
     cache: Arc<tokio::sync::Mutex<AdvisoryCache>>,
     #[cfg(test)]
     mock_versions: Option<Arc<MockAdvisories>>,
@@ -200,6 +206,7 @@ impl OsvChecker {
             .map_err(|e| format!("failed to build OSV HTTP client: {}", e))?;
         Ok(Self {
             client: Arc::new(client),
+            query_url: OSV_QUERY_URL.into(),
             cache: Arc::new(tokio::sync::Mutex::new(AdvisoryCache::new())),
             #[cfg(test)]
             mock_versions: None,
@@ -252,6 +259,14 @@ impl OsvChecker {
         checker
     }
 
+    /// 照会の宛先を手元のサーバへ向けたチェッカ。
+    #[cfg(test)]
+    fn with_query_url(url: &str) -> Self {
+        let mut checker = Self::new().unwrap();
+        checker.query_url = url.into();
+        checker
+    }
+
     /// `name @ version` が `ecosystem` 上で脆弱と判定されるかを返す。
     ///
     /// API 呼び出しに失敗した場合はエラーメッセージを返す
@@ -291,9 +306,20 @@ impl OsvChecker {
             });
         }
         let key = (ecosystem.to_owned(), name.to_owned(), version.to_owned());
-        if let Some(cached) = self.cache.lock().await.get(&key) {
-            return Ok(cached.clone());
-        }
+        let entry = Arc::clone(self.cache.lock().await.entry(key).or_default());
+        entry
+            .get_or_try_init(|| self.query(ecosystem, name, version))
+            .await
+            .cloned()
+    }
+
+    /// OSV.dev に `name @ version` を問い合わせ、判定に使う脆弱性の一覧を返す。
+    async fn query(
+        &self,
+        ecosystem: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<Vec<Advisory>, String> {
         let query = OsvQuery {
             package: OsvPackageRef { name, ecosystem },
             version,
@@ -301,7 +327,7 @@ impl OsvChecker {
 
         let response = self
             .client
-            .post(OSV_QUERY_URL)
+            .post(&*self.query_url)
             .json(&query)
             .send()
             .await
@@ -316,9 +342,7 @@ impl OsvChecker {
             .await
             .map_err(|e| format!("OSV response parse error: {}", e))?;
 
-        let records = parsed.into_advisories(ecosystem, name);
-        self.cache.lock().await.insert(key, records.clone());
-        Ok(records)
+        Ok(parsed.into_advisories(ecosystem, name))
     }
 
     /// 複数版が共存する lock では、パッケージ全体の前後の集合を比べる。
@@ -652,5 +676,82 @@ mod tests {
         assert!(body.contains("\"name\":\"lodash\""));
         assert!(body.contains("\"ecosystem\":\"npm\""));
         assert!(body.contains("\"version\":\"4.17.20\""));
+    }
+
+    /// 受けた要求に、少し遅らせて `body` を返すサーバを立てる。宛先の URL と、受けた接続の数を返す。
+    fn serve_slowly(body: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                // 応答を遅らせ、同じ版の照会が重なるようにする
+                std::thread::sleep(Duration::from_millis(200));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{address}/v1/query"), accepted)
+    }
+
+    /// 同じ版を同時に問い合わせても POST は 1 回にまとめ、結果を分け合う。
+    /// マニフェストをまたいで依存を並列に確かめると、同じ crate の同じ版を同時に問い合わせる。
+    #[tokio::test]
+    async fn concurrent_lookups_of_the_same_version_share_one_request() {
+        let (url, accepted) = serve_slowly(r#"{"vulns":[{"id":"TEST-1"}]}"#);
+        let checker = OsvChecker::with_query_url(&url);
+        let (first, second) = tokio::join!(
+            checker.advisories("crates.io", "library", "1.0.0"),
+            checker.advisories("crates.io", "library", "1.0.0"),
+        );
+        let first = first.unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .map(|advisory| advisory.id.as_str())
+                .collect::<Vec<_>>(),
+            ["TEST-1"]
+        );
+        assert_eq!(second.unwrap(), first);
+        // 覚えた結果を使い、問い合わせ直さない
+        checker
+            .advisories("crates.io", "library", "1.0.0")
+            .await
+            .unwrap();
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// 失敗した照会は覚えず、次の呼び出しが問い合わせ直す。
+    #[tokio::test]
+    async fn a_failed_lookup_is_retried_by_the_next_call() {
+        let (base, handle) = crate::test_support::http::serve_responses(vec![
+            ("POST /v1/query ", "503 Service Unavailable\r\n", ""),
+            ("POST /v1/query ", "200 OK\r\n", r#"{"vulns":[]}"#),
+        ]);
+        let checker = OsvChecker::with_query_url(&format!("{base}/v1/query"));
+        let error = checker
+            .advisories("crates.io", "library", "1.0.0")
+            .await
+            .unwrap_err();
+        assert!(error.contains("503"), "{error}");
+        assert!(
+            checker
+                .advisories("crates.io", "library", "1.0.0")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        handle.join().unwrap();
     }
 }
