@@ -8,6 +8,7 @@ use crate::manifest::{GRADLE_WRAPPER_FILES, GRADLE_WRAPPER_PROPERTIES, detect_ma
 use crate::node_scope::node_resolution_directory;
 use crate::orchestrator::OrchestratorResult;
 use crate::package_manager::{InstallResult, InstallScope, PreparedInstall, SystemPackageManager};
+use managers::ResolvedManagers;
 // 報告に出すパスは Windows の `\\?\` を外して見せる (#126)
 use crate::user_path::for_display;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,11 @@ struct Task {
     trees: Vec<FileGuard>,
     tree_links: BTreeMap<PathBuf, FileGuard>,
     package_manager_pins: Vec<PackageManagerPin>,
+    /// この Node のタスクのパッケージマネージャーについて、この実行で更新した mise の宣言を
+    /// 書いた設定 (解決済みのパス)。mise の実行後に実体を解決し直す (#237)
+    manager_configs: BTreeSet<PathBuf>,
+    /// Node のタスクが使うパッケージマネージャーを入れ直す mise のタスク。Node より先に実行する
+    installs_manager: bool,
     mise_locks: Option<mise_lock::Preservation>,
     uv_lock: Option<uv_lock::Normalization>,
 }
@@ -83,6 +89,8 @@ pub struct InstallTransactions {
     task_units: Vec<usize>,
     files: BTreeMap<PathBuf, FileRecord>,
     node_managers: BTreeMap<PathBuf, (PathBuf, &'static str)>,
+    /// mise が入れ直したパッケージマネージャーの実体。監査と最終検証も同じ実体で読む
+    resolved_managers: ResolvedManagers,
     mise_recovery_boundary: PathBuf,
     linked_mise_started: bool,
 }
@@ -133,6 +141,7 @@ impl FailedUnit {
 pub struct RollbackReport {
     units: Vec<FailedUnit>,
     node_managers: BTreeMap<PathBuf, (PathBuf, &'static str)>,
+    resolved_managers: ResolvedManagers,
 }
 
 impl InstallTransactions {
@@ -167,6 +176,7 @@ impl InstallTransactions {
             task_units: vec![],
             files: BTreeMap::new(),
             node_managers: BTreeMap::new(),
+            resolved_managers: ResolvedManagers::default(),
             mise_recovery_boundary,
             linked_mise_started: false,
         };
@@ -184,8 +194,46 @@ impl InstallTransactions {
             let task = tx.job_task(&pm, job, result, boundary, &mut roots);
             tx.tasks.push(task);
         }
+        tx.link_manager_declarations(result);
         tx.group(result);
         tx
+    }
+
+    /// mise の宣言を更新したパッケージマネージャーを使う Node のタスクに、その設定を記録する。
+    /// 設定を入れ直す mise のタスクは Node より先に実行し、同じ単位で復元する (#237)。
+    ///
+    /// `packageManager` の固定版を同期したかどうかにかかわらず結ぶ。固定版のない
+    /// プロジェクトでも、起動時の PATH の古い版で install すれば宣言と違う版で lock を書く。
+    fn link_manager_declarations(&mut self, result: &OrchestratorResult) {
+        let declarations = managers::updated_declarations(result);
+        if declarations.is_empty() {
+            return;
+        }
+        for task in &mut self.tasks {
+            let Some(command) = task.command.as_ref().ok().and_then(Option::as_ref) else {
+                continue;
+            };
+            if command.language != Language::Node {
+                continue;
+            }
+            let directory = identity(&command.directory);
+            task.manager_configs = declarations
+                .iter()
+                .filter(|declaration| {
+                    declaration.manager == command.package_manager
+                        && directory.starts_with(&declaration.project)
+                })
+                .map(|declaration| declaration.config.clone())
+                .collect();
+        }
+        let configs: BTreeSet<PathBuf> = self
+            .tasks
+            .iter()
+            .flat_map(|task| task.manager_configs.iter().cloned())
+            .collect();
+        for task in &mut self.tasks {
+            task.installs_manager = !task.files.is_disjoint(&configs);
+        }
     }
 
     /// 後で保存する更新済みのマニフェストの状態を、書き込み記録で上書きする。
@@ -598,6 +646,12 @@ impl InstallTransactions {
                     || b.package_manager_pins
                         .iter()
                         .any(|pin| a.claimed.contains(&pin.alias))
+                    || a.manager_configs
+                        .iter()
+                        .any(|config| b.files.contains(config))
+                    || b.manager_configs
+                        .iter()
+                        .any(|config| a.files.contains(config))
                     || a.rust_root
                         .as_ref()
                         .is_some_and(|root| b.rust_root.as_ref() == Some(root))
@@ -673,7 +727,7 @@ impl InstallTransactions {
     pub fn execute(&mut self, mut runner: impl FnMut(&PreparedInstall) -> InstallResult) {
         self.execute_linked_mise(&mut runner);
         for index in 0..self.tasks.len() {
-            if self.tasks[index].package_manager_pins.is_empty() {
+            if !self.tasks[index].runs_first() {
                 self.execute_task(index, None, &mut runner);
             }
         }
@@ -681,6 +735,9 @@ impl InstallTransactions {
     }
 
     /// Install the selected package manager before Node reads or rewrites its lockfile.
+    ///
+    /// 入れ直した後、そのマネージャーを使う Node のタスクの実行ファイルを mise に解決し直させる。
+    /// depup の起動時の PATH には更新前の版が残っていることがある (#237)。
     pub(super) fn execute_linked_mise(
         &mut self,
         runner: &mut impl FnMut(&PreparedInstall) -> InstallResult,
@@ -689,10 +746,94 @@ impl InstallTransactions {
             return;
         }
         for index in 0..self.tasks.len() {
-            if !self.tasks[index].package_manager_pins.is_empty() {
+            if self.tasks[index].runs_first() {
                 self.execute_task(index, None, runner);
             }
         }
+        for index in 0..self.tasks.len() {
+            if !self.tasks[index].manager_configs.is_empty() {
+                self.resolve_manager(index, runner);
+            }
+        }
+    }
+
+    /// 更新した mise の宣言がこのタスクのディレクトリでマネージャーを決めていれば、
+    /// mise が解決する実体へ切り替える。子の設定が上書きしているなど、宣言が効いていない
+    /// ディレクトリでは起動時の PATH のまま使う。mise が解決できなければ、更新前の版で
+    /// 続けずに単位ごと失敗にする。
+    fn resolve_manager(
+        &mut self,
+        index: usize,
+        runner: &mut impl FnMut(&PreparedInstall) -> InstallResult,
+    ) {
+        let unit = self.task_units[index];
+        let Some((directory, manager)) = self.tasks[index]
+            .command
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|command| (command.directory.clone(), command.package_manager))
+        else {
+            return;
+        };
+        let listing = managers::probe(&directory, &["ls", "--current", "--json"]);
+        let Some(listed) = self.run_probe(unit, &listing, runner) else {
+            return;
+        };
+        match managers::governs(&listed.stdout, manager, &self.tasks[index].manager_configs) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.units[unit].failure = Some(format!(
+                    "Cannot run the {manager} that mise installed: {error}"
+                ));
+                return;
+            }
+        }
+        let which = managers::probe(&directory, &["which", "--", manager]);
+        let Some(found) = self.run_probe(unit, &which, runner) else {
+            return;
+        };
+        match managers::executable(&found.stdout, manager, &directory) {
+            Ok(resolved) => {
+                if let Ok(Some(command)) = &mut self.tasks[index].command {
+                    command.program = resolved.program.clone();
+                    command.path_prefix = Some(resolved.bin_dir.clone());
+                }
+                self.resolved_managers.insert(&directory, resolved);
+            }
+            Err(error) => {
+                self.units[unit].failure = Some(format!(
+                    "Cannot run the {manager} that mise installed: {error}"
+                ));
+            }
+        }
+    }
+
+    /// ファイルを書き換えない確認のコマンドを実行する。前後で単位のファイルに変化があれば失敗にする。
+    fn run_probe(
+        &mut self,
+        unit: usize,
+        command: &PreparedInstall,
+        runner: &mut impl FnMut(&PreparedInstall) -> InstallResult,
+    ) -> Option<InstallResult> {
+        self.observe(unit, &BTreeSet::new());
+        if self.units[unit].failure.is_some() {
+            return None;
+        }
+        let result = runner(command);
+        self.observe(unit, &BTreeSet::new());
+        if !result.success {
+            self.units[unit].failure.get_or_insert_with(|| {
+                format!("{} failed: {}", result.command, result.stderr.trim())
+            });
+        }
+        self.units[unit].failure.is_none().then_some(result)
+    }
+
+    /// pnpm の lock を読む実行ファイル。install と同じ実体を使う。
+    pub(super) fn pnpm_program(&self, directory: &Path) -> PathBuf {
+        self.resolved_managers.pnpm(directory)
     }
 
     fn verify_package_manager_pins(&mut self) {
@@ -887,6 +1028,7 @@ impl InstallTransactions {
                 })
                 .collect(),
             node_managers: self.node_managers.clone(),
+            resolved_managers: self.resolved_managers.clone(),
         }
     }
 
@@ -1237,6 +1379,7 @@ impl InstallTransactions {
             });
         }
         report.node_managers = self.node_managers;
+        report.resolved_managers = self.resolved_managers;
         report
     }
 }
@@ -1256,9 +1399,16 @@ impl Task {
             trees: vec![],
             tree_links: BTreeMap::new(),
             package_manager_pins: vec![],
+            manager_configs: BTreeSet::new(),
+            installs_manager: false,
             mise_locks: None,
             uv_lock: None,
         }
+    }
+
+    /// Node が lock を読み書きする前に実行する mise のタスク。
+    fn runs_first(&self) -> bool {
+        !self.package_manager_pins.is_empty() || self.installs_manager
     }
 }
 fn root(parent: &[usize], mut index: usize) -> usize {
@@ -1454,6 +1604,10 @@ impl RollbackReport {
     }
     pub fn node_manager(&self, directory: &Path) -> Option<(PathBuf, &'static str)> {
         self.node_managers.get(&identity(directory)).cloned()
+    }
+    /// pnpm の lock を読む実行ファイル。install と同じ実体を使う (#237)。
+    pub fn pnpm_program(&self, directory: &Path) -> PathBuf {
+        self.resolved_managers.pnpm(directory)
     }
     pub fn has_failures(&self) -> bool {
         !self.units.is_empty()
@@ -1707,6 +1861,7 @@ fn print_backup(
 }
 
 mod line_endings;
+mod managers;
 mod mise;
 mod mise_lock;
 mod scope;

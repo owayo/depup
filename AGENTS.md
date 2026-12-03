@@ -33,6 +33,7 @@ src/
   install/ordinary.rs - 既定の `--install` (復元用の transaction を監査の後まで開いたまま、この実行で入った版が age を満たさない単位を実行前へ戻す)
   install/refresh.rs  - opt-in の `--install --refresh-lock`
   install/transaction.rs - install 単位ごとのマニフェスト・lock の保存と復元
+  install/transaction/managers.rs - mise の宣言で更新した Node のパッケージマネージャーを、`mise install` の後に Node のジョブのディレクトリで解決し直す (`mise ls --current --json` で宣言が効くかを確かめ、`mise which` の実体を install から最終検証まで使う。#237)
   error.rs         - エラー型定義 (thiserror)
   progress.rs      - プログレスバー表示
   package_manager.rs - パッケージマネージャinstall連携
@@ -93,7 +94,7 @@ src/
     report.rs        - 監査結果の表示と lock の突き合わせ (表示した更新先と Cargo.lock に入った版の食い違いの注記)
     scratch.rs       - workspace の一時写しと cargo の起動設定
     series.rs        - semver 互換系列の判定
-  test_support/    - テスト専用: local-registry 形式の偽 crates.io と公開日を固定する偽 adapter、決めた応答を順に返す HTTP サーバ (`http::serve_responses`) と要求のパスごとに決めた応答を返す HTTP サーバ (`http::serve_routes`。並列の要求を受けるテスト用。どちらも crates.io・GitHub Tags・Go proxy・Maven のアダプタのテストが使う)、偽のコマンドを書く関数 (`exec::write_script`)
+  test_support/    - テスト専用: local-registry 形式の偽 crates.io と公開日を固定する偽 adapter、決めた応答を順に返す HTTP サーバ (`http::serve_responses`) と要求のパスごとに決めた応答を返す HTTP サーバ (`http::serve_routes`。並列の要求を受けるテスト用。どちらも crates.io・GitHub Tags・Go proxy・Maven のアダプタのテストが使う)、偽のコマンドを書く関数 (`exec::write_script`) と探す側のテスト用に実行ファイルを置く関数 (`exec::launchable`。Windows は `.cmd`)、偽の mise の応答 (`mise::answer_reresolution` など)
 tests/
   integration_tests.rs - 統合テスト (マニフェスト検出・パース・パイプライン)
   e2e_tests.rs         - E2Eテスト (バイナリ実行)

@@ -36,6 +36,8 @@ struct Fixed {
     node_audit: Mutex<Option<NodeLockAuditResult>>,
     /// ほかのプロセスが書き換える状況として、監査の直後に Cargo.lock を編集する。
     edit_after_audit: bool,
+    /// Node の確認に渡された pnpm の実行ファイル (確認の名前と組で記録する)
+    programs: Mutex<Vec<(&'static str, PathBuf)>>,
 }
 
 impl Fixed {
@@ -46,7 +48,12 @@ impl Fixed {
             node_baseline: baseline,
             node_audit: Mutex::new(Some(audit)),
             edit_after_audit: false,
+            programs: Mutex::default(),
         }
+    }
+
+    fn record(&self, check: &'static str, program: &Path) {
+        self.programs.lock().unwrap().push((check, program.into()));
     }
 }
 
@@ -79,19 +86,23 @@ impl Checks for Fixed {
         }
         (result, receipt)
     }
-    async fn node_baseline(&self, _: &Path, _: &str) -> NodeBaseline {
+    async fn node_baseline(&self, _: &Path, _: &str, program: &Path) -> NodeBaseline {
+        self.record("baseline", program);
         self.node_baseline.clone()
     }
     async fn node_lock(
         &self,
         _: &Path,
         _: &str,
+        program: &Path,
         _: &AgePolicy,
         _: Option<&ProgressBar>,
     ) -> NodeLockAuditResult {
+        self.record("audit", program);
         self.node_audit.lock().unwrap().take().unwrap_or_default()
     }
-    async fn pnpm_targets(&self, _: &Path, _: &mut UpdateSummary) -> Vec<String> {
+    async fn pnpm_targets(&self, _: &Path, program: &Path, _: &mut UpdateSummary) -> Vec<String> {
+        self.record("targets", program);
         Vec::new()
     }
 }
@@ -136,19 +147,21 @@ impl Checks for WithOsv<'_> {
     ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
         self.fixed.rust_lock(lock, bar).await
     }
-    async fn node_baseline(&self, directory: &Path, manager: &str) -> NodeBaseline {
-        self.fixed.node_baseline(directory, manager).await
+    async fn node_baseline(&self, directory: &Path, manager: &str, program: &Path) -> NodeBaseline {
+        self.fixed.node_baseline(directory, manager, program).await
     }
     async fn node_osv_snapshot(
         &self,
         directory: &Path,
         manager: &str,
+        program: &Path,
         baseline: bool,
     ) -> NodeBaseline {
         if baseline {
-            self.fixed.node_baseline(directory, manager).await
+            self.fixed.node_baseline(directory, manager, program).await
         } else {
-            match crate::node_lock::osv_lock_snapshot(directory, manager, false).await {
+            self.fixed.record("osv", program);
+            match crate::node_lock::osv_lock_snapshot(directory, manager, false, program).await {
                 Ok((_, packages)) => NodeBaseline::Known(packages),
                 Err(error) => NodeBaseline::Unknown(error),
             }
@@ -158,13 +171,21 @@ impl Checks for WithOsv<'_> {
         &self,
         directory: &Path,
         manager: &str,
+        program: &Path,
         policy: &AgePolicy,
         bar: Option<&ProgressBar>,
     ) -> NodeLockAuditResult {
-        self.fixed.node_lock(directory, manager, policy, bar).await
+        self.fixed
+            .node_lock(directory, manager, program, policy, bar)
+            .await
     }
-    async fn pnpm_targets(&self, directory: &Path, summary: &mut UpdateSummary) -> Vec<String> {
-        self.fixed.pnpm_targets(directory, summary).await
+    async fn pnpm_targets(
+        &self,
+        directory: &Path,
+        program: &Path,
+        summary: &mut UpdateSummary,
+    ) -> Vec<String> {
+        self.fixed.pnpm_targets(directory, program, summary).await
     }
 }
 
@@ -328,6 +349,7 @@ fn rust_run_with(requirement: &str, locked_leaf: &str, repointing: bool) -> Rust
             node_baseline: NodeBaseline::Known(BTreeSet::new()),
             node_audit: Mutex::new(None),
             edit_after_audit: false,
+            programs: Mutex::default(),
         },
     }
 }
@@ -792,6 +814,103 @@ async fn an_independent_install_failure_in_the_same_directory_still_audits_the_n
         std::fs::read_to_string(gemfile)
             .unwrap()
             .contains("\"1.0.0\"")
+    );
+}
+
+/// 回帰テスト (#237): mise の宣言で pnpm を更新したら、install の前に読む lock の基準も、
+/// install 後の監査と更新先の検証も、install と同じ mise が入れ直した pnpm で読む
+#[tokio::test]
+async fn node_checks_read_the_lock_with_the_pnpm_that_mise_reinstalled() {
+    use crate::test_support::exec::{launchable, same_program};
+    use crate::test_support::mise::answer_reresolution;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("package.json");
+    let manifest = "{\"dependencies\":{\"example\":\"1.0.0\"}}";
+    std::fs::write(&path, manifest).unwrap();
+    let lock = temp.path().join("pnpm-lock.yaml");
+    std::fs::write(&lock, "lockfileVersion: '9.0'\n# before the run\n").unwrap();
+    let mise = temp.path().join("mise.toml");
+    let mise_before = "[tools]\npnpm = '1.0.0'\n";
+    std::fs::write(&mise, mise_before).unwrap();
+    let mut summary = UpdateSummary::new(false);
+    let mut write_results = vec![];
+    for (file, language, content) in [
+        (&path, Language::Node, manifest),
+        (&mise, Language::Mise, mise_before),
+    ] {
+        let parser = get_parser(language);
+        let mut update = ManifestUpdateResult::new(file, language);
+        update.add_result(UpdateResult::update(
+            parser.parse(content).unwrap().remove(0),
+            "2.0.0",
+        ));
+        write_results.push(
+            ManifestWriter::new(false)
+                .apply_updates(&update, parser.as_ref())
+                .unwrap(),
+        );
+        summary.add_manifest(update);
+    }
+    let mut result = OrchestratorResult {
+        summary,
+        write_results,
+        errors: vec![],
+    };
+    let args = args(temp.path());
+    let orchestrator = Orchestrator::new(args.clone()).unwrap();
+    let plan = InstallPlan::new(&orchestrator, &result, &None, temp.path());
+    let installs = tempfile::tempdir().unwrap();
+    let bin = installs.path().join("pnpm/2.0.0");
+    let pnpm = launchable(&bin, "pnpm");
+    let checks = Fixed::node(
+        NodeBaseline::Known([("example".to_string(), "1.0.0".to_string())].into()),
+        NodeLockAuditResult {
+            checked: 1,
+            ..Default::default()
+        },
+    );
+    let mut calls = vec![];
+    let outcome = run_with(
+        &args,
+        &orchestrator,
+        &plan,
+        &mut result,
+        &checks,
+        |command| {
+            calls.push(command.argv[..2].join(" "));
+            if let Some(answer) =
+                answer_reresolution(command, ("pnpm", "2.0.0"), &mise, &bin.join("pnpm"))
+            {
+                return answer;
+            }
+            if command.language == Language::Node {
+                assert!(same_program(&command.program, &pnpm));
+                std::fs::write(&lock, "lockfileVersion: '9.0'\n# installed\n").unwrap();
+            }
+            InstallResult::success(
+                command.language,
+                command.argv.join(" "),
+                String::new(),
+                String::new(),
+            )
+        },
+    )
+    .await;
+    assert!(!outcome.install_failed && !outcome.audit_failed);
+    assert_eq!(
+        calls,
+        ["mise install", "mise ls", "mise which", "pnpm install"]
+    );
+    let programs = checks.programs.lock().unwrap();
+    assert_eq!(
+        programs.iter().map(|(check, _)| *check).collect::<Vec<_>>(),
+        ["baseline", "audit", "targets"]
+    );
+    assert!(
+        programs
+            .iter()
+            .all(|(_, program)| same_program(program, &pnpm)),
+        "{programs:?}"
     );
 }
 

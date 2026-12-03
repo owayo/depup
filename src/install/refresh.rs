@@ -151,7 +151,8 @@ trait Verification: Sync {
         }
         Ok(None)
     }
-    async fn snapshot(&self, job: &InstallJob) -> Result<Snapshot, String>;
+    /// `pnpm` は Node の lock を読む実行ファイル。install と同じ実体を渡す (#237)。
+    async fn snapshot(&self, job: &InstallJob, pnpm: &Path) -> Result<Snapshot, String>;
     async fn cargo_age(
         &self,
         job: &InstallJob,
@@ -159,7 +160,12 @@ trait Verification: Sync {
         preferred: &PreferredVersions,
         progress: &Progress,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>);
-    async fn node_age(&self, job: &InstallJob, progress: &Progress) -> NodeLockAuditResult;
+    async fn node_age(
+        &self,
+        job: &InstallJob,
+        pnpm: &Path,
+        progress: &Progress,
+    ) -> NodeLockAuditResult;
     async fn osv(&self, language: Language, name: &str, version: &str) -> Result<(), String>;
 }
 
@@ -178,7 +184,7 @@ impl Verification for SystemVerification<'_> {
             .assess_osv_change(language, name, before, after)
             .await
     }
-    async fn snapshot(&self, job: &InstallJob) -> Result<Snapshot, String> {
+    async fn snapshot(&self, job: &InstallJob, pnpm: &Path) -> Result<Snapshot, String> {
         match std::fs::symlink_metadata(lock_path(job)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Snapshot::default());
@@ -187,7 +193,7 @@ impl Verification for SystemVerification<'_> {
             Ok(_) => {}
         }
         if job.language == Language::Node {
-            let (bytes, node) = crate::node_lock::refresh_snapshot(&job.directory).await?;
+            let (bytes, node) = crate::node_lock::refresh_snapshot(&job.directory, pnpm).await?;
             let packages = crate::node_lock::osv_packages(&node)?;
             return Ok(Snapshot {
                 bytes: Some(bytes),
@@ -217,10 +223,16 @@ impl Verification for SystemVerification<'_> {
             )
             .await
     }
-    async fn node_age(&self, job: &InstallJob, progress: &Progress) -> NodeLockAuditResult {
+    async fn node_age(
+        &self,
+        job: &InstallJob,
+        pnpm: &Path,
+        progress: &Progress,
+    ) -> NodeLockAuditResult {
         crate::node_lock::audit_node_lock(
             &job.directory,
             "pnpm",
+            pnpm,
             job.policy.as_ref().expect("prepared policy"),
             progress.bar().as_ref(),
         )
@@ -346,6 +358,7 @@ async fn run_with(
     }
     let mut audit_failed = false;
     let mut rollback_osv = RollbackOsvChecks::default();
+    // mise が入れ直したパッケージマネージャーは、ここで実体を解決し直す (#237)。
     tx.execute_linked_mise(&mut |command| {
         progress.spinner("Installing the selected Node package manager");
         runner(command)
@@ -372,7 +385,9 @@ async fn run_with(
                     None => Ok(Snapshot::default()),
                 })
         } else {
-            verifier.snapshot(job).await
+            verifier
+                .snapshot(job, &tx.pnpm_program(&job.directory))
+                .await
         };
         match baseline {
             Ok(snapshot) => {
@@ -438,7 +453,9 @@ async fn run_with(
             }
             ownership.and_then(|_| rust_restore_reason(&audit, &baseline).map_or(Ok(()), Err))
         } else {
-            let audit = verifier.node_age(job, &progress).await;
+            let audit = verifier
+                .node_age(job, &tx.pnpm_program(&job.directory), &progress)
+                .await;
             if audit.has_failures() {
                 result
                     .summary
@@ -468,8 +485,14 @@ async fn run_with(
         if tx.pending_report().holds(&lock_path(job)) {
             continue;
         }
-        if let Err(error) =
-            check_tauri(job, &admitted, verifier, &orchestrator.rust_lock_boundary()).await
+        if let Err(error) = check_tauri(
+            job,
+            &admitted,
+            &tx,
+            verifier,
+            &orchestrator.rust_lock_boundary(),
+        )
+        .await
         {
             reject(&mut tx, &mut errors, job, error);
         }
@@ -584,7 +607,9 @@ async fn check_refreshed_lock(
     verifier: &impl Verification,
     progress: &Progress,
 ) -> Result<(Snapshot, super::security::Notices), String> {
-    let snapshot = verifier.snapshot(job).await?;
+    let snapshot = verifier
+        .snapshot(job, &tx.pnpm_program(&job.directory))
+        .await?;
     tx.check_lock(&lock_path(job), snapshot.bytes.as_deref())?;
     if job.language == Language::Node {
         let failures =
@@ -640,6 +665,7 @@ async fn check_osv(
 async fn check_tauri(
     job: &InstallJob,
     snapshots: &BTreeMap<(PathBuf, String), Snapshot>,
+    tx: &InstallTransactions,
     verifier: &impl Verification,
     boundary: &Path,
 ) -> Result<(), String> {
@@ -674,7 +700,9 @@ async fn check_tauri(
                 scope: Ok(InstallScope::Refresh),
                 manifests: vec![app.join("package.json")],
             };
-            owned = verifier.snapshot(&peer).await?;
+            owned = verifier
+                .snapshot(&peer, &tx.pnpm_program(&peer.directory))
+                .await?;
             &owned
         };
         let app_identity = app.canonicalize().map_err(|error| error.to_string())?;

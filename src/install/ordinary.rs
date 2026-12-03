@@ -43,23 +43,31 @@ pub(crate) trait Checks {
         lock: &RustLockPlan,
         bar: Option<&ProgressBar>,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>);
-    async fn node_baseline(&self, directory: &Path, manager: &str) -> NodeBaseline;
+    /// `program` は pnpm の lock を読む実行ファイル。install と同じ実体を渡す (#237)。
+    async fn node_baseline(&self, directory: &Path, manager: &str, program: &Path) -> NodeBaseline;
     async fn node_osv_snapshot(
         &self,
         directory: &Path,
         manager: &str,
+        program: &Path,
         _baseline: bool,
     ) -> NodeBaseline {
-        self.node_baseline(directory, manager).await
+        self.node_baseline(directory, manager, program).await
     }
     async fn node_lock(
         &self,
         directory: &Path,
         manager: &str,
+        program: &Path,
         policy: &AgePolicy,
         bar: Option<&ProgressBar>,
     ) -> NodeLockAuditResult;
-    async fn pnpm_targets(&self, directory: &Path, summary: &mut UpdateSummary) -> Vec<String>;
+    async fn pnpm_targets(
+        &self,
+        directory: &Path,
+        program: &Path,
+        summary: &mut UpdateSummary,
+    ) -> Vec<String>;
 }
 
 struct SystemChecks<'a>(&'a Orchestrator);
@@ -95,13 +103,14 @@ impl Checks for SystemChecks<'_> {
             )
             .await
     }
-    async fn node_baseline(&self, directory: &Path, manager: &str) -> NodeBaseline {
-        crate::node_lock::read_baseline(directory, manager).await
+    async fn node_baseline(&self, directory: &Path, manager: &str, program: &Path) -> NodeBaseline {
+        crate::node_lock::read_baseline(directory, manager, program).await
     }
     async fn node_osv_snapshot(
         &self,
         directory: &Path,
         manager: &str,
+        program: &Path,
         baseline: bool,
     ) -> NodeBaseline {
         if baseline
@@ -110,7 +119,7 @@ impl Checks for SystemChecks<'_> {
         {
             return NodeBaseline::Known(BTreeSet::new());
         }
-        match crate::node_lock::osv_lock_snapshot(directory, manager, baseline).await {
+        match crate::node_lock::osv_lock_snapshot(directory, manager, baseline, program).await {
             Ok((_, packages)) => NodeBaseline::Known(packages),
             Err(error) => NodeBaseline::Unknown(error),
         }
@@ -119,13 +128,19 @@ impl Checks for SystemChecks<'_> {
         &self,
         directory: &Path,
         manager: &str,
+        program: &Path,
         policy: &AgePolicy,
         bar: Option<&ProgressBar>,
     ) -> NodeLockAuditResult {
-        crate::node_lock::audit_node_lock(directory, manager, policy, bar).await
+        crate::node_lock::audit_node_lock(directory, manager, program, policy, bar).await
     }
-    async fn pnpm_targets(&self, directory: &Path, summary: &mut UpdateSummary) -> Vec<String> {
-        crate::node_lock::verify_pnpm_update_targets(directory, summary).await
+    async fn pnpm_targets(
+        &self,
+        directory: &Path,
+        program: &Path,
+        summary: &mut UpdateSummary,
+    ) -> Vec<String> {
+        crate::node_lock::verify_pnpm_update_targets(directory, summary, program).await
     }
 }
 
@@ -186,6 +201,7 @@ pub(crate) async fn run_with(
         }
         outcome
     };
+    // mise が入れ直したパッケージマネージャーは、ここで実体を解決し直す (#237)。
     tx.execute_linked_mise(&mut install);
     // 新しいパッケージマネージャーで、lockfile を書き換える前の版を読む。
     let baselines = node_baselines(plan, result, &mut tx, checks, false).await;
@@ -230,7 +246,11 @@ pub(crate) async fn run_with(
         });
         if let Some((directory, "pnpm")) = manager {
             verification.spinner("Verifying pnpm update targets in the final lockfile");
-            for message in checks.pnpm_targets(&directory, &mut result.summary).await {
+            let program = recovery.pnpm_program(&directory);
+            for message in checks
+                .pnpm_targets(&directory, &program, &mut result.summary)
+                .await
+            {
                 verification.suspend(|| {
                     eprintln!("  {} — {message}", crate::user_path::display(&directory))
                 });
@@ -323,6 +343,7 @@ async fn node_baselines(
             continue;
         };
         if matches!(manager, "pnpm" | "npm") {
+            let program = pending.pnpm_program(&directory);
             baselines.insert(
                 job.directory.clone(),
                 if let Some(pin) = result.pnpm_pin_baseline(&directory) {
@@ -337,9 +358,11 @@ async fn node_baselines(
                         }
                     }
                 } else if osv {
-                    checks.node_osv_snapshot(&directory, manager, true).await
+                    checks
+                        .node_osv_snapshot(&directory, manager, &program, true)
+                        .await
                 } else {
-                    checks.node_baseline(&directory, manager).await
+                    checks.node_baseline(&directory, manager, &program).await
                 },
             );
         }
@@ -492,8 +515,9 @@ async fn audit_node_locks(
         };
         progress.start(0, "Auditing Node lockfile against --age");
         let bar = progress.bar();
+        let program = pending.pnpm_program(&directory);
         let audit = checks
-            .node_lock(&directory, manager, policy, bar.as_ref())
+            .node_lock(&directory, manager, &program, policy, bar.as_ref())
             .await;
         if audit.has_failures() {
             failures.push(node_age_failure(&directory, &audit));

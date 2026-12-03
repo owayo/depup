@@ -251,7 +251,14 @@ async fn node_age_disabled_never_reads_a_lock() {
         min_age: None,
         ..policy()
     };
-    let result = audit_node_lock(Path::new("missing-project"), "pnpm", &policy, None).await;
+    let result = audit_node_lock(
+        Path::new("missing-project"),
+        "pnpm",
+        Path::new("pnpm"),
+        &policy,
+        None,
+    )
+    .await;
     assert_eq!(result.checked, 0);
     assert!(!result.has_failures());
 }
@@ -259,15 +266,23 @@ async fn node_age_disabled_never_reads_a_lock() {
 #[tokio::test]
 async fn absent_invalid_and_unsupported_locks_report_failure_without_fetching() {
     let directory = tempfile::tempdir().unwrap();
-    let absent = audit_node_lock(directory.path(), "npm", &policy(), None).await;
+    let absent = audit_node_lock(directory.path(), "npm", Path::new("pnpm"), &policy(), None).await;
     assert!(absent.has_failures());
     assert_eq!(absent.checked, 0);
     std::fs::write(directory.path().join("package-lock.json"), "invalid JSON").unwrap();
-    let invalid = audit_node_lock(directory.path(), "npm", &policy(), None).await;
+    let invalid =
+        audit_node_lock(directory.path(), "npm", Path::new("pnpm"), &policy(), None).await;
     assert!(invalid.has_failures());
     assert!(invalid.errors[0].contains("invalid package-lock.json"));
     for manager in ["yarn", "bun"] {
-        let result = audit_node_lock(directory.path(), manager, &policy(), None).await;
+        let result = audit_node_lock(
+            directory.path(),
+            manager,
+            Path::new("pnpm"),
+            &policy(),
+            None,
+        )
+        .await;
         assert!(result.has_failures());
         assert!(result.errors.is_empty());
         assert!(result.unsupported[0].contains("not supported"));
@@ -278,7 +293,7 @@ async fn absent_invalid_and_unsupported_locks_report_failure_without_fetching() 
         r#"{"lockfileVersion":1,"dependencies":{}}"#,
     )
     .unwrap();
-    let old = audit_node_lock(directory.path(), "npm", &policy(), None).await;
+    let old = audit_node_lock(directory.path(), "npm", Path::new("pnpm"), &policy(), None).await;
     assert!(old.has_failures() && old.errors.is_empty());
     assert!(old.unsupported[0].contains("lockfileVersion 1"), "{old:?}");
 }
@@ -312,7 +327,7 @@ async fn npm_empty_stale_lock_is_unverified_without_network_requests() {
         r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
     )
     .unwrap();
-    let result = audit_node_lock(directory.path(), "npm", &policy(), None).await;
+    let result = audit_node_lock(directory.path(), "npm", Path::new("pnpm"), &policy(), None).await;
     assert!(result.has_failures());
     assert!(result.errors[0].contains("required"));
     assert_eq!(result.checked, 0);
@@ -328,7 +343,7 @@ async fn npm_shrinkwrap_takes_priority_over_package_lock() {
     )
     .unwrap();
     std::fs::write(directory.path().join("npm-shrinkwrap.json"), "invalid JSON").unwrap();
-    let result = audit_node_lock(directory.path(), "npm", &policy(), None).await;
+    let result = audit_node_lock(directory.path(), "npm", Path::new("pnpm"), &policy(), None).await;
     assert!(result.has_failures());
     assert!(result.errors[0].contains("invalid npm-shrinkwrap.json"));
     assert_eq!(result.checked, 0);
@@ -360,7 +375,7 @@ async fn npm_missing_transitive_dependency_is_not_a_success() {
     parent["dependencies"] = json!({"missing-child":"^1.0.0"});
     let lock = json!({"lockfileVersion":3,"packages":{"":{},"node_modules/parent":parent}});
     std::fs::write(directory.path().join("package-lock.json"), lock.to_string()).unwrap();
-    let result = audit_node_lock(directory.path(), "npm", &policy(), None).await;
+    let result = audit_node_lock(directory.path(), "npm", Path::new("pnpm"), &policy(), None).await;
     assert!(result.has_failures());
     assert_eq!(result.checked, 0);
     assert!(result.errors[0].contains("missing-child"));
@@ -983,7 +998,7 @@ async fn npm_baseline_reads_the_same_lockfile_as_the_audit() {
     let directory = tempfile::tempdir().unwrap();
     // 実行前に lockfile がない場合、すべての版がこの実行で追加されたものになる。
     assert_eq!(
-        read_baseline(directory.path(), "npm").await,
+        read_baseline(directory.path(), "npm", Path::new("pnpm")).await,
         NodeBaseline::Known(BTreeSet::new())
     );
     let lock = json!({"lockfileVersion":3,"packages":{
@@ -993,17 +1008,17 @@ async fn npm_baseline_reads_the_same_lockfile_as_the_audit() {
     }});
     std::fs::write(directory.path().join("package-lock.json"), lock.to_string()).unwrap();
     assert_eq!(
-        read_baseline(directory.path(), "npm").await,
+        read_baseline(directory.path(), "npm", Path::new("pnpm")).await,
         NodeBaseline::Known([("young".to_string(), "1.0.0".to_string())].into())
     );
     // 監査と同じく shrinkwrap を優先する。読めない場合は空とみなさない。
     std::fs::write(directory.path().join("npm-shrinkwrap.json"), "invalid JSON").unwrap();
     assert!(matches!(
-        read_baseline(directory.path(), "npm").await,
+        read_baseline(directory.path(), "npm", Path::new("pnpm")).await,
         NodeBaseline::Unknown(reason) if reason.contains("npm-shrinkwrap.json")
     ));
     assert!(matches!(
-        read_baseline(directory.path(), "yarn").await,
+        read_baseline(directory.path(), "yarn", Path::new("pnpm")).await,
         NodeBaseline::Unknown(_)
     ));
 }
@@ -1032,12 +1047,12 @@ async fn pnpm_baseline_keeps_the_lockfile_graph_despite_warnings_and_stale_manif
         ),
     );
     assert_eq!(
-        baseline_with(directory.path(), "pnpm", &program).await,
+        read_baseline(directory.path(), "pnpm", &program).await,
         NodeBaseline::Known([("young".to_string(), "1.0.0".to_string())].into())
     );
     let program = fake_pnpm(directory.path(), "printf 'lock parse failed' >&2\nexit 7");
     assert!(matches!(
-        baseline_with(directory.path(), "pnpm", &program).await,
+        read_baseline(directory.path(), "pnpm", &program).await,
         NodeBaseline::Unknown(reason) if reason.contains("lock parse failed")
     ));
     // グラフは、読み取ったバイト列を表していなければならない。
@@ -1049,7 +1064,7 @@ async fn pnpm_baseline_keeps_the_lockfile_graph_despite_warnings_and_stale_manif
         ),
     );
     assert!(matches!(
-        baseline_with(directory.path(), "pnpm", &program).await,
+        read_baseline(directory.path(), "pnpm", &program).await,
         NodeBaseline::Unknown(reason) if reason.contains("changed while it was read")
     ));
 }

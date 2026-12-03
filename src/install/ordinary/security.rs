@@ -65,10 +65,12 @@ pub(super) async fn audit_osv(
         let Some(path) = crate::node_lock::audited_lockfile(&directory, manager) else {
             continue;
         };
+        let program = pending.pnpm_program(&directory);
         let checked = async {
             let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-            let NodeBaseline::Known(after) =
-                checks.node_osv_snapshot(&directory, manager, false).await
+            let NodeBaseline::Known(after) = checks
+                .node_osv_snapshot(&directory, manager, &program, false)
+                .await
             else {
                 return Err("final Node lock could not be verified for OSV".into());
             };
