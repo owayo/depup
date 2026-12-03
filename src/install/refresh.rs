@@ -4,7 +4,7 @@ use super::transaction::InstallTransactions;
 use super::*;
 use crate::cargo_rollback::audit::{AuditReceipt, LockAgeAuditResult};
 use crate::cli::CliArgs;
-use crate::domain::LockRefreshResult;
+use crate::domain::{LockAgeFailure, LockRefreshResult};
 use crate::file_snapshot::{FileGuard, FileState};
 use crate::manifest::{is_crates_io_source, parse_lock_packages};
 use crate::node_lock::NodeLockAuditResult;
@@ -369,34 +369,9 @@ async fn run_with(
             continue;
         }
         progress.spinner(&format!("Reading {} lock refresh baseline", job.language));
-        let baseline = if job.language == Language::Node
-            && let Some(pin) = result.pnpm_pin_baseline(&job.directory)
-        {
-            tx.checked_pin_baseline(pin)
-                .and_then(|snapshot| match snapshot {
-                    Some((bytes, node)) => Ok(Snapshot {
-                        bytes: Some(bytes.clone()),
-                        packages: crate::node_lock::osv_packages(node)?,
-                        protected: node.protected.clone(),
-                        node_direct: node.direct.clone(),
-                        node_direct_edges: node.direct_edges.clone(),
-                        ..Default::default()
-                    }),
-                    None => Ok(Snapshot::default()),
-                })
-        } else {
-            verifier
-                .snapshot(job, &tx.pnpm_program(&job.directory))
-                .await
-        };
-        match baseline {
+        match read_refresh_baseline(job, result, &tx, verifier).await {
             Ok(snapshot) => {
-                let checked = tx.check_lock(&lock_path(job), snapshot.bytes.as_deref());
-                if let Err(error) = checked {
-                    reject(&mut tx, &mut errors, job, error);
-                } else {
-                    baselines.insert((job.directory.clone(), job.language.to_string()), snapshot);
-                }
+                baselines.insert((job.directory.clone(), job.language.to_string()), snapshot);
             }
             Err(error) => reject(&mut tx, &mut errors, job, error),
         }
@@ -406,6 +381,11 @@ async fn run_with(
         runner(command)
     });
     let rust_plan = plan.rust_audit_plan(orchestrator, result);
+    let age_check = RefreshAgeCheck {
+        verifier,
+        rust_plan: &rust_plan,
+        verbose: args.verbose,
+    };
     for job in &jobs {
         if tx.pending_report().holds(&lock_path(job)) {
             continue;
@@ -415,57 +395,16 @@ async fn run_with(
             continue;
         };
         progress.spinner(&format!("Verifying {} lock refresh", job.language));
-        let age = if job.language == Language::Rust {
-            let baseline = before.packages.iter().fold(
-                RegistryLockEntries::new(),
-                |mut out, (name, version)| {
-                    out.entry(name.clone()).or_default().push(version.clone());
-                    out
-                },
-            );
-            let empty = PreferredVersions::new();
-            let preferred = rust_plan
-                .locks
-                .iter()
-                .find(|lock| lock.directory == job.directory)
-                .map_or(&empty, |lock| &lock.preferred);
-            let (audit, receipt) = verifier
-                .cargo_age(job, &baseline, preferred, &progress)
-                .await;
-            rollback_osv.record(&job.directory, &audit);
-            let ownership = receipt.map_or(Ok(()), |receipt| {
-                tx.accept_audit_lock(&lock_path(job), &receipt.before, &receipt.after)
-            });
-            // 既存版の違反も終了コードに反映するが、復元は今回入った版で判定する。
-            result.summary.lock_age_failures.extend(rust_age_failure(
-                &job.directory,
-                &audit,
-                ownership.as_ref().err().cloned(),
-            ));
-            if job
-                .policy
-                .as_ref()
-                .expect("prepared policy")
-                .min_age
-                .is_some()
-            {
-                print_rust_audit(&job.directory, &audit, args.verbose, &progress);
-            }
-            ownership.and_then(|_| rust_restore_reason(&audit, &baseline).map_or(Ok(()), Err))
-        } else {
-            let audit = verifier
-                .node_age(job, &tx.pnpm_program(&job.directory), &progress)
-                .await;
-            if audit.has_failures() {
-                result
-                    .summary
-                    .lock_age_failures
-                    .push(node_age_failure(&job.directory, &audit));
-                Err(audit.failure_messages().join("; "))
-            } else {
-                Ok(())
-            }
-        };
+        let age = age_check
+            .verify(
+                job,
+                before,
+                &mut tx,
+                &mut result.summary.lock_age_failures,
+                &mut rollback_osv,
+                &progress,
+            )
+            .await;
         if let Err(error) = age {
             reject(&mut tx, &mut errors, job, error);
             continue;
@@ -573,6 +512,112 @@ fn reject(
 ) {
     tx.fail_verification(&job.directory, error.clone());
     errors.insert(job.directory.clone(), error);
+}
+
+/// 再解決の前の lock を、結果と比べる基準として読む。
+///
+/// pnpm の版を固定した実行では、固定の前に確かめた lock を基準にする。読んだ内容が
+/// 準備のときの lock と違えば (途中で書き換えられた)、基準にせずにエラーを返す。
+async fn read_refresh_baseline(
+    job: &InstallJob,
+    result: &OrchestratorResult,
+    tx: &InstallTransactions,
+    verifier: &impl Verification,
+) -> Result<Snapshot, String> {
+    let snapshot = if job.language == Language::Node
+        && let Some(pin) = result.pnpm_pin_baseline(&job.directory)
+    {
+        match tx.checked_pin_baseline(pin)? {
+            Some((bytes, node)) => Snapshot {
+                bytes: Some(bytes.clone()),
+                packages: crate::node_lock::osv_packages(node)?,
+                protected: node.protected.clone(),
+                node_direct: node.direct.clone(),
+                node_direct_edges: node.direct_edges.clone(),
+                ..Default::default()
+            },
+            None => Snapshot::default(),
+        }
+    } else {
+        verifier
+            .snapshot(job, &tx.pnpm_program(&job.directory))
+            .await?
+    };
+    tx.check_lock(&lock_path(job), snapshot.bytes.as_deref())?;
+    Ok(snapshot)
+}
+
+/// 再解決した lock の版が age を満たすかを、ジョブごとに確かめる。
+struct RefreshAgeCheck<'a, V> {
+    verifier: &'a V,
+    rust_plan: &'a RustAuditPlan,
+    verbose: bool,
+}
+
+impl<V: Verification> RefreshAgeCheck<'_, V> {
+    /// 違反を `failures` に積んで終了コードに反映し、lock を戻す理由があれば `Err` で返す。
+    ///
+    /// Rust では、実行前からあった版の違反も報告するが、戻すかどうかは今回入った版で決める。
+    /// 監査した lock の引き受けに失敗しても、違反の記録と表示を済ませてから `Err` を返す。
+    async fn verify(
+        &self,
+        job: &InstallJob,
+        before: &Snapshot,
+        tx: &mut InstallTransactions,
+        failures: &mut Vec<LockAgeFailure>,
+        rollback_osv: &mut RollbackOsvChecks,
+        progress: &Progress,
+    ) -> Result<(), String> {
+        if job.language != Language::Rust {
+            let audit = self
+                .verifier
+                .node_age(job, &tx.pnpm_program(&job.directory), progress)
+                .await;
+            if !audit.has_failures() {
+                return Ok(());
+            }
+            failures.push(node_age_failure(&job.directory, &audit));
+            return Err(audit.failure_messages().join("; "));
+        }
+        let baseline =
+            before
+                .packages
+                .iter()
+                .fold(RegistryLockEntries::new(), |mut out, (name, version)| {
+                    out.entry(name.clone()).or_default().push(version.clone());
+                    out
+                });
+        let empty = PreferredVersions::new();
+        let preferred = self
+            .rust_plan
+            .locks
+            .iter()
+            .find(|lock| lock.directory == job.directory)
+            .map_or(&empty, |lock| &lock.preferred);
+        let (audit, receipt) = self
+            .verifier
+            .cargo_age(job, &baseline, preferred, progress)
+            .await;
+        rollback_osv.record(&job.directory, &audit);
+        let ownership = receipt.map_or(Ok(()), |receipt| {
+            tx.accept_audit_lock(&lock_path(job), &receipt.before, &receipt.after)
+        });
+        failures.extend(rust_age_failure(
+            &job.directory,
+            &audit,
+            ownership.as_ref().err().cloned(),
+        ));
+        if job
+            .policy
+            .as_ref()
+            .expect("prepared policy")
+            .min_age
+            .is_some()
+        {
+            print_rust_audit(&job.directory, &audit, self.verbose, progress);
+        }
+        ownership.and_then(|_| rust_restore_reason(&audit, &baseline).map_or(Ok(()), Err))
+    }
 }
 
 fn verify_manifests(

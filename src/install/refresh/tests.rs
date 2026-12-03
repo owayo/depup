@@ -1503,3 +1503,49 @@ async fn a_preflight_stopped_pnpm_scope_is_reported_as_a_failed_refresh_with_its
         "lockfileVersion: '9.0'\n"
     );
 }
+
+/// 監査した lock を引き受けられないときも、違反として記録してから lock を戻す理由を返す。
+/// 引き受けの失敗で先に戻ると、終了コードに反映する違反の記録が抜ける。
+#[tokio::test]
+async fn a_rejected_audit_receipt_is_recorded_before_the_lock_is_restored() {
+    let temp = tempfile::tempdir().unwrap();
+    let (result, plan) = fixture(temp.path(), &[(temp.path().into(), Language::Rust)]);
+    let mut tx = InstallTransactions::begin(&plan, &result, temp.path());
+    tx.execute(resolved);
+    // 監査より前に lock が書き換えられた
+    std::fs::write(temp.path().join("Cargo.lock"), "external edit").unwrap();
+    let verifier = FakeVerification {
+        rollback: Some("1.1.0".into()),
+        ..Default::default()
+    };
+    let rust_plan = RustAuditPlan {
+        locks: Vec::new(),
+        missing_lock_dirs: Vec::new(),
+    };
+    let check = RefreshAgeCheck {
+        verifier: &verifier,
+        rust_plan: &rust_plan,
+        verbose: false,
+    };
+    let mut failures = Vec::new();
+    let error = check
+        .verify(
+            &plan.jobs[0],
+            &Snapshot::default(),
+            &mut tx,
+            &mut failures,
+            &mut RollbackOsvChecks::default(),
+            &Progress::new(false),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, "lockfile changed before the tracked audit");
+    assert!(
+        matches!(
+            &failures[..],
+            [failure] if failure.language == Language::Rust
+                && failure.problems == ["lockfile changed before the tracked audit"]
+        ),
+        "{failures:?}"
+    );
+}
