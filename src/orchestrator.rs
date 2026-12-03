@@ -19,6 +19,7 @@ use crate::domain::{
 use crate::global_config::GlobalConfig;
 
 mod age;
+mod cargo_requirements;
 mod node_preflight;
 mod osv_policy;
 pub(crate) mod osv_report;
@@ -692,23 +693,33 @@ impl Orchestrator {
             .await;
         self.sync_tauri_if_needed(manifests, progress, &mut summary, &mut errors)
             .await;
+        // Cargo の解決単位 (cargo locate-project) は、直接依存どうしの要求の確認と、
+        // install の前の確認で同じものを使う。判定は必要になったときに 1 回だけ走る
+        let cargo_boundary = self.rust_lock_boundary();
+        let cargo_membership = crate::cargo_scope::CargoMembership::new(
+            manifests
+                .iter()
+                .filter(|info| info.language == Language::Rust)
+                .map(|info| info.path.clone())
+                .chain(
+                    summary
+                        .manifests
+                        .iter()
+                        .filter(|result| result.language == Language::Rust)
+                        .map(|result| result.path.clone()),
+                ),
+            &cargo_boundary,
+            resolver,
+        );
+        self.align_cargo_requirements(
+            manifests,
+            &cargo_membership,
+            progress,
+            &mut summary,
+            &mut errors,
+        )
+        .await;
         let skip = if self.args.install && !self.args.dry_run {
-            let cargo_boundary = self.rust_lock_boundary();
-            let cargo_membership = crate::cargo_scope::CargoMembership::new(
-                manifests
-                    .iter()
-                    .filter(|info| info.language == Language::Rust)
-                    .map(|info| info.path.clone())
-                    .chain(
-                        summary
-                            .manifests
-                            .iter()
-                            .filter(|result| result.language == Language::Rust)
-                            .map(|result| result.path.clone()),
-                    ),
-                &cargo_boundary,
-                resolver,
-            );
             let scopes = node_preflight::ScopeContext {
                 manifests,
                 cargo: &cargo_membership,
@@ -833,9 +844,8 @@ impl Orchestrator {
         {
             let osv_baselines = self.osv_baselines(info, &dependencies).await;
             let dir = info.path.parent().unwrap_or(&self.args.path);
-            let (mut filter, notices) = self.build_filter_for(dir);
-            let policy = match self.resolved_age_policy_for_language(dir, info.language) {
-                Ok(policy) => policy,
+            let (filter, policy, notices) = match self.manifest_filter(dir, info.language) {
+                Ok(resolved) => resolved,
                 Err(message) => {
                     errors.push(OrchestratorError::ManifestParseError {
                         path: info.path.display().to_string(),
@@ -850,8 +860,6 @@ impl Orchestrator {
                 // 進捗バーの表示中は、バーと混ざらないように出す
                 progress.suspend(|| eprintln!("{notice}"));
             }
-            filter.min_age = policy.min_age;
-            filter.age_exempt = policy.exemptions.clone();
             let overrides = if info.language == Language::Node
                 && dependencies
                     .iter()
@@ -1094,6 +1102,21 @@ impl Orchestrator {
         }
 
         (filter, notices)
+    }
+
+    /// `dir` の `language` のマニフェストを判定するフィルタ (age の設定を反映したもの)、
+    /// その age の設定、利用者に知らせる通知。age の設定を解釈できなければ、その理由。
+    /// check の段と、Cargo の要求に合わせて更新先を選び直すときで、同じ条件で判定する
+    fn manifest_filter(
+        &self,
+        dir: &Path,
+        language: Language,
+    ) -> Result<(UpdateFilter, AgePolicy, Vec<String>), String> {
+        let (mut filter, notices) = self.build_filter_for(dir);
+        let policy = self.resolved_age_policy_for_language(dir, language)?;
+        filter.min_age = policy.min_age;
+        filter.age_exempt = policy.exemptions.clone();
+        Ok((filter, policy, notices))
     }
 
     /// ディレクトリの明示設定と実行ルート内の祖先設定から age を解決する。

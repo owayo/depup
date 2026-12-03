@@ -205,6 +205,8 @@ impl TextFormatter {
             SkipReason::ParseError(msg) => format!("parse error: {}", msg),
             SkipReason::ChangeLevelLimited(level) => format!("max-change={}", level),
             SkipReason::TauriSync(series) => format!("held at {series} for Tauri sync"),
+            // 宣言ごとの要求は write_cargo_requirement_diagnostics が出す。ここは集計の見出し
+            SkipReason::CargoRequirement(_) => "held by Cargo requirements".to_string(),
         }
     }
 
@@ -419,6 +421,7 @@ impl TextFormatter {
                 osv_risk_tradeoff,
                 age_exemption,
                 write_error,
+                cargo_requirement,
                 ..
             } = result
             {
@@ -436,7 +439,8 @@ impl TextFormatter {
                     let show = group.shown < 3
                         || !osv_skipped.is_empty()
                         || osv_risk_tradeoff.is_some()
-                        || age_exemption.is_some();
+                        || age_exemption.is_some()
+                        || cargo_requirement.is_some();
                     group.shown += usize::from(show);
                     show
                 } else {
@@ -478,6 +482,14 @@ impl TextFormatter {
                             cancellation.is_some(),
                             max_name_len,
                             writer,
+                        )?;
+                    }
+                    if let Some(conflict) = cargo_requirement {
+                        self.write_wrapped_colored(
+                            writer,
+                            &" ".repeat(max_name_len + 4),
+                            &format!("↳ Cargo requirements exclude {conflict}"),
+                            Color::Yellow,
                         )?;
                     }
                 }
@@ -576,6 +588,7 @@ impl TextFormatter {
             let skip_reasons = self.summarize_skip_reasons(&skips);
             self.write_skip_reasons(&skip_reasons, self.verbosity == Verbosity::Verbose, writer)?;
             self.write_osv_diagnostics(&skips, writer)?;
+            self.write_cargo_requirement_diagnostics(&skips, writer)?;
             writeln!(writer)?;
             return Ok(());
         }
@@ -686,8 +699,37 @@ impl TextFormatter {
         }
 
         self.write_osv_diagnostics(&skips, writer)?;
+        self.write_cargo_requirement_diagnostics(&skips, writer)?;
 
         writeln!(writer)?;
+        Ok(())
+    }
+
+    /// Cargo の直接依存の要求で据え置いた宣言は、通常表示でも据え置いた版と要求を示す (#236)。
+    fn write_cargo_requirement_diagnostics(
+        &self,
+        skips: &[&UpdateResult],
+        writer: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        for result in skips {
+            let UpdateResult::Skip {
+                dependency,
+                reason: SkipReason::CargoRequirement(conflict),
+                ..
+            } = result
+            else {
+                continue;
+            };
+            crate::output::write_wrapped(
+                writer,
+                "  ",
+                &format!(
+                    "{} remains at {}: Cargo requirements exclude {conflict}",
+                    dependency.name,
+                    dependency.version_spec.display_version(),
+                ),
+            )?;
+        }
         Ok(())
     }
 
@@ -816,6 +858,25 @@ impl TextFormatter {
         } else {
             text.to_string()
         }
+    }
+
+    /// `text` を [`crate::output::write_wrapped`] と同じく 100 桁で折り返し、各行の本文に
+    /// `color` を付けて書く (色の制御文字を桁数に数えない)
+    fn write_wrapped_colored(
+        &self,
+        writer: &mut dyn Write,
+        prefix: &str,
+        text: &str,
+        color: Color,
+    ) -> std::io::Result<()> {
+        let mut plain = Vec::new();
+        crate::output::write_wrapped(&mut plain, prefix, text)?;
+        for line in String::from_utf8_lossy(&plain).lines() {
+            let body = line.trim_start();
+            let indent = &line[..line.len() - body.len()];
+            writeln!(writer, "{indent}{}", self.apply_color(body, color))?;
+        }
+        Ok(())
     }
 
     /// カラー有効時にテキストに名前付きカラーを適用
@@ -1387,6 +1448,116 @@ mod tests {
         assert!(!output.contains(" latest:"), "{output}");
     }
 
+    /// #236: Cargo の直接依存の要求に合わせて選び直した更新と、据え置いた宣言を、
+    /// 通常表示でも理由とともに示す。JSON では構造化して出す
+    #[test]
+    fn cargo_requirement_adjustments_are_explained() {
+        use crate::domain::CargoRequirementConflict;
+        let exact = |name: &str, version: &str| {
+            let spec = VersionSpec::new(VersionSpecKind::Exact, format!("={version}"), version)
+                .with_prefix("=");
+            Dependency::new(name, spec, false, Language::Rust)
+        };
+        let mut manifest = ManifestUpdateResult::new(PathBuf::from("Cargo.toml"), Language::Rust);
+        manifest.add_result(UpdateResult::update(exact("gpui-base", "0.8.0"), "0.10.0"));
+        manifest.add_result(
+            UpdateResult::update(exact("gpui-pre", "0.3.9"), "0.3.12").with_cargo_requirement(
+                CargoRequirementConflict {
+                    candidate: "0.3.13".into(),
+                    requirements: vec!["gpui-base 0.10.0 requires gpui-pre =0.3.12".into()],
+                },
+            ),
+        );
+        manifest.add_result(UpdateResult::skip(
+            exact("gpui-kit", "0.8.0"),
+            SkipReason::CargoRequirement(CargoRequirementConflict {
+                candidate: "0.10.0".into(),
+                requirements: vec![
+                    "gpui-kit 0.10.0 requires gpui-pre =0.3.12".into(),
+                    "Cargo.toml declares gpui-pre =0.3.9".into(),
+                ],
+            }),
+        ));
+        manifest.add_result(UpdateResult::skip(
+            exact("solo", "1.0.0"),
+            SkipReason::AlreadyLatest,
+        ));
+        let mut summary = UpdateSummary::new(true);
+        summary.add_manifest(manifest);
+        let result = OrchestratorResult {
+            summary,
+            write_results: Vec::new(),
+            errors: Vec::new(),
+        };
+
+        for color in [false, true] {
+            let formatter = TextFormatter::with_color(Verbosity::Normal, false, color);
+            let mut output = Vec::new();
+            formatter.format(&result, &mut output).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            // 説明は 100 桁で折り返す (色の制御文字は桁数に数えない)
+            assert!(
+                output.lines().all(|line| console_width(line) <= 100),
+                "{output}"
+            );
+            let flat = console_text(&output)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            // 選び直した更新の行の直後に、外した更新先と要求を示す (矢印は色の有無で変わる)
+            assert!(
+                flat.contains(
+                    "0.3.12 [patch] (release date unknown) \
+                     ↳ Cargo requirements exclude 0.3.13 \
+                     (gpui-base 0.10.0 requires gpui-pre =0.3.12)"
+                ),
+                "{output}"
+            );
+            // 選び直さなかった更新には説明を付けない
+            assert_eq!(
+                flat.matches("Cargo requirements exclude").count(),
+                2,
+                "{output}"
+            );
+            assert!(
+                flat.contains(
+                    "gpui-kit remains at 0.8.0: Cargo requirements exclude 0.10.0 \
+                     (gpui-kit 0.10.0 requires gpui-pre =0.3.12; Cargo.toml declares gpui-pre =0.3.9)"
+                ),
+                "{output}"
+            );
+        }
+        let verbose = format_text(&result, Verbosity::Verbose);
+        assert!(verbose.contains("held by Cargo requirements"), "{verbose}");
+
+        // 通常の JSON でも、要求による据え置きはほかのスキップと違って出す
+        let mut json = Vec::new();
+        crate::output::JsonFormatter::new(Verbosity::Normal)
+            .format(&result, &mut json)
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let manifest = &json["manifests"][0];
+        let updates = manifest["updates"].as_array().unwrap();
+        assert!(updates[0].get("cargo_requirement").is_none());
+        assert_eq!(
+            updates[1]["cargo_requirement"],
+            serde_json::json!({
+                "candidate": "0.3.13",
+                "requirements": ["gpui-base 0.10.0 requires gpui-pre =0.3.12"],
+            })
+        );
+        let skips = manifest["skips"].as_array().unwrap();
+        assert_eq!(skips.len(), 1, "{json}");
+        assert_eq!(skips[0]["name"], "gpui-kit");
+        assert_eq!(skips[0]["version"], "0.8.0");
+        assert_eq!(skips[0]["reason"], "cargo_requirement");
+        assert_eq!(skips[0]["cargo_requirement"]["candidate"], "0.10.0");
+        assert_eq!(
+            skips[0]["cargo_requirement"]["requirements"][1],
+            "Cargo.toml declares gpui-pre =0.3.9"
+        );
+    }
+
     #[test]
     fn test_dry_run_prefix() {
         let formatter = TextFormatter::with_color(Verbosity::Normal, true, false);
@@ -1546,6 +1717,29 @@ mod tests {
             write_results: Vec::new(),
             errors: Vec::new(),
         }
+    }
+
+    /// 端末の色の制御文字 (`ESC [ ... m`) を除いた表示
+    fn console_text(text: &str) -> String {
+        let mut shown = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for code in chars.by_ref() {
+                    if code == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                shown.push(c);
+            }
+        }
+        shown
+    }
+
+    /// 色の制御文字を除いた 1 行の桁数
+    fn console_width(line: &str) -> usize {
+        console_text(line).chars().count()
     }
 
     fn format_text(result: &OrchestratorResult, verbosity: Verbosity) -> String {
