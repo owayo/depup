@@ -44,6 +44,7 @@ use crate::update::{
 use futures::stream::{self, StreamExt};
 use indicatif::ProgressBar;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1916,7 +1917,98 @@ fn exclude_candidate(dep: &Dependency, allowed: &mut Vec<VersionInfo>, target: &
     allowed.len() != before
 }
 
+/// OSV の判定で候補を外す理由。外せなかったときのエラーの文言と追加の警告を決める。
+#[derive(Debug, Clone, Copy)]
+enum OsvExclusion {
+    /// 脆弱か、安全と確かめられなかった lock の基準版より古い
+    BelowLockedBaseline,
+    /// 交換の候補として保留し、既知の脆弱性が無い版を探し続ける
+    Tradeoff,
+    /// 既知の脆弱性があり、退けた
+    Rejected,
+}
+
 impl OsvJudgeContext<'_> {
+    /// この依存についての OSV の警告を積む。
+    fn warn(&mut self, dep: &Dependency, message: String) {
+        self.warnings.push(OrchestratorError::OsvWarning {
+            package: dep.name.clone(),
+            message,
+        });
+    }
+
+    /// lock の基準版に既知の脆弱性が無いと確かめられるかを返す。
+    ///
+    /// 結果を `known` に覚え、1 回の判定の中では照会も警告も 1 回にする。
+    /// 照会に失敗した場合は警告を積み、安全と確かめられなかったものとして扱う。
+    async fn locked_baseline_is_safe(
+        &mut self,
+        dep: &Dependency,
+        baseline: &str,
+        known: &mut Option<bool>,
+    ) -> bool {
+        if let Some(safe) = *known {
+            return safe;
+        }
+        let safe = match self
+            .checker
+            .check(self.ecosystem, &dep.name, baseline)
+            .await
+        {
+            Ok(OsvCheck::Safe) => true,
+            Ok(OsvCheck::Vulnerable(_)) => false,
+            Err(error) => {
+                self.warn(dep, format!("locked baseline OSV check failed: {error}"));
+                false
+            }
+        };
+        *known = Some(safe);
+        safe
+    }
+
+    /// `target` を候補から外し、外せたら次の候補へ進む (`Continue`)。
+    ///
+    /// 比較の都合で外せなかった場合は、同じ候補を選び続けないよう判定を終える (`Break`)。
+    /// 保留した交換の候補があればそれを採用し、無ければ `cause` ごとのエラーを返す。
+    fn exclude_or_finish(
+        &mut self,
+        dep: &Dependency,
+        allowed: &mut Vec<VersionInfo>,
+        target: &str,
+        cause: OsvExclusion,
+        fallbacks: &mut OsvFallbacks,
+        live_details: bool,
+    ) -> ControlFlow<Result<UpdateResult, String>> {
+        if exclude_candidate(dep, allowed, target) {
+            return ControlFlow::Continue(());
+        }
+        let error = match cause {
+            OsvExclusion::BelowLockedBaseline => {
+                format!("could not exclude candidate {target} below locked baseline")
+            }
+            OsvExclusion::Tradeoff => {
+                format!("could not exclude {target} while looking for an advisory-free candidate")
+            }
+            OsvExclusion::Rejected => {
+                let line = format!(
+                    "  ⚠ {}: could not exclude {} from candidates, stopping candidate selection",
+                    dep.name, target
+                );
+                osv_println(self.bar, &line, live_details);
+                self.warn(
+                    dep,
+                    format!("could not exclude {target} from candidates, stopping OSV check"),
+                );
+                format!("could not exclude OSV-rejected candidate {target}")
+            }
+        };
+        ControlFlow::Break(
+            fallbacks
+                .finish_preferred(self.bar, &dep.name, live_details)
+                .ok_or(error),
+        )
+    }
+
     /// OSV で更新先の候補をすべて退けたときの skip を作る。
     ///
     /// 通常の「最新」と区別できるよう、マニフェストの比較基準の版と、age だけで
@@ -2013,10 +2105,6 @@ async fn judge_with_osv(
     let checker = context.checker;
     let ecosystem = context.ecosystem;
     let live_details = orchestrator.live_osv_details();
-    let warning = |message| OrchestratorError::OsvWarning {
-        package: dep.name.clone(),
-        message,
-    };
     let mut allowed = versions;
     let mut locked_baseline_safe: Option<bool> = None;
     let mut fallbacks = OsvFallbacks::default();
@@ -2047,37 +2135,24 @@ async fn judge_with_osv(
         // lock が安全と確認できる場合は、従来どおり manifest の下限を上げられる。
         if let Some(baseline) = context.baseline
             && compare_dependency_versions(dep, &target, baseline) == std::cmp::Ordering::Less
+            && !context
+                .locked_baseline_is_safe(dep, baseline, &mut locked_baseline_safe)
+                .await
         {
-            let safe = match locked_baseline_safe {
-                Some(safe) => safe,
-                None => {
-                    let safe = match checker.check(ecosystem, &dep.name, baseline).await {
-                        Ok(OsvCheck::Safe) => true,
-                        Ok(OsvCheck::Vulnerable(_)) => false,
-                        Err(error) => {
-                            context.warnings.push(warning(format!(
-                                "locked baseline OSV check failed: {error}"
-                            )));
-                            false
-                        }
-                    };
-                    locked_baseline_safe = Some(safe);
-                    safe
-                }
-            };
-            if !safe {
-                fallbacks.chain.push(format!(
-                    "{target} (below vulnerable or unconfirmed locked baseline {baseline})"
-                ));
-                if !exclude_candidate(dep, &mut allowed, &target) {
-                    return fallbacks
-                        .finish_preferred(bar, &dep.name, live_details)
-                        .ok_or_else(|| {
-                            format!("could not exclude candidate {target} below locked baseline")
-                        });
-                }
-                continue;
+            fallbacks.chain.push(format!(
+                "{target} (below vulnerable or unconfirmed locked baseline {baseline})"
+            ));
+            if let ControlFlow::Break(end) = context.exclude_or_finish(
+                dep,
+                &mut allowed,
+                &target,
+                OsvExclusion::BelowLockedBaseline,
+                &mut fallbacks,
+                live_details,
+            ) {
+                return end;
             }
+            continue;
         }
 
         if let Some(b) = bar {
@@ -2112,18 +2187,20 @@ async fn judge_with_osv(
                 return Ok(result.with_osv_checked(true));
             }
             Ok(crate::osv::Assessment::Tradeoff(report)) => {
+                // 保留してから退けた版に数える。逆にすると、採用する版自身が退けた版の記録に入る。
                 fallbacks.hold(result, report);
                 fallbacks.chain.push(format!(
                     "{target} (known vulnerabilities; trade-off candidate)"
                 ));
-                if !exclude_candidate(dep, &mut allowed, &target) {
-                    return fallbacks
-                        .finish_preferred(bar, &dep.name, live_details)
-                        .ok_or_else(|| {
-                            format!(
-                                "could not exclude {target} while looking for an advisory-free candidate"
-                            )
-                        });
+                if let ControlFlow::Break(end) = context.exclude_or_finish(
+                    dep,
+                    &mut allowed,
+                    &target,
+                    OsvExclusion::Tradeoff,
+                    &mut fallbacks,
+                    live_details,
+                ) {
+                    return end;
                 }
             }
             Ok(crate::osv::Assessment::Rejected {
@@ -2132,9 +2209,12 @@ async fn judge_with_osv(
                 ..
             }) => {
                 if let Some(error) = baseline_error {
-                    context.warnings.push(warning(format!(
-                        "baseline OSV check failed; risk-reduction exception disabled: {error}"
-                    )));
+                    context.warn(
+                        dep,
+                        format!(
+                            "baseline OSV check failed; risk-reduction exception disabled: {error}"
+                        ),
+                    );
                 }
                 let ids: Vec<_> = advisories
                     .into_iter()
@@ -2157,31 +2237,22 @@ async fn judge_with_osv(
                         version: target.clone(),
                         advisories: ids,
                     });
-                if !exclude_candidate(dep, &mut allowed, &target) {
-                    // 除外できなかった (比較の都合) → 無限ループ防止
-                    let line = format!(
-                        "  ⚠ {}: could not exclude {} from candidates, stopping candidate selection",
-                        dep.name, target
-                    );
-                    osv_println(bar, &line, live_details);
-                    context.warnings.push(warning(format!(
-                        "could not exclude {} from candidates, stopping OSV check",
-                        target
-                    )));
-                    return fallbacks
-                        .finish_preferred(bar, &dep.name, live_details)
-                        .ok_or_else(|| {
-                            format!("could not exclude OSV-rejected candidate {target}")
-                        });
+                if let ControlFlow::Break(end) = context.exclude_or_finish(
+                    dep,
+                    &mut allowed,
+                    &target,
+                    OsvExclusion::Rejected,
+                    &mut fallbacks,
+                    live_details,
+                ) {
+                    return end;
                 }
-                // ループ継続 → 次の候補で再判定
+                // 次の候補で判定し直す
             }
             Err(e) => {
                 let line = format!("  ⚠ OSV check failed for {} {}: {}", dep.name, target, e);
                 osv_println(bar, &line, live_details);
-                context
-                    .warnings
-                    .push(warning(format!("OSV check failed for {}: {}", target, e)));
+                context.warn(dep, format!("OSV check failed for {target}: {e}"));
                 if let Some(outcome) = fallbacks.finish_preferred(bar, &dep.name, live_details) {
                     return Ok(outcome);
                 }

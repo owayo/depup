@@ -681,3 +681,160 @@ async fn candidate_lookup_failure_falls_back_to_the_held_trade_off() {
         "{warnings:?}"
     );
 }
+
+#[tokio::test]
+async fn locked_baseline_lookup_failure_warns_once_and_keeps_every_lower_candidate_out() {
+    // lock の基準版を照会できなければ、それより古い候補はどれも安全と確かめられない。
+    // 照会の失敗は 1 回の判定で 1 回だけ警告する。
+    let checker = OsvChecker::mock(&[
+        ("1.0.3", Err("OSV request failed: timed out".into())),
+        ("1.0.0", Ok(OsvCheck::Safe)),
+    ]);
+    let (result, warnings) = run_with_warnings(
+        &checker,
+        Some("1.0.3"),
+        vec![
+            version("1.0.0", 40),
+            version("1.0.1", 20),
+            version("1.0.2", 10),
+        ],
+    )
+    .await;
+    assert_eq!(
+        blocked(&result).skipped_versions,
+        [
+            "1.0.2 (below vulnerable or unconfirmed locked baseline 1.0.3)",
+            "1.0.1 (below vulnerable or unconfirmed locked baseline 1.0.3)",
+        ]
+    );
+    assert!(
+        matches!(
+            &warnings[..],
+            [OrchestratorError::OsvWarning { message, .. }]
+                if message == "locked baseline OSV check failed: OSV request failed: timed out"
+        ),
+        "{warnings:?}"
+    );
+}
+
+/// `exclude_or_finish` を 1 回呼び、その結果と、残った候補・積んだ警告を返す。
+fn exclude_or_finish_once(
+    cause: OsvExclusion,
+    target: &str,
+    fallbacks: &mut OsvFallbacks,
+) -> (
+    ControlFlow<Result<UpdateResult, String>>,
+    Vec<String>,
+    Vec<OrchestratorError>,
+) {
+    let checker = OsvChecker::mock(&[]);
+    let mut warnings = Vec::new();
+    let mut allowed = vec![version("1.0.0", 40), version("1.0.1", 20)];
+    let mut context = OsvJudgeContext {
+        checker: &checker,
+        baseline: None,
+        ecosystem: "crates.io",
+        bar: None,
+        warnings: &mut warnings,
+    };
+    let flow =
+        context.exclude_or_finish(&dependency(), &mut allowed, target, cause, fallbacks, false);
+    let left = allowed.into_iter().map(|info| info.version).collect();
+    (flow, left, warnings)
+}
+
+const EXCLUSION_CAUSES: [OsvExclusion; 3] = [
+    OsvExclusion::BelowLockedBaseline,
+    OsvExclusion::Tradeoff,
+    OsvExclusion::Rejected,
+];
+
+#[test]
+fn excluding_a_listed_candidate_moves_on_to_the_next_one() {
+    for cause in EXCLUSION_CAUSES {
+        let (flow, left, warnings) =
+            exclude_or_finish_once(cause, "1.0.1", &mut OsvFallbacks::default());
+        assert!(matches!(flow, ControlFlow::Continue(())), "{cause:?}");
+        assert_eq!(left, ["1.0.0"], "{cause:?}");
+        assert!(warnings.is_empty(), "{cause:?}: {warnings:?}");
+    }
+}
+
+#[test]
+fn a_candidate_that_cannot_be_excluded_stops_with_the_cause_specific_error() {
+    // 比較の都合で候補を外せないと、同じ候補を選び続けてしまう。理由ごとの文言で判定を終える。
+    for (cause, error, extra_warnings) in [
+        (
+            OsvExclusion::BelowLockedBaseline,
+            "could not exclude candidate 9.9.9 below locked baseline",
+            &[][..],
+        ),
+        (
+            OsvExclusion::Tradeoff,
+            "could not exclude 9.9.9 while looking for an advisory-free candidate",
+            &[][..],
+        ),
+        (
+            OsvExclusion::Rejected,
+            "could not exclude OSV-rejected candidate 9.9.9",
+            &["could not exclude 9.9.9 from candidates, stopping OSV check"][..],
+        ),
+    ] {
+        let (flow, left, warnings) =
+            exclude_or_finish_once(cause, "9.9.9", &mut OsvFallbacks::default());
+        assert!(
+            matches!(&flow, ControlFlow::Break(Err(message)) if message == error),
+            "{cause:?}: {flow:?}"
+        );
+        assert_eq!(left, ["1.0.0", "1.0.1"], "{cause:?}");
+        let messages: Vec<_> = warnings
+            .iter()
+            .map(|warning| match warning {
+                OrchestratorError::OsvWarning { message, .. } => message.as_str(),
+                other => panic!("unexpected warning {other:?}"),
+            })
+            .collect();
+        assert_eq!(messages, extra_warnings, "{cause:?}");
+    }
+}
+
+#[test]
+fn a_candidate_that_cannot_be_excluded_falls_back_to_the_held_candidate() {
+    let mut fallbacks = OsvFallbacks::default();
+    fallbacks.chain.push("1.0.2 (TEST-ADVISORY)".into());
+    fallbacks.hold(
+        UpdateJudge::with_time(UpdateFilter::new(), now())
+            .judge(&dependency(), &[version("1.0.0", 40), version("1.0.1", 20)]),
+        crate::osv::RiskTradeoff {
+            baseline_versions: vec!["1.0.0".into()],
+            candidate_versions: vec!["1.0.1".into()],
+            fixed: Vec::new(),
+            introduced: Vec::new(),
+            retained: Vec::new(),
+            retained_versions: Vec::new(),
+        },
+    );
+    let (flow, _, warnings) =
+        exclude_or_finish_once(OsvExclusion::Rejected, "9.9.9", &mut fallbacks);
+    let ControlFlow::Break(Ok(UpdateResult::Update {
+        new_version,
+        osv_skipped,
+        osv_risk_tradeoff,
+        ..
+    })) = &flow
+    else {
+        panic!("expected the held update, got {flow:?}");
+    };
+    assert_eq!(new_version, "1.0.1");
+    assert_eq!(osv_skipped, &["1.0.2 (TEST-ADVISORY)"]);
+    assert!(osv_risk_tradeoff.is_some());
+    // 保留した候補を採用しても、候補を外せなかったことの警告は残す。
+    assert!(
+        matches!(
+            &warnings[..],
+            [OrchestratorError::OsvWarning { message, .. }]
+                if message == "could not exclude 9.9.9 from candidates, stopping OSV check"
+        ),
+        "{warnings:?}"
+    );
+}
