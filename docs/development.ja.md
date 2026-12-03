@@ -66,6 +66,8 @@ bash benchmarks/crates-io-fetch/measure.sh before ./depup-before 3 > before-b.cs
 
 npm と PyPI の取得は `benchmarks/http-compression/measure.sh` で同じように測ります。引数も実行の順序も同じです。入力は npm と PyPI のよく使われるパッケージ各 30 件の合成マニフェストで、`--dry-run --no-osv` で実行します。HTTP の圧縮 (gzip) を有効にしたときの測定記録は [benchmarks/http-compression](../benchmarks/http-compression/README.ja.md) にあります。
 
+既定の age と OSV の確認を有効にした依存の確認は、`benchmarks/version-check-concurrency/measure.sh` と `benchmarks/manifest-concurrency/measure.sh` で測ります。引数も実行の順序も同じで、どちらも `--dry-run` で実行します。前者は確認の並列度 (crates.io の依存 60 件、4 メンバーの Cargo workspace、npm のパッケージ 30 件)、後者はマニフェストの数 (同じ crates.io の 60 件を 1 つのマニフェストと、4 メンバー・12 メンバーの Cargo workspace に分けたもの) を比べます。測定記録は [benchmarks/version-check-concurrency](../benchmarks/version-check-concurrency/README.ja.md)・[benchmarks/manifest-concurrency](../benchmarks/manifest-concurrency/README.ja.md)・[benchmarks/osv-querybatch](../benchmarks/osv-querybatch/README.ja.md) にあります。最後の記録には、OSV の API へ `/v1/query` と `/v1/querybatch` を直接送って時間を測る `probe.py` もあります。
+
 ## リリース
 
 リリースは GitHub Actions から行います。**Actions > Release > Run workflow** を開いて実行してください。

@@ -66,6 +66,8 @@ The arguments are an implementation label, the depup executable, and the number 
 
 npm and PyPI fetches are measured the same way with `benchmarks/http-compression/measure.sh`, using the same arguments and run order. Its inputs are synthetic manifests with 30 widely used npm and PyPI packages each, run with `--dry-run --no-osv`. The measurements taken when HTTP compression (gzip) was enabled are in [benchmarks/http-compression](../benchmarks/http-compression/README.md).
 
+Checking dependencies with the default age and the OSV check is measured with `benchmarks/version-check-concurrency/measure.sh` and `benchmarks/manifest-concurrency/measure.sh`, again with the same arguments and run order, both with `--dry-run`. The first covers the check concurrency (60 crates.io dependencies, a Cargo workspace of 4 members, and 30 npm packages); the second covers the number of manifests (the same 60 crates.io dependencies in one manifest and in Cargo workspaces of 4 and 12 members). The recorded measurements are in [benchmarks/version-check-concurrency](../benchmarks/version-check-concurrency/README.md), [benchmarks/manifest-concurrency](../benchmarks/manifest-concurrency/README.md), and [benchmarks/osv-querybatch](../benchmarks/osv-querybatch/README.md). The last one also has `probe.py`, which times `/v1/query` and `/v1/querybatch` requests to the OSV API directly.
+
 ## Release
 
 Releases are published from GitHub Actions: open **Actions > Release > Run workflow**.
