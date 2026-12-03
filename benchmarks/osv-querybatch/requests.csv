@@ -1,0 +1,10 @@
+scenario,run,requests,single_query_requests,querybatch_requests,querybatch_sizes,detail_query_requests
+sixty,1,18,16,1,44,1
+sixty,2,24,22,1,38,1
+sixty,3,18,16,1,44,1
+workspace4,1,18,16,1,44,1
+workspace4,2,18,16,1,44,1
+workspace4,3,18,16,1,44,1
+workspace12,1,18,16,1,44,1
+workspace12,2,18,16,1,44,1
+workspace12,3,18,16,1,44,1

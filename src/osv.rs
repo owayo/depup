@@ -565,7 +565,11 @@ impl OsvChecker {
         if parsed.results.len() != batch.len() {
             return Err(BatchError::Rejected);
         }
-        Ok(parsed.results.iter().map(OsvBatchResult::is_clear).collect())
+        Ok(parsed
+            .results
+            .iter()
+            .map(OsvBatchResult::is_clear)
+            .collect())
     }
 
     /// OSV.dev に `name @ version` を問い合わせ、判定に使う脆弱性の一覧を返す。
@@ -1019,6 +1023,14 @@ mod tests {
     where
         F: Fn(&str, &serde_json::Value) -> (&'static str, String) + Send + Sync + 'static,
     {
+        serve_osv_after(Duration::from_millis(100), respond)
+    }
+
+    /// [`serve_osv`] と同じサーバで、応答を `delay` だけ遅らせる。
+    fn serve_osv_after<F>(delay: Duration, respond: F) -> (String, RequestLog)
+    where
+        F: Fn(&str, &serde_json::Value) -> (&'static str, String) + Send + Sync + 'static,
+    {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1048,7 +1060,7 @@ mod tests {
                         .unwrap()
                         .push(format!("{path} {}", versions.join(",")));
                     // 応答を遅らせ、ほかの照会が待ち行列に積まれるようにする
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(delay);
                     let (status, text) = respond(&path, &body);
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
@@ -1232,6 +1244,154 @@ mod tests {
                 "/v1/query 1.1.0",
             ]
         );
+    }
+
+    /// 待ち行列が上限より長ければ、上限の件数ずつ querybatch で送り、残りは次の枠で送る。
+    #[tokio::test]
+    async fn a_long_queue_is_sent_in_querybatches_of_at_most_the_limit() {
+        let (url, log) = serve_osv(|path, body| match path {
+            "/v1/query" => ("200 OK", "{}".into()),
+            "/v1/querybatch" => ("200 OK", batch_response(body, |_| serde_json::json!({}))),
+            _ => ("404 Not Found", String::new()),
+        });
+        let checker = OsvChecker::with_api(&url, 1);
+        let versions: Vec<_> = (0..MAX_BATCH_QUERIES + 2)
+            .map(|patch| format!("1.0.{patch}"))
+            .collect();
+        let results = futures::future::join_all(
+            versions
+                .iter()
+                .map(|version| checker.advisories("crates.io", "library", version)),
+        )
+        .await;
+        assert!(results.into_iter().all(|result| ids(result).is_empty()));
+        // 枠を持つ 1 件目は /v1/query、待っていた照会は上限の件数の querybatch、残りの 1 件は
+        // 次の枠の /v1/query で送る (待ち行列に積まれる順は決まらない)
+        let requests: Vec<_> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let (path, versions) = request.split_once(' ').unwrap();
+                (
+                    path.to_string(),
+                    versions.split(',').map(str::to_string).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|(path, versions)| (path.as_str(), versions.len()))
+                .collect::<Vec<_>>(),
+            [
+                ("/v1/query", 1),
+                ("/v1/querybatch", MAX_BATCH_QUERIES),
+                ("/v1/query", 1),
+            ]
+        );
+        // どの版も 1 回ずつ送る
+        let mut sent: Vec<_> = requests
+            .into_iter()
+            .flat_map(|(_, versions)| versions)
+            .collect();
+        sent.sort();
+        let mut expected = versions;
+        expected.sort();
+        assert_eq!(sent, expected);
+    }
+
+    /// まとめて送った呼び出しが途中で止まっても、取り出された照会を待つ呼び出しは
+    /// 自分で問い合わせ直して終わる。
+    #[tokio::test]
+    async fn lookups_taken_by_a_cancelled_sender_are_asked_again() {
+        let (url, log) = serve_osv_after(Duration::from_millis(300), |path, body| match path {
+            "/v1/query" if body["version"] == "1.2.0" => {
+                ("200 OK", r#"{"vulns":[{"id":"TEST-4"}]}"#.into())
+            }
+            "/v1/query" => ("200 OK", "{}".into()),
+            "/v1/querybatch" => ("200 OK", batch_response(body, |_| serde_json::json!({}))),
+            _ => ("404 Not Found", String::new()),
+        });
+        let checker = OsvChecker::with_api(&url, 1);
+        let wait_for = |request: &'static str| {
+            let log = Arc::clone(&log);
+            async move {
+                while !log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|logged| logged.starts_with(request))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        // 1 件目が枠を持つ間に、まとめて送る役の呼び出しを先に待たせる
+        let first = tokio::spawn({
+            let checker = checker.clone();
+            async move { checker.advisories("crates.io", "library", "1.0.0").await }
+        });
+        wait_for("/v1/query 1.0.0").await;
+        let sender = tokio::spawn({
+            let checker = checker.clone();
+            async move { checker.advisories("crates.io", "library", "1.1.0").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ((second, third), ()) = tokio::join!(
+            async {
+                tokio::join!(
+                    checker.advisories("crates.io", "library", "1.2.0"),
+                    checker.advisories("crates.io", "library", "1.3.0"),
+                )
+            },
+            async {
+                wait_for("/v1/querybatch").await;
+                sender.abort();
+            },
+        );
+        assert!(ids(first.await.unwrap()).is_empty());
+        assert!(sender.await.unwrap_err().is_cancelled());
+        assert_eq!(ids(second), ["TEST-4"]);
+        assert!(ids(third).is_empty());
+        let mut requests = log.lock().unwrap().clone();
+        requests[2..].sort();
+        assert_eq!(
+            requests,
+            [
+                "/v1/query 1.0.0",
+                "/v1/querybatch 1.1.0,1.2.0,1.3.0",
+                "/v1/query 1.2.0",
+                "/v1/query 1.3.0",
+            ]
+        );
+    }
+
+    /// 同じ版を先読みと複数の呼び出しが待っていて照会が失敗したら、要求は 1 回で、全員が同じ
+    /// 失敗を受け取る。次の呼び出しだけが問い合わせ直す。
+    #[tokio::test]
+    async fn everyone_waiting_on_a_failed_lookup_gets_the_same_failure() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (url, log) = serve_osv(move |_, _| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                ("503 Service Unavailable", String::new())
+            } else {
+                ("200 OK", "{}".into())
+            }
+        });
+        let checker = OsvChecker::with_api(&url, MAX_CONCURRENT_REQUESTS);
+        let prefetch = checker.prefetch("crates.io", "library", "1.0.0");
+        let (first, second) = tokio::join!(
+            checker.advisories("crates.io", "library", "1.0.0"),
+            checker.advisories("crates.io", "library", "1.0.0"),
+        );
+        prefetch.await.unwrap();
+        for error in [first.unwrap_err(), second.unwrap_err()] {
+            assert_eq!(error, "OSV returned status 503 Service Unavailable");
+        }
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert!(ids(checker.advisories("crates.io", "library", "1.0.0").await).is_empty());
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 
     /// 先に問い合わせ始めた版は、後の `advisories` が問い合わせ直さずに結果を使う。

@@ -60,16 +60,74 @@ const CRATES_IO_CONCURRENCY: usize = 8;
 /// バージョンチェックの並列度上限 (まとめて確かめる依存に対して。マニフェストをまたぐ)。
 /// 依存数が少ない場合はそれに合わせて並列度を下げる (`dep_count.clamp(1, 16)`)。
 ///
-/// 版の一覧の取得はレジストリ別のセマフォ (`DEFAULT_CONCURRENCY` / `CRATES_IO_CONCURRENCY`) が
-/// 別に抑えるので、この上限が主に決めるのは、更新候補ごとの OSV の問い合わせが重なる数。
-/// 4 では 60 件のマニフェストの確認が OSV の往復を 15 段待っていた
+/// 依存の確認の前半 (版の一覧と公開日の取得、git の依存) と、後半 (候補の判定と OSV の確認) の
+/// 並列度を、それぞれこの数までにする ([`check_in_two_stages`])。版の一覧の取得はレジストリ別の
+/// セマフォ (`DEFAULT_CONCURRENCY` / `CRATES_IO_CONCURRENCY`) が、OSV への要求は `OsvChecker` の
+/// 枠が別に抑える。4 では 60 件のマニフェストの確認が OSV の往復を 15 段待っていた
 /// (`benchmarks/version-check-concurrency/`)。
 const MAX_VERSION_CHECK_CONCURRENCY: usize = 16;
+
+/// 前半を終えて後半を待つ依存の数の上限。版の一覧を後半まで持つので、メモリの使用量を抑える。
+/// 後半を待つ間に OSV の照会を始めるので、/v1/querybatch にまとまる照会の数もこれで決まる
+/// (`benchmarks/osv-querybatch/`)。
+const MAX_PREPARED_CHECKS: usize = 256;
 
 /// まとめて確かめる依存の数から並列度を計算する。
 /// 最小 1、最大 `MAX_VERSION_CHECK_CONCURRENCY`。
 fn version_check_concurrency(dep_count: usize) -> usize {
     dep_count.clamp(1, MAX_VERSION_CHECK_CONCURRENCY)
+}
+
+/// 2 段に分けた確認の、前半の結果
+enum Prepared<P, R> {
+    /// 結果が決まった (後半は要らない)
+    Done(R),
+    /// 後半で結果を決める
+    Pending(P),
+}
+
+/// `items` を前半 (`prepare`) と後半 (`finish`) に分けて、それぞれ最大 `concurrency` 件ずつ
+/// 並列に確かめ、結果を入力順に返す。
+///
+/// 前半を終えた項目は、前半の枠を返してから後半の枠を待つ。後半が OSV の応答を待っていても前半は
+/// 先へ進み、後半を待つ項目の照会は前半で始められる。前半を終えて後半を待つ項目は
+/// [`MAX_PREPARED_CHECKS`] 件まで。どちらも終わった順に次へ進め、最後に入力順へ並べ直す
+/// (遅い先頭の項目がほかの項目の開始を止めない)。
+async fn check_in_two_stages<T, P, R, PrepareFn, PrepareFuture, FinishFn, FinishFuture>(
+    items: Vec<T>,
+    concurrency: usize,
+    prepare: PrepareFn,
+    finish: FinishFn,
+) -> Vec<R>
+where
+    PrepareFn: Fn(T) -> PrepareFuture,
+    PrepareFuture: Future<Output = Prepared<P, R>>,
+    FinishFn: Fn(P) -> FinishFuture,
+    FinishFuture: Future<Output = R>,
+{
+    let preparing = tokio::sync::Semaphore::new(concurrency);
+    let finishing = tokio::sync::Semaphore::new(concurrency);
+    let (preparing, finishing, prepare, finish) = (&preparing, &finishing, &prepare, &finish);
+    let mut results: Vec<(usize, R)> = stream::iter(items.into_iter().enumerate())
+        .map(|(index, item)| async move {
+            let prepared = {
+                let _slot = preparing.acquire().await.unwrap();
+                prepare(item).await
+            };
+            let result = match prepared {
+                Prepared::Done(result) => result,
+                Prepared::Pending(pending) => {
+                    let _slot = finishing.acquire().await.unwrap();
+                    finish(pending).await
+                }
+            };
+            (index, result)
+        })
+        .buffer_unordered(MAX_PREPARED_CHECKS)
+        .collect()
+        .await;
+    results.sort_unstable_by_key(|&(index, _)| index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 /// check の段で、依存を確かめる前にマニフェストの順に済ませた準備。
@@ -450,9 +508,9 @@ impl Orchestrator {
             .await
     }
 
-    /// 1 つの依存を処理する: 早期スキップ判定 → fetch → OSV チェック → judge。
-    ///
-    /// `bar` が `Some` のとき、OSV チェック開始時に進捗メッセージを更新する。
+    /// 1 つの依存を処理する: 版の一覧をそろえ ([`Self::fetch_dependency`])、候補を判定する
+    /// ([`Self::judge_fetched`])。
+    #[cfg(test)]
     async fn process_one_dependency(
         &self,
         dep: Dependency,
@@ -462,96 +520,168 @@ impl Orchestrator {
         bar: Option<&ProgressBar>,
         osv_baseline: Option<String>,
     ) -> OnePassResult {
+        match self.fetch_dependency(dep, manifest, adapter, judge).await {
+            Prepared::Done(result) => result,
+            Prepared::Pending(fetched) => {
+                self.judge_fetched(fetched, adapter, judge, bar, osv_baseline)
+                    .await
+            }
+        }
+    }
+
+    /// 依存の確認の前半: 早期スキップ判定 → git → fetch → 公開日の解決。
+    ///
+    /// 版の一覧を使わずに結果が決まれば `Done`、版の一覧がそろえば `Pending` を返す。
+    async fn fetch_dependency(
+        &self,
+        dep: Dependency,
+        manifest: &Path,
+        adapter: &(dyn RegistryAdapter + Send + Sync),
+        judge: &UpdateJudge,
+    ) -> Prepared<FetchedVersions, OnePassResult> {
         // 早期スキップ判定
         if let Some(reason) = judge.should_skip(&dep) {
-            return OnePassResult::new(UpdateResult::skip(dep, reason));
+            return Prepared::Done(OnePassResult::new(UpdateResult::skip(dep, reason)));
         }
 
         // git 依存は専用ロジック。`git ls-remote` の失敗も FetchFailed の Skip になるが、
         // レジストリの取得の失敗ではないので `fetch_error` は持たない
         if dep.is_git() {
-            return OnePassResult::new(self.judge_git_dependency(&dep).await);
+            return Prepared::Done(OnePassResult::new(self.judge_git_dependency(&dep).await));
         }
 
         let requires_python = match crate::manifest::read_mise_requires_python(manifest, &dep) {
             Ok(requirement) => requirement,
             Err(message) => {
-                return OnePassResult::new(UpdateResult::skip(
+                return Prepared::Done(OnePassResult::new(UpdateResult::skip(
                     dep,
                     SkipReason::ParseError(message),
-                ));
+                )));
             }
         };
 
         // registry 経由のフェッチ
-        match self.fetch_versions(adapter, &dep.name).await {
-            Ok(versions) => {
-                let versions = match self
-                    .resolve_java_release_dates(&dep, adapter, judge, versions)
-                    .await
-                {
-                    Ok(versions) => versions,
-                    Err(error) => return OnePassResult::fetch_failed(dep, error),
-                };
-                let versions = match self
-                    .resolve_tag_release_dates(&dep, adapter, judge, versions)
-                    .await
-                {
-                    Ok(versions) => versions,
-                    Err(TagDateError::Unchecked(version)) => {
-                        return OnePassResult::new(UpdateResult::skip(
-                            dep,
-                            SkipReason::ReleaseDateUnchecked(version),
-                        ));
-                    }
-                    Err(TagDateError::Failed(error)) => {
-                        return OnePassResult::fetch_failed(dep, error);
-                    }
-                };
-                // OSV チェック: judge で採用しようとした候補だけを問い合わせる。
-                // 脆弱なら、その候補を除外して再 judge するループで安全な候補に
-                // 自然にフォールバックする (1 依存あたり通常 1〜2 API call で済む)。
-                // Swift など osv_ecosystem() == None の言語はスキップ。
-                let mut osv_warnings = Vec::new();
-                let result = match (self.osv_checker.as_ref(), dep.language.osv_ecosystem()) {
-                    (Some(checker), Some(eco)) => {
-                        let mut context = OsvJudgeContext {
-                            checker,
-                            ecosystem: eco,
-                            bar,
-                            warnings: &mut osv_warnings,
-                            baseline: osv_baseline.as_deref(),
-                        };
-                        judge_with_osv(self, adapter, judge, &dep, versions, &mut context).await
-                    }
-                    _ => Ok(judge.judge_with_requires_python(
-                        &dep,
-                        &versions,
-                        requires_python.as_ref(),
-                    )),
-                };
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        // OSV の判定の途中で失敗しても、それまでの警告は残す
-                        return OnePassResult::fetch_failed(dep, error)
-                            .with_osv_warnings(osv_warnings);
-                    }
-                };
-                let result = match result {
-                    UpdateResult::Skip {
-                        reason: SkipReason::AlreadyLatest,
-                        released_at: Some(date),
-                        ..
-                    } if adapter.release_dates_deferred() && date.timestamp() == 0 => {
-                        UpdateResult::skip_already_latest(dep.clone())
-                    }
-                    other => other,
-                };
-                OnePassResult::new(result).with_osv_warnings(osv_warnings)
+        let versions = match self.fetch_versions(adapter, &dep.name).await {
+            Ok(versions) => versions,
+            Err(error) => return Prepared::Done(OnePassResult::fetch_failed(dep, error)),
+        };
+        let versions = match self
+            .resolve_java_release_dates(&dep, adapter, judge, versions)
+            .await
+        {
+            Ok(versions) => versions,
+            Err(error) => return Prepared::Done(OnePassResult::fetch_failed(dep, error)),
+        };
+        let versions = match self
+            .resolve_tag_release_dates(&dep, adapter, judge, versions)
+            .await
+        {
+            Ok(versions) => versions,
+            Err(TagDateError::Unchecked(version)) => {
+                return Prepared::Done(OnePassResult::new(UpdateResult::skip(
+                    dep,
+                    SkipReason::ReleaseDateUnchecked(version),
+                )));
             }
-            Err(error) => OnePassResult::fetch_failed(dep, error),
-        }
+            Err(TagDateError::Failed(error)) => {
+                return Prepared::Done(OnePassResult::fetch_failed(dep, error));
+            }
+        };
+        Prepared::Pending(FetchedVersions {
+            dep,
+            versions,
+            requires_python,
+        })
+    }
+
+    /// 後半の OSV の確認で最初に問い合わせる版を、前半を終えた時点で問い合わせ始める。
+    ///
+    /// 後半を待つ間に照会が進み、同時に待つ照会は /v1/querybatch にまとまる。最初の候補が
+    /// lock の基準版より古ければ、`judge_with_osv` と同じく先に確かめる基準版を問い合わせる。
+    /// 予測が外れても、照会が 1 回増えるだけ。
+    fn prefetch_osv(
+        &self,
+        fetched: &FetchedVersions,
+        judge: &UpdateJudge,
+        osv_baseline: Option<&str>,
+    ) {
+        let FetchedVersions { dep, versions, .. } = fetched;
+        let (Some(checker), Some(ecosystem)) =
+            (self.osv_checker.as_ref(), dep.language.osv_ecosystem())
+        else {
+            return;
+        };
+        let UpdateResult::Update {
+            new_version: target,
+            ..
+        } = judge.judge(dep, versions)
+        else {
+            return;
+        };
+        let first = match osv_baseline {
+            Some(baseline)
+                if compare_dependency_versions(dep, &target, baseline)
+                    == std::cmp::Ordering::Less =>
+            {
+                baseline
+            }
+            _ => &target,
+        };
+        checker.prefetch(ecosystem, &dep.name, first);
+    }
+
+    /// 依存の確認の後半: 候補の判定 → OSV チェック。
+    ///
+    /// `bar` が `Some` のとき、OSV チェック開始時に進捗メッセージを更新する。
+    async fn judge_fetched(
+        &self,
+        fetched: FetchedVersions,
+        adapter: &(dyn RegistryAdapter + Send + Sync),
+        judge: &UpdateJudge,
+        bar: Option<&ProgressBar>,
+        osv_baseline: Option<String>,
+    ) -> OnePassResult {
+        let FetchedVersions {
+            dep,
+            versions,
+            requires_python,
+        } = fetched;
+        // OSV チェック: judge で採用しようとした候補だけを問い合わせる。
+        // 脆弱なら、その候補を除外して再 judge するループで安全な候補に
+        // 自然にフォールバックする (1 依存あたり通常 1〜2 API call で済む)。
+        // Swift など osv_ecosystem() == None の言語はスキップ。
+        let mut osv_warnings = Vec::new();
+        let result = match (self.osv_checker.as_ref(), dep.language.osv_ecosystem()) {
+            (Some(checker), Some(eco)) => {
+                let mut context = OsvJudgeContext {
+                    checker,
+                    ecosystem: eco,
+                    bar,
+                    warnings: &mut osv_warnings,
+                    baseline: osv_baseline.as_deref(),
+                };
+                judge_with_osv(self, adapter, judge, &dep, versions, &mut context).await
+            }
+            _ => Ok(judge.judge_with_requires_python(&dep, &versions, requires_python.as_ref())),
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                // OSV の判定の途中で失敗しても、それまでの警告は残す
+                return OnePassResult::fetch_failed(dep, error).with_osv_warnings(osv_warnings);
+            }
+        };
+        let result = match result {
+            UpdateResult::Skip {
+                reason: SkipReason::AlreadyLatest,
+                released_at: Some(date),
+                ..
+            } if adapter.release_dates_deferred() && date.timestamp() == 0 => {
+                UpdateResult::skip_already_latest(dep.clone())
+            }
+            other => other,
+        };
+        OnePassResult::new(result).with_osv_warnings(osv_warnings)
     }
 
     /// git 依存の判定を実行する
@@ -910,42 +1040,73 @@ impl Orchestrator {
         });
         let mut outcomes = Vec::with_capacity(total_deps);
         for batch in check_batches(&sizes) {
-            // 結果は入力順で返るため出力順は安定する (`buffered`: ordered)。
-            // fetch_versions は内部でレジストリ別の Semaphore を持つため、
-            // crates.io のレート制限などは従来どおり尊重される。
-            // 各タスクの開始/OSV 開始/完了で `ProgressBar` を直接更新するため、
-            // collect 前から `pos` と `msg` が動く。
+            // 結果は入力順で返るため出力順は安定する。fetch_versions は内部でレジストリ別の
+            // Semaphore を持つため、crates.io のレート制限などは従来どおり尊重される。
+            // 各依存の開始/OSV 開始/完了で `ProgressBar` を直接更新するため、collect 前から
+            // `pos` と `msg` が動く。
             let tasks: Vec<_> = pending.by_ref().take(batch).collect();
-            let results: Vec<OnePassResult> = stream::iter(tasks)
-                .map(|(manifest, pending)| {
+            let results = check_in_two_stages(
+                tasks,
+                version_check_concurrency(batch),
+                |(manifest, pending)| {
                     let bar = progress_bar.clone();
                     async move {
                         let dep = pending.dependency.clone();
                         if let Some(ref b) = bar {
                             b.set_message(format!("Checking {}", dep.name));
                         }
-                        let result = if let Some(reason) = pending.skip.clone() {
-                            OnePassResult::new(UpdateResult::skip(dep, reason))
-                        } else {
-                            self.process_one_dependency(
-                                dep,
-                                &manifest.info.path,
+                        let fetched = match pending.skip.clone() {
+                            Some(reason) => {
+                                Prepared::Done(OnePassResult::new(UpdateResult::skip(dep, reason)))
+                            }
+                            None => {
+                                self.fetch_dependency(
+                                    dep,
+                                    &manifest.info.path,
+                                    &*manifest.adapter,
+                                    &manifest.judge,
+                                )
+                                .await
+                            }
+                        };
+                        match fetched {
+                            Prepared::Done(result) => {
+                                if let Some(ref b) = bar {
+                                    b.inc(1);
+                                }
+                                Prepared::Done(result)
+                            }
+                            Prepared::Pending(fetched) => {
+                                self.prefetch_osv(
+                                    &fetched,
+                                    &manifest.judge,
+                                    pending.osv_baseline.as_deref(),
+                                );
+                                Prepared::Pending((manifest, pending, fetched))
+                            }
+                        }
+                    }
+                },
+                |(manifest, pending, fetched)| {
+                    let bar = progress_bar.clone();
+                    async move {
+                        let result = self
+                            .judge_fetched(
+                                fetched,
                                 &*manifest.adapter,
                                 &manifest.judge,
                                 bar.as_ref(),
                                 pending.osv_baseline.clone(),
                             )
-                            .await
-                        };
+                            .await;
                         if let Some(ref b) = bar {
                             b.inc(1);
                         }
                         result
                     }
-                })
-                .buffered(version_check_concurrency(batch))
-                .collect()
-                .await;
+                },
+            )
+            .await;
             outcomes.extend(results);
         }
 
@@ -1879,6 +2040,14 @@ enum TagCheck {
     Rejected,
     /// 取得の上限に達し、確かめていない
     OutOfLookups,
+}
+
+/// 依存の確認の前半でそろえた、公開日を解決した版の一覧と、候補の判定に使う条件
+struct FetchedVersions {
+    dep: Dependency,
+    versions: Vec<VersionInfo>,
+    /// mise の Python の `requires-python` (ほかの依存は `None`)
+    requires_python: Option<pep440_rs::VersionSpecifiers>,
 }
 
 /// バージョンチェック並列処理で 1 件の依存から得られた結果
@@ -4857,6 +5026,79 @@ mod tests {
                 (Language::Swift, 0),
             ]),
             [5, 4, 1, 5]
+        );
+    }
+
+    /// 同時に動いている数の最大値を数える
+    #[derive(Default)]
+    struct Gauge {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl Gauge {
+        fn enter(&self) {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+        }
+
+        fn leave(&self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 2 段の確認は、前半・後半とも並列度の上限を守り、終わった順に進めても結果を入力順に返す。
+    /// 前半で結果が決まった項目は後半へ進まない。
+    #[tokio::test]
+    async fn two_stage_checks_keep_input_order_within_the_concurrency_limit() {
+        let (preparing, finishing) = (Gauge::default(), Gauge::default());
+        let finished = std::sync::Mutex::new(Vec::new());
+        let results = check_in_two_stages(
+            (0..24_u64).collect(),
+            4,
+            |item| {
+                let preparing = &preparing;
+                async move {
+                    preparing.enter();
+                    // 後の項目ほど前半が早く終わる
+                    tokio::time::sleep(Duration::from_millis(24 - item)).await;
+                    preparing.leave();
+                    if item % 3 == 0 {
+                        Prepared::Done(format!("done {item}"))
+                    } else {
+                        Prepared::Pending(item)
+                    }
+                }
+            },
+            |item| {
+                let (finishing, finished) = (&finishing, &finished);
+                async move {
+                    finishing.enter();
+                    tokio::time::sleep(Duration::from_millis(item)).await;
+                    finishing.leave();
+                    finished.lock().unwrap().push(item);
+                    format!("finished {item}")
+                }
+            },
+        )
+        .await;
+        let expected: Vec<_> = (0..24)
+            .map(|item| {
+                if item % 3 == 0 {
+                    format!("done {item}")
+                } else {
+                    format!("finished {item}")
+                }
+            })
+            .collect();
+        assert_eq!(results, expected);
+        assert_eq!(preparing.peak.load(Ordering::SeqCst), 4);
+        assert!(finishing.peak.load(Ordering::SeqCst) <= 4);
+        let mut finished = finished.into_inner().unwrap();
+        finished.sort_unstable();
+        assert_eq!(
+            finished,
+            (0..24).filter(|item| item % 3 != 0).collect::<Vec<_>>()
         );
     }
 

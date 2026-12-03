@@ -28,7 +28,13 @@ pub(crate) struct VersionFetcher {
     pub(crate) published: PublishedReleases,
     general_semaphore: Semaphore,
     crates_io_semaphore: Semaphore,
+    /// 公開日の取得の同時実行数。依存の確認の前半 (候補の公開日) と後半 (OSV で候補を
+    /// 退けた後の再解決) の両方から呼ばれるので、依存の並列度とは別に抑える
+    release_date_semaphore: Semaphore,
 }
+
+/// 公開日の取得の同時実行数の上限 (依存の確認の並列度の上限と同じ)
+const RELEASE_DATE_CONCURRENCY: usize = 16;
 
 impl VersionFetcher {
     fn cache_key(
@@ -51,6 +57,7 @@ impl VersionFetcher {
             published: Mutex::new(HashMap::new()),
             general_semaphore: Semaphore::new(general_concurrency),
             crates_io_semaphore: Semaphore::new(crates_io_concurrency),
+            release_date_semaphore: Semaphore::new(RELEASE_DATE_CONCURRENCY),
         }
     }
 
@@ -158,6 +165,7 @@ impl VersionFetcher {
         if let Some(date) = self.release_dates.lock().await.get(&key) {
             return Ok(*date);
         }
+        let _permit = self.release_date_semaphore.acquire().await.unwrap();
         let date = adapter
             .fetch_release_date(package, version)
             .await
