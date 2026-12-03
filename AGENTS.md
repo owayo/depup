@@ -27,6 +27,8 @@ src/
   global_config.rs - グローバル設定ファイル (~/.config/depup/config.toml) パーサ
   osv.rs           - OSV.dev API による脆弱性チェック
   orchestrator.rs  - ワークフロー制御 (detect → parse → fetch → judge → write)
+  orchestrator/cargo_requirements.rs - 同じ Cargo workspace の直接依存どうしの要求 (完全一致の宣言が取り込む公開版の依存・同じ crate の上限のある宣言) に合わせ、書き込みの前に Rust の更新先を下げるか据え置く (#236)
+  orchestrator/cargo_requirements/solver.rs - 宣言の選択肢から、互換の系列ごとに 1 版の規則で全要求を同時に満たす組を探す計算 (通信なし)
   install.rs       - install 実行単位と共有 Cargo.lock の監査計画 (制約・更新先・install 前の版を集約)
   install/ordinary.rs - 既定の `--install` (復元用の transaction を監査の後まで開いたまま、この実行で入った版が age を満たさない単位を実行前へ戻す)
   install/refresh.rs  - opt-in の `--install --refresh-lock`
@@ -374,3 +376,4 @@ make ci                # CI と同じ検査 (fmt-check + lint + test、書き換
 - Cargo の選択的復元は、復元する版の一時固定に加え、巻き戻しで追加した別系列 (`discarded`) も更新対象に含める。現在の lock にある crates.io の ID を取得元付きで一度ずつ指定し、一時固定を外した際に主対象の復元先が消えることを防ぐ。`required` による主対象と補助依存の区別、`check_restoration` と元の場所での `--locked` 検証は維持する。
 - Cargo の監査の最後は、既存の復元予算60秒を共有して組合せ全体を解く。最大40秒を最終解決へ使い、選択的復元の開始に20秒を残す。先に成功した到達先も固定し、外部変更を観測した場合は全体を解き直さない。
 - Cargo の演算子付き wildcard は演算子の後ろの半角スペースを許容し、書き戻しでも空白と wildcard の形を保つ (`= 1.*` → `= 2.*`)。タブや全角空白を新たに受け入れない。解析から書き戻し・再解析まで `tests/version_range_audit.rs` で検証する。
+- Cargo の直接依存どうしの要求 (#236): judge と Tauri の同期の後、書き込みの前に `orchestrator/cargo_requirements.rs` が Cargo の解決単位ごとに更新先をまとめて確かめる (`--dry-run` でも)。辺は完全一致 (`=x.y.z`) の宣言の公開版 (sparse index の `deps`) の非 optional な normal / build 依存 (target 付きを含む。dev・optional・別 registry は使わない) だけで、同じ crate の複数の宣言は上限のある要求 (`=` `~` `<` `<=` ワイルドカード) があるときだけ確かめる。辺も上限のある共有の宣言も無ければ `CargoMembership::roots()` を呼ばず、`cargo locate-project` も走らせない。衝突すれば依存元の新しい版を優先し、judge (OSV が有効なら照会も) に古い版を選ばせて (宣言ごとに 16 個まで。依存先は別の宣言が求める版だけ) 解ける組を探す。解けた組だけを適用し、下げた更新には `cargo_requirement`、解けずに据え置いた宣言には `SkipReason::CargoRequirement` を付ける。探索の上限に達した (`Outcome::Unverified`) ときは選び直さず、Cargo の解決と install の差し戻しに任せる。実行前からある衝突・推移依存どうし・`[patch]` / `[replace]` の crate・どのメンバーも継承しない `[workspace.dependencies]` は扱わない。yank 済みの版は lock にあるものだけを要求を満たす版に数える。Tauri の `tauri` crate は同期した major.minor の外へ下げも据え置きもしない

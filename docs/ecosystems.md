@@ -141,6 +141,41 @@ A Cargo `=` requirement with fewer than three numeric parts, such as `=1.2` or `
 
 Cargo comparison ranges may contain more than two comma-separated requirements, for example `>=1.0, <2.0, >=1.0.100`. Mixed multi-requirement constraints that combine caret/tilde/wildcard with comparators, such as `^1.2.2, <1.5`, are validated with `semver::VersionReq` and detected as ranges. Mixed constraints without an upper bound, such as `>=1.2.3, ^1.3`, cannot be rewritten safely and are skipped.
 
+#### Requirements Between Direct Dependencies
+
+Cargo locks one version of a crate per semver-compatible series (`0.3.x`, `1.x`, and so on) in each workspace, so the direct dependencies of a workspace have to agree with each other. depup selects each update on its own, so before writing, it checks the selected updates of each Cargo workspace together, also with `--dry-run`. It checks two kinds of requirements:
+
+- **Requirements of published releases.** A dependency pinned to one release with `=x.y.z` (updated only with `--include-pinned`) brings in exactly that release, so depup reads that release's dependencies from the crates.io sparse index. For example, `gpui-base 0.10.0` requires `gpui-pre = "=0.3.12"`. Updating `gpui-base` from `=0.8.0` to `=0.10.0` and `gpui-pre` from `=0.3.9` to the newest `=0.3.13` would leave Cargo unable to resolve the workspace.
+- **Other declarations of the same crate.** When a crate is declared in several places of the workspace and one of the requirements has an upper limit (`=`, `~`, `<`, `<=`, or a wildcard), the requirements must hold together. For example, updating `solo = "1.0"` in one member to `1.1` conflicts with `solo = "=1.0.0"` in another member, because both are in the 1.x series.
+
+When the selected updates conflict, depup gives the newer release of the dependent (the crate whose release brings in the requirement) priority, and moves the other update to the newest version that satisfies every requirement and still passes the same filters (the age filter, the OSV check, `--max-change`, and the rest). In the example above, `gpui-base` goes to `=0.10.0` and `gpui-pre` to `=0.3.12`. If the dependent's newest release cannot be combined with the others, depup tries its older releases that the filters allow, newest first, up to 16 per declaration. A dependency for which no combination works stays at its current requirement.
+
+The text output explains both cases even without `--verbose`. A lowered update is followed by a line such as:
+
+```text
+↳ Cargo requirements exclude 0.3.13 (gpui-base 0.10.0 requires gpui-pre =0.3.12)
+```
+
+A dependency that stays at its current version is reported after the manifest's updates. In this example, `gpui-base` was excluded with `--exclude`, so it stays at `=0.8.0`:
+
+```text
+gpui-pre remains at 0.3.9: Cargo requirements exclude 0.3.13 (gpui-base 0.8.0 requires gpui-pre =0.3.9)
+```
+
+With `--verbose`, such a dependency is also listed under `held by Cargo requirements`. The JSON output carries the same explanation in a `cargo_requirement` object (see [When a Dependency Is Not Updated](usage.md#when-a-dependency-is-not-updated)).
+
+The check covers only what Cargo would certainly reject:
+
+- Only a declaration pinned with `=x.y.z` brings in the requirements of a published release. With a range, depup cannot know which release Cargo will select.
+- Of a release's dependencies, depup uses the normal and build dependencies, including target-specific ones. Development dependencies, optional dependencies (used only when a feature enables them), and dependencies from another registry are not used.
+- Conflicts that the manifests already had before the run, and conflicts among transitive dependencies, are left to Cargo.
+- Crates replaced with `[patch]` or `[replace]` are not checked, because their requirements come from the replacement rather than from crates.io.
+- An entry of `[workspace.dependencies]` counts only when a member inherits it with `workspace = true`.
+- A yanked version can satisfy a requirement only when it is already in `Cargo.lock`, as in Cargo.
+- In a Tauri project, the `tauri` crate is neither lowered nor held outside the major.minor that [Tauri Version Synchronization](#tauri-version-synchronization) selected.
+
+depup finds the manifests of each workspace with `cargo locate-project --workspace`, which only reads manifests, with network access turned off. It runs the command only when a requirement could affect a selected update.
+
 ### Go
 
 `go.mod` has no range syntax such as `^` or `~` and only holds exact versions, so depup does not read an exact Go version as an intentional pin. Go dependencies without a `// pinned` comment are updated regardless of `--include-pinned`. To keep one, add `// pinned` to the end of its line; it is then skipped as `pinned` unless `--include-pinned` is given. The word is recognized anywhere in the comment, so `// indirect; pinned` works too.
