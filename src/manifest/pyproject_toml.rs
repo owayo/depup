@@ -165,36 +165,10 @@ impl ManifestParser for PyprojectTomlParser {
         package: &str,
         new_version: &str,
     ) -> Result<String, ManifestError> {
+        check_pyproject_source(content, package)?;
         // TOML の整形を壊さないよう、依存セクション内だけを文字列置換で差し替える
         let parser = get_parser(Language::Python);
-        let parser = parser.as_ref();
-        let manifest = toml::from_str::<Value>(content).ok();
-
-        if let Some(toml) = &manifest {
-            if non_pypi_source_names(toml).contains(&normalize_python_package_name(package)) {
-                return Err(ManifestError::InvalidVersionSpec {
-                    path: PathBuf::from("pyproject.toml"),
-                    spec: package.to_string(),
-                    message: "package uses a non-PyPI source".to_string(),
-                });
-            }
-            // parse 側と同じ範囲を拒否する (report/apply の整合)
-            if uses_non_pypi_default_index(toml) {
-                return Err(ManifestError::InvalidVersionSpec {
-                    path: PathBuf::from("pyproject.toml"),
-                    spec: package.to_string(),
-                    message: "manifest configures a non-PyPI default index".to_string(),
-                });
-            }
-        }
-
-        // 配列中の PEP 508 形式: `"package>=1.0,<2.0"` / `"package [extras] (>=1.0); marker"`
-        let pep508_re = Regex::new(&format!(
-            r#""({}(?:(?:\s*\[[^\]]*\])?\s*(?:[<>=!~^]|\()[^"]*)?)"|'({}(?:(?:\s*\[[^\]]*\])?\s*(?:[<>=!~^]|\()[^']*)?)'"#,
-            regex::escape(package),
-            regex::escape(package)
-        ))
-        .ok();
+        let rewrite = PyprojectRewrite::new(package, new_version, parser.as_ref());
 
         // 行ごとに「セクションヘッダのキー + 行頭のドットキー」を連結した論理パスを組み立て、
         // parse (toml クレートの値解決) が依存として読む論理パスと同じ範囲だけを更新する。
@@ -250,60 +224,16 @@ impl ManifestParser for PyprojectTomlParser {
 
             let (updated_line, is_dependency_line) = if open_dependency_depth > 0 {
                 // 複数行に跨る依存配列の内側
-                let updated_line = update_pep508_array_line(
-                    line,
-                    pep508_re.as_ref(),
-                    package,
-                    parser,
-                    new_version,
-                );
-                (updated_line, true)
-            } else if let Some((keys, value_start)) = parse_assignment_key_path(line) {
-                let path = logical_key_path(&section, keys);
-                if is_pep508_dependency_path(&path) {
-                    let updated_line = update_pep508_array_line(
-                        line,
-                        pep508_re.as_ref(),
-                        package,
-                        parser,
-                        new_version,
-                    );
-                    (updated_line, true)
-                } else {
-                    let updated_line = match poetry_target(&path, package) {
-                        Some(PoetryTarget::Table) => update_poetry_table_value(
-                            line,
-                            value_start,
-                            package,
-                            parser,
-                            new_version,
-                        ),
-                        Some(PoetryTarget::Entry) => match multiline_poetry_entry(
-                            content,
-                            start,
-                            value_start,
-                            parser,
-                            new_version,
-                        ) {
-                            MultilineEntry::SingleLine => {
-                                update_poetry_entry_value(line, value_start, parser, new_version)
-                            }
-                            MultilineEntry::Unwritable => None,
-                            MultilineEntry::Rewritten { end, block } => {
-                                written_until = end;
-                                Some(block)
-                            }
-                        },
-                        Some(PoetryTarget::EntryVersion) => quoted_value_span(line, value_start)
-                            .and_then(|span| {
-                                replace_quoted_version(line, span, parser, new_version)
-                            }),
-                        None => None,
-                    };
-                    (updated_line, false)
-                }
+                (rewrite.array_line(line), true)
             } else {
-                (None, false)
+                match rewrite.assignment(content, start, line, &section) {
+                    AssignmentEdit::Pep508Array(updated_line) => (updated_line, true),
+                    AssignmentEdit::Line(updated_line) => (updated_line, false),
+                    AssignmentEdit::Block { end, text } => {
+                        written_until = end;
+                        (Some(text), false)
+                    }
+                }
             };
 
             // 依存配列 / inline table が次行へ続くかを、文字列・コメント外の括弧で追跡する
@@ -332,6 +262,120 @@ impl ManifestParser for PyprojectTomlParser {
                 message: "package not found or version could not be updated".to_string(),
             })
         }
+    }
+}
+
+/// PyPI 以外から取る依存と、既定の index を PyPI 以外にしたマニフェストを書き換えない。
+///
+/// parse 側と同じ範囲を拒否する (report/apply の整合)。両方に当たる場合は依存ごとの
+/// source を先に報告する。TOML として読めない内容は検査せず、行の書き換えに任せる。
+fn check_pyproject_source(content: &str, package: &str) -> Result<(), ManifestError> {
+    let Ok(toml) = toml::from_str::<Value>(content) else {
+        return Ok(());
+    };
+    let message = if non_pypi_source_names(&toml).contains(&normalize_python_package_name(package))
+    {
+        "package uses a non-PyPI source"
+    } else if uses_non_pypi_default_index(&toml) {
+        "manifest configures a non-PyPI default index"
+    } else {
+        return Ok(());
+    };
+    Err(ManifestError::InvalidVersionSpec {
+        path: PathBuf::from("pyproject.toml"),
+        spec: package.to_string(),
+        message: message.to_string(),
+    })
+}
+
+/// pyproject.toml の 1 行ぶんの依存指定を、対象パッケージの新しい版へ書き換える。
+///
+/// 行の走査の状態 (セクション・複数行文字列・依存配列の括弧の深さ) は呼び出し側が持ち、
+/// ここでは 1 行がどの依存の書き方かを判定して、対応する書き換えを選ぶ。
+struct PyprojectRewrite<'a> {
+    package: &'a str,
+    new_version: &'a str,
+    parser: &'a dyn VersionParser,
+    /// 配列中の PEP 508 形式: `"package>=1.0,<2.0"` / `"package [extras] (>=1.0); marker"`。
+    /// 組み立てられなければ PEP 508 の行は書き換えない
+    pep508_re: Option<Regex>,
+}
+
+/// 依存配列の外の 1 行を書き換えた結果
+#[derive(Debug, PartialEq, Eq)]
+enum AssignmentEdit {
+    /// PEP 508 の依存配列の行。書き換えが無くても、配列が次の行へ続くかを追う
+    Pep508Array(Option<String>),
+    /// それ以外の行 (Poetry の依存の値と、依存でない行)。この行で完結する
+    Line(Option<String>),
+    /// 改行した inline table の依存を、元の内容の絶対位置 `end` までまとめて書き写したもの
+    Block { end: usize, text: String },
+}
+
+impl<'a> PyprojectRewrite<'a> {
+    fn new(package: &'a str, new_version: &'a str, parser: &'a dyn VersionParser) -> Self {
+        let pep508_re = Regex::new(&format!(
+            r#""({}(?:(?:\s*\[[^\]]*\])?\s*(?:[<>=!~^]|\()[^"]*)?)"|'({}(?:(?:\s*\[[^\]]*\])?\s*(?:[<>=!~^]|\()[^']*)?)'"#,
+            regex::escape(package),
+            regex::escape(package)
+        ))
+        .ok();
+        Self {
+            package,
+            new_version,
+            parser,
+            pep508_re,
+        }
+    }
+
+    /// PEP 508 の依存配列の中の 1 行を書き換える。書き換えた場合だけ `Some` を返す
+    fn array_line(&self, line: &str) -> Option<String> {
+        update_pep508_array_line(
+            line,
+            self.pep508_re.as_ref(),
+            self.package,
+            self.parser,
+            self.new_version,
+        )
+    }
+
+    /// 依存配列の外の行を、セクション `section` の中の代入として書き換える。
+    /// `start` は `line` の先頭の `content` の中での位置 (改行した inline table を読むのに使う)。
+    fn assignment(
+        &self,
+        content: &str,
+        start: usize,
+        line: &str,
+        section: &[String],
+    ) -> AssignmentEdit {
+        let Some((keys, value_start)) = parse_assignment_key_path(line) else {
+            return AssignmentEdit::Line(None);
+        };
+        let path = logical_key_path(section, keys);
+        if is_pep508_dependency_path(&path) {
+            return AssignmentEdit::Pep508Array(self.array_line(line));
+        }
+        let (parser, new_version) = (self.parser, self.new_version);
+        let updated = match poetry_target(&path, self.package) {
+            Some(PoetryTarget::Table) => {
+                update_poetry_table_value(line, value_start, self.package, parser, new_version)
+            }
+            Some(PoetryTarget::Entry) => {
+                match multiline_poetry_entry(content, start, value_start, parser, new_version) {
+                    MultilineEntry::SingleLine => {
+                        update_poetry_entry_value(line, value_start, parser, new_version)
+                    }
+                    MultilineEntry::Unwritable => None,
+                    MultilineEntry::Rewritten { end, block } => {
+                        return AssignmentEdit::Block { end, text: block };
+                    }
+                }
+            }
+            Some(PoetryTarget::EntryVersion) => quoted_value_span(line, value_start)
+                .and_then(|span| replace_quoted_version(line, span, parser, new_version)),
+            None => None,
+        };
+        AssignmentEdit::Line(updated)
     }
 }
 
@@ -3619,5 +3663,98 @@ requests = "^2.28.0"
         let deps = parse(content).unwrap();
         assert_eq!(deps.len(), 2);
         assert!(deps.iter().all(|d| d.name == "requests"));
+    }
+
+    /// 依存ごとの source と既定の index の両方に当たる依存は、依存ごとの source を先に報告する。
+    #[test]
+    fn test_update_reports_the_package_source_before_the_default_index() {
+        let content = r#"
+[tool.poetry.dependencies]
+private-pkg = { version = "^1.0", source = "internal" }
+requests = "^2.28.0"
+
+[tool.uv]
+index-url = "https://pypi.internal.example.com/simple/"
+"#;
+        let message =
+            |package: &str| match PyprojectTomlParser.update_version(content, package, "9.9.9") {
+                Err(ManifestError::InvalidVersionSpec { message, .. }) => message,
+                other => panic!("expected InvalidVersionSpec for {package}, got {other:?}"),
+            };
+        assert_eq!(message("private-pkg"), "package uses a non-PyPI source");
+        assert_eq!(
+            message("requests"),
+            "manifest configures a non-PyPI default index"
+        );
+    }
+
+    fn keys(path: &[&str]) -> Vec<String> {
+        path.iter().map(|key| key.to_string()).collect()
+    }
+
+    /// 代入行 1 行の書き換えを、ファイル全体の走査なしに確かめる。
+    #[test]
+    fn test_assignment_edit_selects_the_rewrite_for_each_dependency_form() {
+        let parser = get_parser(Language::Python);
+        let rewrite = PyprojectRewrite::new("requests", "2.31.0", parser.as_ref());
+        let project = keys(&["project"]);
+        let poetry = keys(&["tool", "poetry", "dependencies"]);
+        let edit = |line: &str, section: &[String]| rewrite.assignment(line, 0, line, section);
+
+        // 配列が次の行へ続く宣言の行は、書き換えが無くても PEP 508 の配列として扱う
+        assert_eq!(
+            edit("dependencies = [\n", &project),
+            AssignmentEdit::Pep508Array(None)
+        );
+        assert_eq!(
+            edit("dependencies = [\"requests>=2.28.0\"]\n", &project),
+            AssignmentEdit::Pep508Array(Some("dependencies = [\"requests>=2.31.0\"]\n".into()))
+        );
+        assert_eq!(
+            edit("requests = \"^2.28.0\"\n", &poetry),
+            AssignmentEdit::Line(Some("requests = \"^2.31.0\"\n".into()))
+        );
+        assert_eq!(
+            edit("requests.version = \"^2.28.0\"\n", &poetry),
+            AssignmentEdit::Line(Some("requests.version = \"^2.31.0\"\n".into()))
+        );
+        assert_eq!(
+            edit(
+                "dependencies = { requests = \"^2.28.0\" }\n",
+                &keys(&["tool", "poetry"])
+            ),
+            AssignmentEdit::Line(Some("dependencies = { requests = \"^2.31.0\" }\n".into()))
+        );
+        // 依存でない代入と、代入でない行は書き換えない
+        assert_eq!(
+            edit("name = \"requests\"\n", &project),
+            AssignmentEdit::Line(None)
+        );
+        assert_eq!(
+            edit("# requests = \"^2.28.0\"\n", &poetry),
+            AssignmentEdit::Line(None)
+        );
+    }
+
+    /// 改行した inline table の依存は、閉じた行の終わりまでを 1 つの塊として書き換える。
+    #[test]
+    fn test_assignment_edit_rewrites_a_multiline_inline_table_as_one_block() {
+        let content = "[tool.poetry.dependencies]\nrequests = { extras = [\n  \"socks\",\n], version = \"^2.20.0\" }\nflask = \"^2.0\"\n";
+        let start = content.find("requests").unwrap();
+        let line_end = start + content[start..].find('\n').unwrap() + 1;
+        let parser = get_parser(Language::Python);
+        let rewrite = PyprojectRewrite::new("requests", "2.31.0", parser.as_ref());
+        assert_eq!(
+            rewrite.assignment(
+                content,
+                start,
+                &content[start..line_end],
+                &keys(&["tool", "poetry", "dependencies"]),
+            ),
+            AssignmentEdit::Block {
+                end: content.find("flask").unwrap(),
+                text: "requests = { extras = [\n  \"socks\",\n], version = \"^2.31.0\" }\n".into(),
+            }
+        );
     }
 }
