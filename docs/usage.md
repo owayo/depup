@@ -150,7 +150,7 @@ depup --no-osv
 ```
 
 - The OSV.dev API is public and does not require any authentication token.
-- depup sends at most 16 OSV requests at a time. Lookups that wait for a free request are sent together in one batch request (`/v1/querybatch`, up to 100 lookups each), and depup fetches full records only for versions that have any.
+- depup sends at most 16 OSV requests at a time. Lookups that wait for a free request are sent together in one batch request (`/v1/querybatch`, up to 100 lookups each), and depup fetches full records only for versions that have any. When OSV splits the records into pages, depup reads every page; if a page cannot be read, the lookup fails rather than judging the version from the pages it got.
 - Swift packages are not checked: OSV identifies Swift packages by their full repository URL, while depup identifies them by GitHub `owner/repo`, so the lookups would not match.
 - mise tools are not checked: each backend has its own version scheme and namespace, so they cannot be mapped onto a single OSV ecosystem.
 - Cargo git dependencies are not checked either.
