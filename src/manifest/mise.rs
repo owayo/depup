@@ -13,6 +13,7 @@ use super::mise_toml::MiseTomlParser;
 use super::tool_versions::{ToolVersionsParser, looks_like_tool_versions, split_tool_line};
 use crate::domain::{Dependency, Language};
 use crate::error::ManifestError;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// 設定ファイルが属するプロジェクト。複数の末尾に一致する名前は最長のものを使う。
@@ -48,18 +49,92 @@ pub(super) fn count_mise_tool_declarations(
         }))
 }
 
-/// mise の Python だけが、同じプロジェクトのインタープリター制約を使う。
+pub(super) fn has_tool_declarations(
+    project: &Path,
+    minimum: usize,
+    matches_tool: impl Fn(&str) -> bool,
+) -> Result<bool, String> {
+    let environments = std::env::var("MISE_ENV").unwrap_or_default();
+    let mut paths: BTreeSet<_> = super::native_age::mise_config_layers(project, &environments)
+        .into_iter()
+        .collect();
+    paths.insert(project.join(super::TOOL_VERSIONS_FILENAME));
+    let mut count = 0;
+    for path in paths {
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot read {}: {error}",
+                    crate::user_path::display(&path)
+                ));
+            }
+        };
+        count += count_mise_tool_declarations(super::split_utf8_bom(&content).1, &matches_tool)
+            .map_err(|error| {
+                format!("cannot parse {}: {error}", crate::user_path::display(&path))
+            })?;
+        if count >= minimum {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_python_tool(tool: &str) -> bool {
+    matches!(tool.split('[').next(), Some("python" | "core:python"))
+}
+
+/// Intersect constraints from every selected project that inherits this interpreter.
 pub(crate) fn read_mise_requires_python(
     manifest: &Path,
     dep: &Dependency,
+    detected: &[super::ManifestInfo],
 ) -> Result<Option<pep440_rs::VersionSpecifiers>, String> {
-    if dep.language != Language::Mise
-        || !matches!(dep.name.split('[').next(), Some("python" | "core:python"))
-    {
+    if dep.language != Language::Mise || !is_python_tool(&dep.name) {
         return Ok(None);
     }
-    let path = mise_project_directory(manifest).join("pyproject.toml");
-    let content = match std::fs::read_to_string(&path) {
+    let project = mise_project_directory(manifest);
+    let own = read_python_requirement(&project.join("pyproject.toml"))?;
+    let mut members = detected
+        .iter()
+        .filter(|info| info.language == Language::Python)
+        .filter_map(|info| info.path.parent())
+        .peekable();
+    if members.peek().is_none() {
+        return Ok(own);
+    }
+    let project = project.canonicalize().map_err(|error| error.to_string())?;
+    let mut requirements: Vec<_> = own.into_iter().collect();
+    for member in members {
+        let member = member.canonicalize().map_err(|error| error.to_string())?;
+        if inherits_python(&member, &project)? {
+            let path = member.join("pyproject.toml");
+            requirements.extend(
+                read_python_requirement(&path)
+                    .map_err(|error| format!("{}: {error}", crate::user_path::display(&path)))?,
+            );
+        }
+    }
+    Ok((!requirements.is_empty()).then(|| requirements.into_iter().flatten().collect()))
+}
+
+fn inherits_python(member: &Path, project: &Path) -> Result<bool, String> {
+    if member == project || !member.starts_with(project) {
+        return Ok(false);
+    }
+    // An intermediate directory can override Python without being listed in .depup.
+    for scope in member.ancestors().take_while(|dir| *dir != project) {
+        if has_tool_declarations(scope, 1, is_python_tool)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn read_python_requirement(path: &Path) -> Result<Option<pep440_rs::VersionSpecifiers>, String> {
+    let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot read pyproject.toml: {error}")),
@@ -141,22 +216,77 @@ mod tests {
             .parse("[tools]\n'core:python' = '3.14.10'\n")
             .unwrap();
         let python = &deps[0];
-        assert_eq!(read_mise_requires_python(&config, python).unwrap(), None);
+        assert_eq!(
+            read_mise_requires_python(&config, python, &[]).unwrap(),
+            None
+        );
         let pyproject = member.join("pyproject.toml");
         std::fs::write(
             &pyproject,
             "\u{feff}project.requires-python = '==3.14.*,!=3.14.11,'",
         )
         .unwrap();
-        let requirement = read_mise_requires_python(&config, python).unwrap().unwrap();
+        let requirement = read_mise_requires_python(&config, python, &[])
+            .unwrap()
+            .unwrap();
         assert!(requirement.contains(&"3.14.10".parse().unwrap()));
         assert!(!requirement.contains(&"3.14.11".parse().unwrap()));
         for invalid in ["'not a version specifier'", "314"] {
             std::fs::write(&pyproject, format!("project.requires-python = {invalid}")).unwrap();
-            assert!(read_mise_requires_python(&config, python).is_err());
+            assert!(read_mise_requires_python(&config, python, &[]).is_err());
             let node = MiseParser.parse("[tools]\nnode = '24'\n").unwrap();
-            assert_eq!(read_mise_requires_python(&config, &node[0]).unwrap(), None);
+            assert_eq!(
+                read_mise_requires_python(&config, &node[0], &[]).unwrap(),
+                None
+            );
         }
+    }
+
+    #[test]
+    fn python_requirements_intersect_only_inheriting_selected_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        let config = project.join("mise.toml");
+        let python = MiseParser
+            .parse("[tools]\npython = '3.14.10'")
+            .unwrap()
+            .remove(0);
+        let mut detected = Vec::new();
+        for (dir, requirement) in [
+            ("", ">=3.14"),
+            ("member", "==3.14.*"),
+            ("other/nested", "!=3.14.11"),
+            ("overridden/nested", "invalid"),
+            ("unselected", "invalid"),
+        ] {
+            let dir = project.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("pyproject.toml");
+            std::fs::write(&path, format!("project.requires-python = '{requirement}'")).unwrap();
+            if !dir.ends_with("unselected") {
+                detected.push(crate::manifest::ManifestInfo::new(path, Language::Python));
+            }
+        }
+        std::fs::write(project.join("member/.tool-versions"), "node 22").unwrap();
+        let shadow = project.join("overridden/.tool-versions");
+        std::fs::write(&shadow, "python system").unwrap();
+        let spec = read_mise_requires_python(&config, &python, &detected)
+            .unwrap()
+            .unwrap();
+        for (version, allowed) in [("3.14.12", true), ("3.14.11", false), ("3.15.0", false)] {
+            assert_eq!(spec.contains(&version.parse().unwrap()), allowed);
+        }
+        std::fs::remove_file(shadow).unwrap();
+        assert!(read_mise_requires_python(&config, &python, &detected).is_err());
+        std::fs::write(
+            project.join("overridden/.mise.toml"),
+            "[tools]\n'core:python' = ['system']",
+        )
+        .unwrap();
+        assert_eq!(
+            read_mise_requires_python(&config, &python, &detected).unwrap(),
+            Some(spec)
+        );
     }
 
     #[test]

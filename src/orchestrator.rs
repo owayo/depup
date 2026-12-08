@@ -520,7 +520,10 @@ impl Orchestrator {
         bar: Option<&ProgressBar>,
         osv_baseline: Option<String>,
     ) -> OnePassResult {
-        match self.fetch_dependency(dep, manifest, adapter, judge).await {
+        match self
+            .fetch_dependency(dep, manifest, adapter, judge, &[])
+            .await
+        {
             Prepared::Done(result) => result,
             Prepared::Pending(fetched) => {
                 self.judge_fetched(fetched, adapter, judge, bar, osv_baseline)
@@ -538,6 +541,7 @@ impl Orchestrator {
         manifest: &Path,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         judge: &UpdateJudge,
+        detected: &[ManifestInfo],
     ) -> Prepared<FetchedVersions, OnePassResult> {
         // 早期スキップ判定
         if let Some(reason) = judge.should_skip(&dep) {
@@ -550,15 +554,16 @@ impl Orchestrator {
             return Prepared::Done(OnePassResult::new(self.judge_git_dependency(&dep).await));
         }
 
-        let requires_python = match crate::manifest::read_mise_requires_python(manifest, &dep) {
-            Ok(requirement) => requirement,
-            Err(message) => {
-                return Prepared::Done(OnePassResult::new(UpdateResult::skip(
-                    dep,
-                    SkipReason::ParseError(message),
-                )));
-            }
-        };
+        let requires_python =
+            match crate::manifest::read_mise_requires_python(manifest, &dep, detected) {
+                Ok(requirement) => requirement,
+                Err(message) => {
+                    return Prepared::Done(OnePassResult::new(UpdateResult::skip(
+                        dep,
+                        SkipReason::ParseError(message),
+                    )));
+                }
+            };
 
         // registry 経由のフェッチ
         let versions = match self.fetch_versions(adapter, &dep.name).await {
@@ -859,8 +864,15 @@ impl Orchestrator {
                     .any(|dep| crate::manifest::mise_package_manager(&dep.name).is_some())
                     .then_some(project)
             }));
-        self.check_phase(parsed, progress, &mut summary, &mut errors, auditor)
-            .await;
+        self.check_phase(
+            parsed,
+            manifests,
+            progress,
+            &mut summary,
+            &mut errors,
+            auditor,
+        )
+        .await;
         self.sync_tauri_if_needed(manifests, progress, &mut summary, &mut errors)
             .await;
         // Cargo の解決単位 (cargo locate-project) は、直接依存どうしの要求の確認と、
@@ -998,6 +1010,7 @@ impl Orchestrator {
     async fn check_phase<'a>(
         &self,
         parsed: Vec<ParsedManifest<'a>>,
+        detected: &[ManifestInfo],
         progress: &mut Progress,
         summary: &mut UpdateSummary,
         errors: &mut Vec<OrchestratorError>,
@@ -1065,6 +1078,7 @@ impl Orchestrator {
                                     &manifest.info.path,
                                     &*manifest.adapter,
                                     &manifest.judge,
+                                    detected,
                                 )
                                 .await
                             }

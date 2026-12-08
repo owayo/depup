@@ -2,10 +2,8 @@ use super::ManifestJournal;
 use crate::domain::{ChangeLevel, Dependency, ManifestUpdateResult, UpdateResult, VersionSpecKind};
 use crate::file_snapshot::{FileGuard, FileState, resolved_path, write_checked};
 use crate::manifest::json_sections::unique_top_level_string_property;
-use crate::manifest::mise::count_mise_tool_declarations;
-use crate::manifest::{
-    ManifestInfo, TOOL_VERSIONS_FILENAME, native_age::mise_config_layers, split_utf8_bom,
-};
+use crate::manifest::mise::has_tool_declarations;
+use crate::manifest::{ManifestInfo, split_utf8_bom};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -68,35 +66,6 @@ fn read_package_manifest(project: &Path, path: &Path) -> Result<(FileGuard, File
     }
     let state = guard.read().map_err(|error| error.to_string())?;
     Ok((guard, state))
-}
-
-fn competing_declarations(project: &Path, manager: &str) -> Result<bool, String> {
-    let environments = std::env::var("MISE_ENV").unwrap_or_default();
-    let mut paths: BTreeSet<_> = mise_config_layers(project, &environments)
-        .into_iter()
-        .collect();
-    paths.insert(project.join(TOOL_VERSIONS_FILENAME));
-    let mut count = 0;
-    for path in paths {
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(format!(
-                    "cannot read {}: {error}",
-                    crate::user_path::display(&path)
-                ));
-            }
-        };
-        count += count_mise_tool_declarations(split_utf8_bom(&content).1, |tool| {
-            mise_package_manager(tool) == Some(manager)
-        })
-        .map_err(|error| format!("cannot parse {}: {error}", crate::user_path::display(&path)))?;
-        if count > 1 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 impl SyncContext<'_> {
@@ -198,7 +167,9 @@ impl SyncContext<'_> {
                 "updating packageManager would exceed --max-change={max}"
             ));
         }
-        if competing_declarations(project, manager)? {
+        if has_tool_declarations(project, 2, |tool| {
+            mise_package_manager(tool) == Some(manager)
+        })? {
             return Err(format!("multiple mise declarations for {manager}"));
         }
 

@@ -171,6 +171,38 @@ fn mise_python_install_respects_the_project_requirement() {
 }
 
 #[test]
+fn mise_python_respects_inheriting_depup_members() {
+    let project = MiseProject::new();
+    let member = project.project.join("converter");
+    fs::create_dir(&member).unwrap();
+    fs::write(project.project.join(".depup"), "converter\n").unwrap();
+    fs::write(
+        member.join("pyproject.toml"),
+        "project.requires-python = '==3.14.*'",
+    )
+    .unwrap();
+    let manifest = project.project.join("mise.toml");
+    let original = "[tools]\npython = '3.14.6'\n";
+    fs::write(&manifest, original).unwrap();
+
+    let report = project.run(project.command().args(["--no-age", "--dry-run"]));
+    assert_eq!(report["manifests"][0]["updates"][0]["to"], "3.14.7");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
+    project.run(project.command().args(["--no-age", "--install"]));
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        original.replace("3.14.6", "3.14.7")
+    );
+
+    fs::write(member.join(".tool-versions"), "python system\n").unwrap();
+    project.run(project.command().arg("--no-age"));
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        original.replace("3.14.6", "3.15.0")
+    );
+}
+
+#[test]
 fn mise_package_manager_is_synchronized_before_install() {
     let project = MiseProject::new();
     let manifest = project.project.join("mise.toml");
