@@ -203,6 +203,53 @@ fn mise_python_respects_inheriting_depup_members() {
 }
 
 #[test]
+fn project_tool_change_limit_applies_to_preview_write_and_install() {
+    let project = MiseProject::new();
+    let manifest = project.project.join("mise.toml");
+    let original = "[tools]\npython = '3.14.6'\nuv = '3.14.6'\n";
+    fs::write(
+        project.project.join(".depup.toml"),
+        "[mise.max_change]\npython = 'patch'",
+    )
+    .unwrap();
+
+    for mode in [Some("--dry-run"), None, Some("--install")] {
+        fs::write(&manifest, original).unwrap();
+        let report = project.run(
+            project
+                .mise_command()
+                .args(["--json", "--no-age"])
+                .args(mode),
+        );
+        let updates = report["manifests"][0]["updates"].as_array().unwrap();
+        for (name, expected) in [("python", "3.14.7"), ("uv", "3.15.0")] {
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| u["name"] == name && u["to"] == expected),
+                "{report}"
+            );
+        }
+        let expected = if mode == Some("--dry-run") {
+            original
+        } else {
+            "[tools]\npython = '3.14.7'\nuv = '3.15.0'\n"
+        };
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), expected);
+    }
+    assert!(project.project.join("installed-age").is_file());
+
+    // An explicit CLI limit can opt into the next Python minor for this run.
+    let report = project.run(project.command_for("python").args([
+        "--json",
+        "--no-age",
+        "--max-change",
+        "minor",
+    ]));
+    assert_eq!(report["manifests"][0]["updates"][0]["to"], "3.15.0");
+}
+
+#[test]
 fn mise_package_manager_is_synchronized_before_install() {
     let project = MiseProject::new();
     let manifest = project.project.join("mise.toml");

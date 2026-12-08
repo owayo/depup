@@ -219,8 +219,9 @@ When every newer candidate exceeds the cap, the dependency is skipped with reaso
 
 **Priority order (highest first):**
 1. CLI `--max-change <LEVEL>`
-2. `max_change` in `~/.config/depup/config.toml`
-3. Built-in default (no cap)
+2. The named mise tool in the project’s `.depup.toml` (`[mise.max_change]`)
+3. `max_change` in `~/.config/depup/config.toml`
+4. Built-in default (no cap)
 
 ## Version Specifiers and Rewriting
 

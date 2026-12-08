@@ -20,9 +20,10 @@ pub use version_info::{
 // 直接呼び出せるように公開する。
 pub use version_info::compare_python_versions;
 
-use crate::domain::{Dependency, Language, SkipReason, UpdateResult, VersionSpecKind};
+use crate::domain::{ChangeLevel, Dependency, Language, SkipReason, UpdateResult, VersionSpecKind};
 use chrono::{DateTime, Utc};
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 /// レンジの上限制約抽出で共通利用するバージョントークン。
@@ -385,6 +386,7 @@ fn extract_upper_bound(raw: &str, language: Language) -> Option<(String, bool)> 
 pub struct UpdateJudge {
     /// フィルタ設定
     filter: UpdateFilter,
+    mise_change_limits: BTreeMap<String, ChangeLevel>,
     /// age 計算に使う現在時刻
     now: DateTime<Utc>,
 }
@@ -402,15 +404,30 @@ pub(crate) struct ReleaseDateCandidates<'a> {
 impl UpdateJudge {
     /// 指定されたフィルタで `UpdateJudge` を作る
     pub fn new(filter: UpdateFilter) -> Self {
-        Self {
-            filter,
-            now: Utc::now(),
-        }
+        Self::with_time(filter, Utc::now())
     }
 
     /// テスト用に現在時刻を差し替えて `UpdateJudge` を作る
     pub fn with_time(filter: UpdateFilter, now: DateTime<Utc>) -> Self {
-        Self { filter, now }
+        Self {
+            filter,
+            now,
+            mise_change_limits: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn with_mise_change_limits(mut self, limits: BTreeMap<String, ChangeLevel>) -> Self {
+        self.mise_change_limits = limits;
+        self
+    }
+
+    fn max_change_for(&self, dependency: &Dependency) -> Option<ChangeLevel> {
+        if dependency.language == Language::Mise
+            && let Some(&level) = self.mise_change_limits.get(&dependency.name)
+        {
+            return Some(level);
+        }
+        self.filter.max_change
     }
 
     /// 依存関係を処理対象にすべきか確認する
@@ -512,13 +529,14 @@ impl UpdateJudge {
         if let Some(requirement) = requires_python {
             retain_compatible_python_versions(dependency, requirement, &mut before_age);
         }
+        let max_change = self.max_change_for(dependency);
         let age_enabled = self
             .filter
             .min_age
             .and_then(|age| crate::domain::cutoff_from(self.now, age))
             .is_some();
         let unknown_newer = if age_enabled && !allow_undated {
-            apply_max_change_filter(dependency, &before_age, self.filter.max_change)
+            apply_max_change_filter(dependency, &before_age, max_change)
                 .into_iter()
                 .filter(|v| {
                     v.released_at.is_none()
@@ -558,7 +576,7 @@ impl UpdateJudge {
             return UpdateResult::skip(dependency.clone(), SkipReason::NoSuitableVersion);
         }
 
-        let allowed = apply_max_change_filter(dependency, &eligible, self.filter.max_change);
+        let allowed = apply_max_change_filter(dependency, &eligible, max_change);
         let result = if allowed.is_empty() {
             // 全候補が max_change で除外された。除外された候補の中に現在版より新しい
             // ものが存在する場合のみ ChangeLevelLimited とし、新しい候補がそもそも
@@ -568,7 +586,7 @@ impl UpdateJudge {
                 compare_dependency_versions(dependency, &v.version, current)
                     == std::cmp::Ordering::Greater
             });
-            if let (true, Some(max)) = (has_newer_excluded, self.filter.max_change) {
+            if let (true, Some(max)) = (has_newer_excluded, max_change) {
                 return UpdateResult::skip(dependency.clone(), SkipReason::ChangeLevelLimited(max));
             }
             UpdateResult::skip_already_latest_with_optional_date(
@@ -580,7 +598,7 @@ impl UpdateJudge {
                 dependency,
                 &eligible,
                 &allowed,
-                self.filter.max_change,
+                max_change,
                 current_released_at,
             )
         };
@@ -696,7 +714,8 @@ impl UpdateJudge {
                     == std::cmp::Ordering::Greater
             })
             .collect();
-        let mut within = apply_max_change_filter(dependency, &newer, self.filter.max_change);
+        let mut within =
+            apply_max_change_filter(dependency, &newer, self.max_change_for(dependency));
         let mut beyond: Vec<_> = newer
             .into_iter()
             .filter(|info| !within.iter().any(|kept| std::ptr::eq(*kept, *info)))
@@ -4433,6 +4452,28 @@ mod tests {
             .parse(raw)
             .expect("parsable mise version");
         Dependency::new(name, spec, false, Language::Mise)
+    }
+
+    #[test]
+    fn project_change_limit_only_applies_to_the_named_mise_tool() {
+        let filter = UpdateFilter::new().with_max_change(ChangeLevel::Minor);
+        let judge = UpdateJudge::new(filter)
+            .with_mise_change_limits(BTreeMap::from([("python".into(), ChangeLevel::Patch)]));
+        let versions = ["3.14.10", "3.14.12", "3.15.0", "4.0.0"].map(VersionInfo::undated);
+        for (dep, expected) in [
+            (make_mise_dependency("python", "3.14.10"), "3.14.12"),
+            (make_mise_dependency("uv", "3.14.10"), "3.15.0"),
+            (
+                make_dependency("python", "3.14.10", Language::Python, false),
+                "3.15.0",
+            ),
+        ] {
+            let result = judge.judge(&dep, &versions);
+            assert!(
+                matches!(&result, UpdateResult::Update { new_version, .. } if new_version == expected),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]

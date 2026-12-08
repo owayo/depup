@@ -219,8 +219,9 @@ depup --max-change major
 
 **優先順位（高い順）**
 1. CLI の `--max-change <LEVEL>`
-2. `~/.config/depup/config.toml` の `max_change`
-3. 組み込みデフォルト（制限なし）
+2. プロジェクトの `.depup.toml` の `[mise.max_change]` に指定した mise ツールの値
+3. `~/.config/depup/config.toml` の `max_change`
+4. 組み込みデフォルト（制限なし）
 
 ## バージョン指定と書き換え
 

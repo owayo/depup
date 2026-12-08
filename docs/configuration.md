@@ -73,6 +73,19 @@ Exemptions affect only release age. Pinned dependencies, version ranges, prerele
 
 The same policy applies to candidate selection, Tauri synchronization, and the Rust lockfile audit after `--install`, including transitive crates. Text output identifies an exempt update; JSON adds an `age_exemption` object with `identity` and `evidence` only when an update uses the exemption.
 
+## Per-tool mise update limits
+
+Create `.depup.toml` in the project directory that owns the mise declaration. For example, put this file beside `mise.toml` or `.tool-versions` (at the project root for `.config/mise/config.toml`).
+
+```toml
+[mise.max_change]
+python = "patch"
+```
+
+With Python at `3.14.10`, depup can select a newer `3.14.x` release. Other mise tools and Python packages keep their own update policy. Use the exact tool key from the mise declaration, quoting keys such as `"core:python"`. Values are `patch`, `minor`, or `major`. In a monorepo, each mise project reads its own `.depup.toml`.
+
+The setting applies to normal runs, `--dry-run` and `--install`. To try the next Python minor explicitly, run `depup --mise --only python --max-change minor --dry-run` and remove `--dry-run` to apply. An explicit CLI level overrides the project setting. A tool without a project setting uses the global level, if configured.
+
 ## `.depup` Configuration File
 
 For monorepo projects with multiple subdirectories, create a `.depup` file at the project root to list additional directories to process:

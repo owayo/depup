@@ -61,6 +61,8 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     // age はプロジェクト設定 (pnpm/bun の minimumReleaseAge) と統合判定するため
     // orchestrator 側の build_filter で最終解決する。main では生の CLI 値を保持。
     args.osv = resolve_osv(args.osv, args.no_osv, global_config.as_ref());
+    // Preserve the explicit CLI option for project-specific mise limits.
+    let orchestrator_args = args.clone();
     args.max_change = resolve_max_change(args.max_change, global_config.as_ref());
     args.validate_refresh_lock().map_err(anyhow::Error::msg)?;
 
@@ -94,7 +96,7 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     };
 
     // オーケストレーターを作成 (global_config を渡して age 解決に利用)
-    let orchestrator = Orchestrator::new(args.clone())?.with_global_config(global_config);
+    let orchestrator = Orchestrator::new(orchestrator_args)?.with_global_config(global_config);
 
     let (mut result, monorepo_dirs) = if let Some(config) = monorepo_config {
         let dirs = config.directories_with_root(&args.path);
