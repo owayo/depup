@@ -441,6 +441,10 @@ impl Orchestrator {
         self
     }
 
+    fn resolved_max_change(&self) -> Option<crate::domain::ChangeLevel> {
+        crate::global_config::resolve_max_change(self.args.max_change, self.global_config.as_ref())
+    }
+
     /// Rust プロジェクトの Cargo.lock を走査し、`--age` を満たさない crate を
     /// 期間を満たす版へ差し戻す。`policy` は共有 lock の全メンバーから解決済みの制約。
     ///
@@ -746,7 +750,7 @@ impl Orchestrator {
                 // `UpdateJudge::judge` を通らないので、ここで明示的に適用しないと
                 // `--max-change patch` でも major タグへ更新されてしまう。
                 // 判定不能なタグは `apply_max_change_filter` と同じく通す。
-                if let Some(max) = self.args.max_change
+                if let Some(max) = self.resolved_max_change()
                     && crate::domain::ChangeLevel::from_versions(current_tag, &latest_tag)
                         .is_some_and(|level| level > max)
                 {
@@ -1248,9 +1252,23 @@ impl Orchestrator {
         } else {
             Arc::from(self.get_adapter(info.language))
         };
+        let mut judge = UpdateJudge::with_time(filter, self.evaluated_at);
+        if info.language == Language::Mise && self.args.max_change.is_none() {
+            let project = info
+                .mise_project
+                .as_deref()
+                .unwrap_or_else(|| crate::manifest::mise_project_directory(&info.path));
+            let limits = crate::config::read_mise_change_limits(project).map_err(|message| {
+                OrchestratorError::ManifestParseError {
+                    path: info.path.display().to_string(),
+                    message,
+                }
+            })?;
+            judge = judge.with_mise_change_limits(limits);
+        }
         Ok(PreparedManifest {
             info,
-            judge: UpdateJudge::with_time(filter, self.evaluated_at),
+            judge,
             adapter,
             dependencies,
         })
@@ -1302,7 +1320,7 @@ impl Orchestrator {
             skip,
             manifests,
             initial_pins,
-            self.args.max_change,
+            self.resolved_max_change(),
         );
         progress.finish_and_clear();
 
@@ -1372,7 +1390,7 @@ impl Orchestrator {
         notices.extend(self.mise_age_excludes_warning());
 
         // 変更レベル上限
-        if let Some(level) = self.args.max_change {
+        if let Some(level) = self.resolved_max_change() {
             filter = filter.with_max_change(level);
         }
 

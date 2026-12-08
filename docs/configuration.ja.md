@@ -72,6 +72,19 @@ github = ["example-dev", "example-org"]
 
 候補選択、Tauri の同期、`--install` 後の Rust lockfile 監査で同じ設定を使い、推移依存のクレートにも適用します。例外で更新する場合はテキスト出力に根拠を表示し、JSON 出力には `identity` と `evidence` を持つ `age_exemption` オブジェクトを追加します。
 
+## mise のツールごとに更新幅を設定する
+
+mise のツールを宣言したプロジェクトに `.depup.toml` を置きます。`mise.toml` や `.tool-versions` を使う場合は同じディレクトリ、`.config/mise/config.toml` を使う場合はプロジェクトのルートです。
+
+```toml
+[mise.max_change]
+python = "patch"
+```
+
+Python が `3.14.10` なら、条件を満たす最新の `3.14.x` まで更新します。ほかの mise ツールや Python パッケージには各々の更新設定が適用されます。キーには mise に宣言したツール名をそのまま書きます。`"core:python"` のような名前は引用符で囲みます。値は `patch`、`minor`、`major` から選べます。モノレポでは各 mise プロジェクトが自身の `.depup.toml` を読みます。
+
+通常実行、`--dry-run`、`--install` に同じ設定を使います。次の Python マイナー版を試すときは `depup --mise --only python --max-change minor --dry-run` で候補を確認し、`--dry-run` を外して適用します。CLI で指定した更新幅はプロジェクト設定より優先されます。ツールの設定を省略すると、グローバル設定の更新幅を使います。
+
 ## `.depup` 設定ファイル
 
 複数のサブディレクトリを持つモノレポでは、プロジェクトのルートに `.depup` ファイルを作成し、追加で処理するディレクトリを列挙できます。

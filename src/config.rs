@@ -4,7 +4,43 @@
 //! 各行はマニフェストファイルを含むサブディレクトリへの相対パス。
 //! `#` で始まる行はコメントとして扱い、インラインの `#` コメントもサポートする。
 
+use crate::domain::ChangeLevel;
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+
+/// Tool-specific limits in the project that owns the mise declaration.
+pub(crate) fn read_mise_change_limits(
+    project: &Path,
+) -> Result<BTreeMap<String, ChangeLevel>, String> {
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct ProjectConfig {
+        mise: MiseConfig,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct MiseConfig {
+        max_change: BTreeMap<String, ChangeLevel>,
+    }
+
+    let path = project.join(".depup.toml");
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => {
+            return Err(format!(
+                "cannot read {}: {error}",
+                crate::user_path::display(&path)
+            ));
+        }
+    };
+    let (_, body) = crate::manifest::split_utf8_bom(&content);
+    toml::from_str::<ProjectConfig>(body)
+        .map(|config| config.mise.max_change)
+        .map_err(|error| format!("invalid {}: {error}", crate::user_path::display(&path)))
+}
 
 /// `.depup` ファイルから解析された設定
 #[derive(Debug, Clone)]
@@ -134,6 +170,27 @@ mod tests {
 
     fn create_test_dir() -> TempDir {
         tempfile::tempdir().expect("Failed to create temp directory")
+    }
+
+    #[test]
+    fn project_mise_change_limits_accept_scoped_keys_and_reject_invalid_settings() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join(".depup.toml");
+        assert!(read_mise_change_limits(project.path()).unwrap().is_empty());
+        std::fs::write(&path, "\u{feff}[mise.max_change]\n'core:python' = 'patch'").unwrap();
+        let limits = read_mise_change_limits(project.path()).unwrap();
+        assert_eq!(limits["core:python"], ChangeLevel::Patch);
+        for invalid in [
+            "[mise.max_change]\npython = 'small'",
+            "[mise.max_changes]\npython = 'patch'",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(
+                read_mise_change_limits(project.path())
+                    .unwrap_err()
+                    .contains(".depup.toml")
+            );
+        }
     }
 
     #[test]
