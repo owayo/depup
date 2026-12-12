@@ -1,6 +1,6 @@
 use super::*;
 
-/// A yanked pre-install transitive version must not cancel an independent mature update.
+/// インストール前に使っていた推移依存の版が撤回されても、待機期間を満たす別の更新を進める。
 #[tokio::test]
 async fn yanked_preinstall_transitive_preserves_age_eligible_updates() {
     let registry = LocalRegistry::new();

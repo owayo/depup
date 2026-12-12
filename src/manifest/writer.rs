@@ -872,6 +872,75 @@ tokio_v1 = { package = "tokio", version = "1.0", features = ["rt"] }
     }
 
     #[test]
+    fn python_group_updates_count_packages_and_preserve_every_declaration() {
+        let cases = [
+            (
+                "[dependency-groups]\ndata = ['httpx>=0.27']\nsynth = ['httpx>=0.27']\n",
+                true,
+            ),
+            (
+                "[dependency-groups]\ndev = ['Demo__pkg[ssl]>=0.27; os_name == \"nt\"']\nprod = ['demo.pkg[ssl]>=0.27; os_name == \"nt\"']\n",
+                true,
+            ),
+            (
+                "[tool.poetry.dependencies]\nDemo = '>=0.27'\n[tool.poetry.group.dev.dependencies]\ndemo = { version = '>=0.27' }\n",
+                true,
+            ),
+            (
+                "[project]\ndependencies = ['demo>=0.27']\n[tool.poetry.dependencies]\nDemo = '>=0.27'\n",
+                true,
+            ),
+            (
+                "[dependency-groups]\na = ['demo>=0.27']\nb = ['Demo>=0.28']\n",
+                false,
+            ),
+            (
+                "[dependency-groups]\na = ['demo>=0.27']\nb = ['demo[ssl]>=0.27']\n",
+                false,
+            ),
+            (
+                "[dependency-groups]\na = ['demo>=0.27']\nb = ['demo>=0.27; os_name == \"nt\"']\n",
+                false,
+            ),
+            (
+                "[tool.poetry.dependencies]\ndemo = '>=0.27'\n[tool.poetry.group.dev.dependencies]\ndemo = { version = '>=0.27', optional = true }\n",
+                false,
+            ),
+        ];
+        let parser = crate::manifest::PyprojectTomlParser;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pyproject.toml");
+        for (content, compatible) in cases {
+            let deps = parser.parse(content).unwrap();
+            assert_eq!(deps.len(), if compatible { 1 } else { 2 }, "{content}");
+            let mut plan = ManifestUpdateResult::new(&path, Language::Python);
+            for dep in deps {
+                if compatible {
+                    assert!(!dep.is_dev);
+                }
+                plan.add_result(UpdateResult::update(dep, "0.29"));
+            }
+            fs::write(&path, content).unwrap();
+            for dry_run in [true, false] {
+                let report = ManifestWriter::new(dry_run)
+                    .apply_updates(&plan, &parser)
+                    .unwrap();
+                assert_eq!(report.updates_applied, usize::from(compatible), "{content}");
+                assert_eq!(report.errors.len(), usize::from(!compatible), "{content}");
+                if !compatible {
+                    assert!(report.errors[0].contains("ambiguous"));
+                }
+                let expected = if compatible && !dry_run {
+                    content.replace("0.27", "0.29")
+                } else {
+                    content.to_string()
+                };
+                assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn test_apply_updates_refuses_shared_version_catalog_reference() {
         let temp_dir = TempDir::new().unwrap();
         let original_content = r#"[versions]

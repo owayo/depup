@@ -73,6 +73,8 @@ For `package.json` (including Bun catalogs) and `composer.json`, JSON-escaped se
 
 ### Node.js
 
+npm accepts `~> 1.2.X` as a tilde range. depup preserves the operator, spacing, and wildcard when updating it (for example, to `~> 2.3.X`).
+
 In `package.json`, depup updates `dependencies`, `devDependencies`, `peerDependencies`, and `optionalDependencies`; `overrides` and other sections are left untouched.
 
 Dependencies that the project configures to come from a registry other than the public npm registry are not processed (`non-public source`). A scope registry (`@scope:registry` in `.npmrc` or `.yarnrc`, `npmScopes` in `.yarnrc.yml`, `install.scopes` in `bunfig.toml`, or `registries` in `pnpm-workspace.yaml`) skips the packages of that scope, and a default registry override (`registry`, `npmRegistryServer`, or `install.registry`) skips every package whose scope is not explicitly set to the public registry. depup only queries registry.npmjs.org, so updating them could write the version of a same-named public package (dependency confusion). A mirror cannot be told apart from a private registry, so it is skipped too. depup reads these files from the manifest's directory up to the repository root (the run root outside a repository), not from the home directory or environment variables. A setting it cannot read or interpret, such as a URL using an environment variable, skips the dependencies it may affect (`source could not be verified`). An npm alias is judged by the scope of the package it refers to.
@@ -94,6 +96,8 @@ Build metadata is stripped before the leading-zero prerelease check. SemVer allo
 For Bun workspaces, depup parses and updates root `package.json` catalog definitions in both top-level `catalog` / `catalogs` and `workspaces.catalog` / `workspaces.catalogs`. Workspace package references such as `"react": "catalog:"` and `"jest": "catalog:testing"` are kept as catalog references; depup updates the shared catalog entry instead. pnpm catalogs defined in `pnpm-workspace.yaml` are not yet parsed as manifests, so `package.json` `catalog:` references backed by pnpm catalogs are not processed.
 
 ### Python
+
+If several dependency groups declare `httpx>=0.27`, depup reports one update and rewrites every copy. Package names compare case-insensitively, treating each run of `-`, `_`, or `.` as one separator. Each declaration keeps its own spelling. Different requirement text, extras, environment markers, or Poetry options make the update ambiguous. A Poetry `path`, `git`, or `url` source excludes that package from PyPI lookups across groups.
 
 Beyond PEP 621, PEP 735, and Poetry, depup also reads uv's legacy `[tool.uv] dev-dependencies` and PDM's `[tool.pdm.dev-dependencies]`. Dependencies routed through `[tool.uv.sources]` to a non-PyPI source (`workspace = true`, `git`, `path`, `url`, or an `index` other than `pypi`) are not processed, so a workspace member or custom index is never overwritten with a same-named PyPI package. Poetry multiline dependency tables (`[tool.poetry.dependencies.<name>]`, `[tool.poetry.group.<g>.dependencies.<name>]`) and TOML quoted keys (`"zope.interface"`, `"ruamel.yaml"`) are parsed and updated too (names containing a dot must be quoted in TOML).
 

@@ -11,148 +11,292 @@
 //! - uv の `tool.uv.dev-dependencies` (旧形式) と `tool.uv.sources` によるソース除外
 //! - PDM の `tool.pdm.dev-dependencies`
 //!
-//! 書き換え (`update_version`) は「セクションヘッダのキー + 行頭のドットキー」を連結した
-//! 論理パスで対象を決めるため、同じ値へ解決される dotted key
-//! (`optional-dependencies.dev = [...]`) と inline table
-//! (`optional-dependencies = { dev = [...] }`) も parse と同じ範囲を扱う。
-//!
-//! プロジェクト全体の既定インデックスが PyPI 以外 (Poetry の primary source /
-//! uv の default index・index-url / PDM の `pypi` source 上書き) の場合は、
-//! マニフェストごと更新対象から外す。
+//! 解析と書き換えは同じ TOML の値をたどる。グループをまたぐ同一宣言は
+//! 1 件と数え、更新時は各文字列のソース範囲を使って制約だけを差し替える。
 
-use crate::domain::{Dependency, Language};
+use crate::domain::{Dependency, Language, VersionSpec};
 use crate::error::ManifestError;
-use crate::manifest::{
-    ManifestParser,
-    line_utils::{
-        HashCommentMode, leading_whitespace_len, opens_unclosed_multiline_string,
-        parse_assignment_key_path, parse_toml_section_header, quoted_value_span,
-        read_key_assignment, scan_toml_line_outside_strings, skip_single_line_string,
-        split_toml_key_path, strip_hash_line_comment, toml_inline_table_end,
-        toml_inline_table_string_value,
-    },
-};
+use crate::manifest::ManifestParser;
 use crate::parser::{VersionParser, get_parser};
 use regex::Regex;
-use std::collections::HashSet;
+use serde::{Deserialize, de::IntoDeserializer};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use toml::Value;
+use toml::{
+    Spanned,
+    de::{DeTable, DeValue},
+};
 
 /// `pyproject.toml` 用パーサ
 pub struct PyprojectTomlParser;
 
-// PEP 508 依存指定を解釈する正規表現
-// 例: `package-name>=1.0,<2.0`, `package-name==1.0`, `package-name^1.0`
-static PEP508_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([a-zA-Z0-9][-a-zA-Z0-9._]*)\s*(.*)$").unwrap());
+static PEP508_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][-a-zA-Z0-9._]*").unwrap());
+
+fn normalize_python_package_name(name: &str) -> String {
+    static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-_.]+").unwrap());
+    SEPARATORS.replace_all(name, "-").to_ascii_lowercase()
+}
+
+fn toml_error(error: toml::de::Error) -> ManifestError {
+    ManifestError::TomlParseError {
+        path: PathBuf::from("pyproject.toml"),
+        message: error.to_string(),
+    }
+}
+
+fn invalid_spec(package: &str, message: &str) -> ManifestError {
+    ManifestError::InvalidVersionSpec {
+        path: PathBuf::from("pyproject.toml"),
+        spec: package.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn document(content: &str) -> Result<DeValue<'_>, ManifestError> {
+    Ok(DeValue::Table(
+        DeTable::parse(content).map_err(toml_error)?.into_inner(),
+    ))
+}
+
+type Node<'a> = Spanned<DeValue<'a>>;
+
+fn at<'a>(root: &'a DeValue<'_>, path: &[&str]) -> Option<&'a DeValue<'a>> {
+    path.iter()
+        .try_fold(root, |value, key| Some(value.get(*key)?.get_ref()))
+}
+
+struct Declaration<'a> {
+    name: &'a str,
+    // TOML の文字列全体と、その中でバージョン指定が占める範囲。
+    literal: &'a str,
+    constraint: Range<usize>,
+    span: Range<usize>,
+    // PEP 508 では名前以降の全文。Poetry では版と付帯属性を比較する。
+    identity: &'a str,
+    poetry_entry: Option<&'a Node<'a>>,
+    is_dev: bool,
+}
+
+impl<'a> Declaration<'a> {
+    fn pep508(node: &'a Node<'a>, is_dev: bool) -> Option<Self> {
+        let literal = node.get_ref().as_str()?;
+        let requirement = literal.trim();
+        let name = PEP508_NAME.find(requirement)?.as_str();
+        let identity = requirement[name.len()..].trim();
+        let tail = if identity.starts_with('[') {
+            identity.split_once(']')?.1
+        } else {
+            identity
+        };
+        let raw = tail.split(';').next()?.trim();
+        let constraint = raw
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(raw)
+            .trim();
+        if constraint.is_empty() || constraint.starts_with('@') {
+            return None;
+        }
+        let start = constraint.as_ptr() as usize - literal.as_ptr() as usize;
+        Some(Self {
+            name,
+            literal,
+            constraint: start..start + constraint.len(),
+            span: node.span(),
+            identity,
+            poetry_entry: None,
+            is_dev,
+        })
+    }
+
+    fn poetry(name: &'a str, entry: &'a Node<'a>, is_dev: bool) -> Option<Self> {
+        if name == "python" {
+            return None;
+        }
+        let value = entry.get_ref().get("version").unwrap_or(entry);
+        let literal = value.get_ref().as_str()?;
+        Some(Self {
+            name,
+            literal,
+            constraint: 0..literal.len(),
+            span: value.span(),
+            identity: literal,
+            poetry_entry: Some(entry),
+            is_dev,
+        })
+    }
+
+    fn version_spec(&self, parser: &dyn VersionParser) -> Option<VersionSpec> {
+        let raw = &self.literal[self.constraint.clone()];
+        if self.poetry_entry.is_some() {
+            parser.parse_exact_pin(raw)
+        } else {
+            parser.parse(raw)
+        }
+    }
+
+    // 追加属性を TOML の値として比較する。キーの順序や引用符の種類は意味を変えない。
+    fn poetry_options(&self) -> Result<Option<String>, ManifestError> {
+        let Some(entry) = self
+            .poetry_entry
+            .filter(|n| n.get_ref().as_table().is_some_and(|t| t.len() > 1))
+        else {
+            return Ok(None);
+        };
+        let mut value =
+            toml::Value::deserialize(entry.clone().into_deserializer()).map_err(toml_error)?;
+        if let Some(table) = value.as_table_mut() {
+            table.remove("version");
+        }
+        Ok(Some(value.to_string()))
+    }
+
+    fn edit(&self, content: &str, updated: &str) -> (Range<usize>, String) {
+        let token = &content[self.span.clone()];
+        let quote_len = if token.starts_with(r#"""""#) || token.starts_with("'''") {
+            3
+        } else {
+            1
+        };
+        let body = &token[quote_len..token.len() - quote_len];
+        let body = if quote_len == 3 {
+            body.strip_prefix("\r\n")
+                .or_else(|| body.strip_prefix('\n'))
+                .unwrap_or(body)
+        } else {
+            body
+        };
+        if body.starts_with(&self.literal[..self.constraint.end]) {
+            let start = self.span.end - quote_len - body.len() + self.constraint.start;
+            return (start..start + self.constraint.len(), updated.to_owned());
+        }
+        if body.ends_with(&self.literal[self.constraint.start..]) {
+            let start = self.span.end - quote_len - (self.literal.len() - self.constraint.start);
+            return (start..start + self.constraint.len(), updated.to_owned());
+        }
+        // 名前や制約に TOML エスケープがあると、復号した文字の位置は原文と一致しない。
+        // この場合だけ、解析済みの依存文字列を TOML の文字列として引用し直す。
+        let mut value = self.literal.to_owned();
+        value.replace_range(self.constraint.clone(), updated);
+        let basic = serde_json::Value::String(value).to_string();
+        let opening = &token[..token.len() - quote_len - body.len()];
+        let closing = &token[token.len() - quote_len..];
+        let encoded = if token.starts_with('\'') {
+            // リテラル文字列ではバックスラッシュをそのまま保つ。
+            self.literal[..self.constraint.start].to_owned()
+                + updated
+                + &self.literal[self.constraint.end..]
+        } else {
+            basic[1..basic.len() - 1].to_owned()
+        };
+        (self.span.clone(), format!("{opening}{encoded}{closing}"))
+    }
+}
+
+/// すべての入口から同じ依存配列と Poetry テーブルをたどる。include-group は文字列ではない。
+fn declarations<'a>(root: &'a DeValue<'_>) -> Vec<Declaration<'a>> {
+    let mut result = Vec::new();
+    let mut array = |value: Option<&'a DeValue<'a>>, is_dev| {
+        if let Some(items) = value.and_then(DeValue::as_array) {
+            result.extend(
+                items
+                    .iter()
+                    .filter_map(|item| Declaration::pep508(item, is_dev)),
+            );
+        }
+    };
+    array(at(root, &["project", "dependencies"]), false);
+    for (path, group_kind) in [
+        (&["project", "optional-dependencies"][..], Some(false)),
+        (&["dependency-groups"][..], None),
+        (&["tool", "pdm", "dev-dependencies"][..], Some(true)),
+    ] {
+        if let Some(groups) = at(root, path).and_then(DeValue::as_table) {
+            for (group, value) in groups {
+                let is_dev = group_kind
+                    .unwrap_or_else(|| matches!(group.get_ref().as_ref(), "dev" | "test" | "lint"));
+                array(Some(value.get_ref()), is_dev);
+            }
+        }
+    }
+    for tool in ["rye", "uv"] {
+        array(at(root, &["tool", tool, "dev-dependencies"]), true);
+    }
+    visit_poetry_tables(root, |entries, is_dev| {
+        result.extend(
+            entries
+                .iter()
+                .filter_map(|(key, entry)| Declaration::poetry(key.get_ref(), entry, is_dev)),
+        );
+    });
+    result
+}
+
+fn visit_poetry_tables<'a>(root: &'a DeValue<'_>, mut visit: impl FnMut(&'a DeTable<'a>, bool)) {
+    let Some(poetry) = at(root, &["tool", "poetry"]) else {
+        return;
+    };
+    for (key, is_dev) in [("dependencies", false), ("dev-dependencies", true)] {
+        if let Some(entries) = at(poetry, &[key]).and_then(DeValue::as_table) {
+            visit(entries, is_dev);
+        }
+    }
+    if let Some(groups) = at(poetry, &["group"]).and_then(DeValue::as_table) {
+        for (name, group) in groups {
+            if let Some(entries) =
+                at(group.get_ref(), &["dependencies"]).and_then(DeValue::as_table)
+            {
+                visit(entries, matches!(name.get_ref().as_ref(), "dev" | "test"));
+            }
+        }
+    }
+}
 
 impl ManifestParser for PyprojectTomlParser {
     fn parse(&self, content: &str) -> Result<Vec<Dependency>, ManifestError> {
-        let toml: Value = toml::from_str(content).map_err(|e: toml::de::Error| {
-            ManifestError::TomlParseError {
-                path: PathBuf::from("pyproject.toml"),
-                message: e.to_string(),
-            }
-        })?;
-
-        let mut dependencies = Vec::new();
-
-        // プロジェクト全体の既定インデックスが PyPI 以外なら、依存名が同じでも
-        // 別物のパッケージを指しているため、マニフェストごと更新対象から外す
-        // (社内 private index の依存を PyPI 上の同名パッケージ (typosquat を含む) の
-        // 版で書き換える誤更新を防ぐ安全側のスキップ)。
-        //
-        // 依存が 0 件になるだけだと利用者には「更新なし」と区別がつかないため、
-        // 理由を 1 度だけ通知する。`mise` コマンド不在時にマニフェストを外して
-        // 警告するのと同じ方針。
-        if uses_non_pypi_default_index(&toml) {
+        let root = document(content)?;
+        if uses_non_pypi_default_index(&root) {
             use colored::Colorize as _;
-            eprintln!(
-                "{}",
-                "⚠ pyproject.toml: a non-PyPI default index is configured; \
-                 all dependencies are skipped (depup only queries PyPI)"
-                    .yellow()
-            );
-            return Ok(dependencies);
+            eprintln!("{}", "⚠ pyproject.toml: a non-PyPI default index is configured; all dependencies are skipped (depup only queries PyPI)".yellow());
+            return Ok(Vec::new());
         }
-
         let parser = get_parser(Language::Python);
-        let parser = parser.as_ref();
-        let excluded = non_pypi_source_names(&toml);
-        let mut ctx = Pep508Collector {
-            parser,
-            excluded: &excluded,
-            output: &mut dependencies,
-        };
-
-        // PEP 621 の `project.dependencies` / `project.optional-dependencies`
-        let project = toml.get("project");
-        ctx.collect_array(project.and_then(|p| p.get("dependencies")), false);
-        ctx.collect_group_table(project.and_then(|p| p.get("optional-dependencies")), |_| {
-            false
-        });
-
-        // PEP 735 の `dependency-groups`
-        ctx.collect_group_table(toml.get("dependency-groups"), |group| {
-            matches!(group, "dev" | "test" | "lint")
-        });
-
-        let tool = toml.get("tool");
-
-        // PDM の開発依存 (`[tool.pdm.dev-dependencies]`、グループ名 → 配列)
-        ctx.collect_group_table(
-            tool.and_then(|t| t.get("pdm"))
-                .and_then(|p| p.get("dev-dependencies")),
-            |_| true,
-        );
-
-        // Rye / uv (旧形式) の開発依存。uv の `[tool.uv] dev-dependencies` は
-        // `[dependency-groups]` へ移行済みだが、既存リポジトリには広く残っている。
-        for name in ["rye", "uv"] {
-            ctx.collect_array(
-                tool.and_then(|t| t.get(name))
-                    .and_then(|r| r.get("dev-dependencies")),
-                true,
+        let excluded = non_pypi_source_names(&root);
+        let mut result: Vec<Dependency> = Vec::new();
+        let mut positions = HashMap::new();
+        let mut spellings = HashMap::new();
+        for declaration in declarations(&root) {
+            let name = normalize_python_package_name(declaration.name);
+            if excluded.contains(&name) {
+                continue;
+            }
+            let Some(spec) = declaration.version_spec(parser.as_ref()) else {
+                continue;
+            };
+            // 曖昧な宣言も同じ表記で writer に渡し、最初に読んだ名前を表示する。
+            let name = *spellings.entry(name).or_insert(declaration.name);
+            let key = (
+                name,
+                spec.kind,
+                declaration.identity,
+                declaration.poetry_options()?,
             );
-        }
-
-        let poetry = tool.and_then(|t| t.get("poetry"));
-
-        // Poetry の依存関係 / 開発依存 (名前 → 制約 のテーブル)
-        collect_poetry_table(
-            poetry.and_then(|p| p.get("dependencies")),
-            parser,
-            false,
-            &excluded,
-            &mut dependencies,
-        );
-        collect_poetry_table(
-            poetry.and_then(|p| p.get("dev-dependencies")),
-            parser,
-            true,
-            &excluded,
-            &mut dependencies,
-        );
-
-        // Poetry 1.2+ のグループ依存
-        if let Some(groups) = poetry
-            .and_then(|p| p.get("group"))
-            .and_then(|g| g.as_table())
-        {
-            for (group_name, group) in groups {
-                let is_dev = group_name == "dev" || group_name == "test";
-                collect_poetry_table(
-                    group.get("dependencies"),
-                    parser,
-                    is_dev,
-                    &excluded,
-                    &mut dependencies,
-                );
+            let index = *positions.entry(key).or_insert(result.len());
+            if let Some(previous) = result.get_mut(index) {
+                previous.is_dev &= declaration.is_dev;
+            } else {
+                result.push(Dependency::new(
+                    name,
+                    spec,
+                    declaration.is_dev,
+                    Language::Python,
+                ));
             }
         }
-
-        Ok(dependencies)
+        Ok(result)
     }
 
     fn language(&self) -> Language {
@@ -165,606 +309,61 @@ impl ManifestParser for PyprojectTomlParser {
         package: &str,
         new_version: &str,
     ) -> Result<String, ManifestError> {
-        check_pyproject_source(content, package)?;
-        // TOML の整形を壊さないよう、依存セクション内だけを文字列置換で差し替える
+        let root = document(content)?;
+        let name = normalize_python_package_name(package);
+        if non_pypi_source_names(&root).contains(&name) {
+            return Err(invalid_spec(package, "package uses a non-PyPI source"));
+        }
+        if uses_non_pypi_default_index(&root) {
+            return Err(invalid_spec(
+                package,
+                "manifest configures a non-PyPI default index",
+            ));
+        }
         let parser = get_parser(Language::Python);
-        let rewrite = PyprojectRewrite::new(package, new_version, parser.as_ref());
-
-        // 行ごとに「セクションヘッダのキー + 行頭のドットキー」を連結した論理パスを組み立て、
-        // parse (toml クレートの値解決) が依存として読む論理パスと同じ範囲だけを更新する。
-        // セクションヘッダ文字列の完全一致で判定していた頃は、同じ値へ解決される
-        // dotted key (`optional-dependencies.dev = [...]`) や inline table
-        // (`optional-dependencies = { dev = [...] }`) を parse だけが読み、writer が
-        // 書けずに report/apply が矛盾していた。
-        let mut result = String::with_capacity(content.len());
-        let mut updated = false;
-        // 現在のセクションヘッダのキー列 (ルート直下は空)
-        let mut section: Vec<String> = Vec::new();
-        // マルチライン文字列 (`"""` / `'''`) の内側かどうか (Some の場合はその区切り)。
-        // description 等の docstring 内側では TOML 構文を解釈せず素通しする。
-        let mut multiline_delim: Option<&'static str> = None;
-        // 依存配列 / inline table が次行以降へ続いている深さ
-        let mut open_dependency_depth: i32 = 0;
-
-        // 改行した inline table として、まとめて書き写した範囲の終わり
-        let mut written_until = 0usize;
-        let mut line_start = 0usize;
-        for line in content.split_inclusive('\n') {
-            let start = line_start;
-            line_start += line.len();
-            if start < written_until {
+        let mut edits = Vec::new();
+        for declaration in declarations(&root) {
+            if normalize_python_package_name(declaration.name) != name {
                 continue;
             }
-            // マルチライン文字列の内側は素通しする。docstring に依存配列風のテキスト
-            // (`dependencies = [ "requests>=2.0" ]`) があっても誤書き換え・状態汚染しない。
-            if let Some(delim) = multiline_delim {
-                if line.contains(delim) {
-                    multiline_delim = None;
-                }
-                result.push_str(line);
+            let Some(spec) = declaration.version_spec(parser.as_ref()) else {
                 continue;
-            }
-
-            // セクションヘッダ。依存配列の内側には現れないので、配列内の `["a"]` のような
-            // 行をヘッダと誤認しないよう深さ 0 のときだけ判定する。
-            if open_dependency_depth == 0
-                && let Some(header) = toml_section_header(line)
-            {
-                section = split_toml_key_path(header).unwrap_or_default();
-                result.push_str(line);
-                continue;
-            }
-
-            // この行でマルチライン文字列が開いて同一行で閉じないなら、以降を素通しする。
-            if let Some(delim) = opens_unclosed_multiline_string(line) {
-                multiline_delim = Some(delim);
-                result.push_str(line);
-                continue;
-            }
-
-            let (updated_line, is_dependency_line) = if open_dependency_depth > 0 {
-                // 複数行に跨る依存配列の内側
-                (rewrite.array_line(line), true)
-            } else {
-                match rewrite.assignment(content, start, line, &section) {
-                    AssignmentEdit::Pep508Array(updated_line) => (updated_line, true),
-                    AssignmentEdit::Line(updated_line) => (updated_line, false),
-                    AssignmentEdit::Block { end, text } => {
-                        written_until = end;
-                        (Some(text), false)
-                    }
-                }
             };
-
-            // 依存配列 / inline table が次行へ続くかを、文字列・コメント外の括弧で追跡する
-            if open_dependency_depth > 0 {
-                open_dependency_depth =
-                    (open_dependency_depth + line_bracket_depth_delta(line)).max(0);
-            } else if is_dependency_line {
-                open_dependency_depth = line_bracket_depth_delta(line).max(0);
-            }
-
-            match updated_line {
-                Some(new_line) => {
-                    updated = true;
-                    result.push_str(&new_line);
-                }
-                None => result.push_str(line),
-            }
+            let updated = spec
+                .try_format_updated(new_version)
+                .ok_or_else(|| invalid_spec(package, "constraint cannot be updated safely"))?;
+            edits.push(declaration.edit(content, &updated));
         }
-
-        if updated {
-            Ok(result)
-        } else {
-            Err(ManifestError::InvalidVersionSpec {
-                path: PathBuf::from("pyproject.toml"),
-                spec: package.to_string(),
-                message: "package not found or version could not be updated".to_string(),
-            })
+        if edits.is_empty() {
+            return Err(invalid_spec(
+                package,
+                "package not found or version could not be updated",
+            ));
         }
-    }
-}
-
-/// PyPI 以外から取る依存と、既定の index を PyPI 以外にしたマニフェストを書き換えない。
-///
-/// parse 側と同じ範囲を拒否する (report/apply の整合)。両方に当たる場合は依存ごとの
-/// source を先に報告する。TOML として読めない内容は検査せず、行の書き換えに任せる。
-fn check_pyproject_source(content: &str, package: &str) -> Result<(), ManifestError> {
-    let Ok(toml) = toml::from_str::<Value>(content) else {
-        return Ok(());
-    };
-    let message = if non_pypi_source_names(&toml).contains(&normalize_python_package_name(package))
-    {
-        "package uses a non-PyPI source"
-    } else if uses_non_pypi_default_index(&toml) {
-        "manifest configures a non-PyPI default index"
-    } else {
-        return Ok(());
-    };
-    Err(ManifestError::InvalidVersionSpec {
-        path: PathBuf::from("pyproject.toml"),
-        spec: package.to_string(),
-        message: message.to_string(),
-    })
-}
-
-/// pyproject.toml の 1 行ぶんの依存指定を、対象パッケージの新しい版へ書き換える。
-///
-/// 行の走査の状態 (セクション・複数行文字列・依存配列の括弧の深さ) は呼び出し側が持ち、
-/// ここでは 1 行がどの依存の書き方かを判定して、対応する書き換えを選ぶ。
-struct PyprojectRewrite<'a> {
-    package: &'a str,
-    new_version: &'a str,
-    parser: &'a dyn VersionParser,
-    /// 配列中の PEP 508 形式: `"package>=1.0,<2.0"` / `"package [extras] (>=1.0); marker"`。
-    /// 組み立てられなければ PEP 508 の行は書き換えない
-    pep508_re: Option<Regex>,
-}
-
-/// 依存配列の外の 1 行を書き換えた結果
-#[derive(Debug, PartialEq, Eq)]
-enum AssignmentEdit {
-    /// PEP 508 の依存配列の行。書き換えが無くても、配列が次の行へ続くかを追う
-    Pep508Array(Option<String>),
-    /// それ以外の行 (Poetry の依存の値と、依存でない行)。この行で完結する
-    Line(Option<String>),
-    /// 改行した inline table の依存を、元の内容の絶対位置 `end` までまとめて書き写したもの
-    Block { end: usize, text: String },
-}
-
-impl<'a> PyprojectRewrite<'a> {
-    fn new(package: &'a str, new_version: &'a str, parser: &'a dyn VersionParser) -> Self {
-        let pep508_re = Regex::new(&format!(
-            r#""({}(?:(?:\s*\[[^\]]*\])?\s*(?:[<>=!~^]|\()[^"]*)?)"|'({}(?:(?:\s*\[[^\]]*\])?\s*(?:[<>=!~^]|\()[^']*)?)'"#,
-            regex::escape(package),
-            regex::escape(package)
-        ))
-        .ok();
-        Self {
-            package,
-            new_version,
-            parser,
-            pep508_re,
+        edits.sort_unstable_by_key(|(span, _)| span.start);
+        let mut result = String::with_capacity(content.len());
+        let mut copied = 0;
+        for (span, replacement) in edits {
+            result.push_str(&content[copied..span.start]);
+            result.push_str(&replacement);
+            copied = span.end;
         }
-    }
-
-    /// PEP 508 の依存配列の中の 1 行を書き換える。書き換えた場合だけ `Some` を返す
-    fn array_line(&self, line: &str) -> Option<String> {
-        update_pep508_array_line(
-            line,
-            self.pep508_re.as_ref(),
-            self.package,
-            self.parser,
-            self.new_version,
-        )
-    }
-
-    /// 依存配列の外の行を、セクション `section` の中の代入として書き換える。
-    /// `start` は `line` の先頭の `content` の中での位置 (改行した inline table を読むのに使う)。
-    fn assignment(
-        &self,
-        content: &str,
-        start: usize,
-        line: &str,
-        section: &[String],
-    ) -> AssignmentEdit {
-        let Some((keys, value_start)) = parse_assignment_key_path(line) else {
-            return AssignmentEdit::Line(None);
-        };
-        let path = logical_key_path(section, keys);
-        if is_pep508_dependency_path(&path) {
-            return AssignmentEdit::Pep508Array(self.array_line(line));
-        }
-        let (parser, new_version) = (self.parser, self.new_version);
-        let updated = match poetry_target(&path, self.package) {
-            Some(PoetryTarget::Table) => {
-                update_poetry_table_value(line, value_start, self.package, parser, new_version)
-            }
-            Some(PoetryTarget::Entry) => {
-                match multiline_poetry_entry(content, start, value_start, parser, new_version) {
-                    MultilineEntry::SingleLine => {
-                        update_poetry_entry_value(line, value_start, parser, new_version)
-                    }
-                    MultilineEntry::Unwritable => None,
-                    MultilineEntry::Rewritten { end, block } => {
-                        return AssignmentEdit::Block { end, text: block };
-                    }
-                }
-            }
-            Some(PoetryTarget::EntryVersion) => quoted_value_span(line, value_start)
-                .and_then(|span| replace_quoted_version(line, span, parser, new_version)),
-            None => None,
-        };
-        AssignmentEdit::Line(updated)
+        result.push_str(&content[copied..]);
+        Ok(result)
     }
 }
-
-/// TOML のセクションヘッダ行 (`[section]` / `[[section]]`) からドット区切りキーを取り出す。
-/// 字句解析は line_utils の共有実装に委譲する (この実装が共有元になった)。
-fn toml_section_header(line: &str) -> Option<&str> {
-    parse_toml_section_header(line)
-}
-
-/// セクションヘッダのキー列と行頭のドットキーを連結し、その行が書いている値の論理パスにする。
-/// `[project]` + `optional-dependencies.dev` → `project.optional-dependencies.dev`。
-fn logical_key_path(section: &[String], keys: Vec<String>) -> Vec<String> {
-    let mut path = section.to_vec();
-    path.extend(keys);
-    path
-}
-
-/// PEP 508 依存指定の配列 (またはそれを直接内包するテーブル) を指す論理パスか判定する。
-///
-/// 配列そのもの (`project.dependencies`) に加えて、その親テーブル
-/// (`project.optional-dependencies` / `dependency-groups` / `tool.pdm.dev-dependencies`)
-/// も対象にする。inline table 形式 (`optional-dependencies = { dev = [...] }`) では
-/// 1 行に親テーブルごと書かれるため、親を対象にしないと parse は読むのに writer が
-/// 書けない (report/apply の矛盾) 状態になる。
-///
-/// `project` / `tool.uv` のようにメタデータと同居するテーブル自体は対象にしない
-/// (テーブルごと inline で書かれた場合に `name` / `description` を巻き込むため。
-/// parse は読むので取りこぼしになるが、メタデータ破壊よりは安全側に倒す)。
-fn is_pep508_dependency_path(path: &[String]) -> bool {
-    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
-    matches!(
-        segments.as_slice(),
-        ["project", "dependencies"]
-            | ["project", "optional-dependencies"]
-            | ["project", "optional-dependencies", _]
-            | ["dependency-groups"]
-            | ["dependency-groups", _]
-            | ["tool", "pdm", "dev-dependencies"]
-            | ["tool", "pdm", "dev-dependencies", _]
-            | ["tool", "rye", "dev-dependencies"]
-            | ["tool", "uv", "dev-dependencies"]
-    )
-}
-
-/// Poetry の依存テーブル (「名前 → 制約」のテーブル) を指す論理パスか判定する。
-fn is_poetry_dependency_table_path(path: &[String]) -> bool {
-    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
-    matches!(
-        segments.as_slice(),
-        ["tool", "poetry", "dependencies"]
-            | ["tool", "poetry", "dev-dependencies"]
-            | ["tool", "poetry", "group", _, "dependencies"]
-    )
-}
-
-/// 行が Poetry 依存のどこを書いているか
-enum PoetryTarget {
-    /// 依存テーブルそのもの (`dependencies = { requests = "^2.28" }`)
-    Table,
-    /// 対象パッケージのエントリ (`requests = "^2.28"` / `requests = { version = ... }`)
-    Entry,
-    /// 対象パッケージの version キー (`version = "^2.28"`)
-    EntryVersion,
-}
-
-/// 論理パスから、その行が対象パッケージの Poetry 依存を書いているかを判定する。
-fn poetry_target(path: &[String], package: &str) -> Option<PoetryTarget> {
-    if is_poetry_dependency_table_path(path) {
-        return Some(PoetryTarget::Table);
-    }
-    if let Some((last, head)) = path.split_last()
-        && last == package
-        && is_poetry_dependency_table_path(head)
-    {
-        return Some(PoetryTarget::Entry);
-    }
-    if path.len() >= 2
-        && path[path.len() - 1] == "version"
-        && path[path.len() - 2] == package
-        && is_poetry_dependency_table_path(&path[..path.len() - 2])
-    {
-        return Some(PoetryTarget::EntryVersion);
-    }
-    None
-}
-
-/// 文字列リテラル・行コメントの外側で数えた括弧の増減を返す。
-/// 依存配列 (`dependencies = [`) や inline table が次行以降へ続くかの判定に使う。
-/// extras (`"foo[extra]"`) のようなクォート内の括弧は数えない。
-fn line_bracket_depth_delta(line: &str) -> i32 {
-    let mut depth = 0;
-    scan_toml_line_outside_strings(line, |_, ch| match ch {
-        '[' | '{' => depth += 1,
-        ']' | '}' => depth -= 1,
-        _ => {}
-    });
-    depth
-}
-
-/// inline table (`{ ... }`) の直下エントリを (キーのセグメント列, 値の開始位置) で列挙する。
-///
-/// ネストした inline table / 配列 / 文字列リテラルの内側は読み飛ばす。文字列を読み飛ばすのが
-/// 要点で、素朴に `version\s*=` を探すと `postinstall = 'version = "x"'` のような
-/// 別フィールドの中身を書き換えてしまう。
-fn inline_table_entries(line: &str, brace_start: usize) -> Vec<(Vec<String>, usize)> {
-    let mut entries = Vec::new();
-    let mut idx = brace_start + 1;
-    let mut depth: i32 = 0;
-    let mut at_entry_start = true;
-
-    while idx < line.len() {
-        let rest = &line[idx..];
-        let ws = leading_whitespace_len(rest);
-        if ws > 0 {
-            idx += ws;
-            continue;
-        }
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-
-        if at_entry_start
-            && depth == 0
-            && ch != '}'
-            && let Some((keys, value_start)) = read_key_assignment(line, idx)
-        {
-            entries.push((keys, value_start));
-            idx = value_start;
-            at_entry_start = false;
-            continue;
-        }
-
-        match ch {
-            '"' | '\'' => idx += skip_single_line_string(rest, ch == '"'),
-            '{' | '[' => {
-                depth += 1;
-                idx += 1;
-            }
-            '}' | ']' => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                idx += 1;
-            }
-            ',' if depth == 0 => {
-                at_entry_start = true;
-                idx += 1;
-            }
-            '#' => break,
-            _ => idx += ch.len_utf8(),
-        }
-    }
-
-    entries
-}
-
-/// クォート値の中身を、更新後のバージョン制約へ差し替えた行を返す。
-/// 引用符の種別 (`"` / `'`) は中身だけを置換するので自動的に保たれる。
-fn replace_quoted_version(
-    line: &str,
-    span: (usize, usize),
-    parser: &dyn VersionParser,
-    new_version: &str,
-) -> Option<String> {
-    let (start, end) = span;
-    // Poetry コンテキストでは演算子なしの bare バージョンも完全一致ピンとして扱う
-    let spec = parser.parse_exact_pin(&line[start..end])?;
-    let updated = spec.try_format_updated(new_version)?;
-    Some(format!("{}{}{}", &line[..start], updated, &line[end..]))
-}
-
-/// Poetry の依存エントリの値が改行した inline table のときの書き換え
-enum MultilineEntry {
-    /// 値が 1 行で閉じる (行の中で書き換える)
-    SingleLine,
-    /// 改行した inline table だが、書き換えられる `version` が無いか、PyPI 以外の source を指す
-    Unwritable,
-    /// 宣言の行の頭から inline table が閉じる行の終わり (`end`) までを書き換えたもの
-    Rewritten { end: usize, block: String },
-}
-
-/// `requests = { extras = [\n "socks",\n], version = "^2.20.0" }` のように改行した inline table
-/// (TOML 1.0 の配列の改行、TOML 1.1 の inline table の改行) の、直下の `version` を書き換える。
-/// parse (toml クレート) はこの形も依存として読むので、宣言の範囲を扱って書き換える。以前は
-/// 宣言の 1 行目しか見ず、報告した後に書き換えに失敗していた (#169。Cargo と mise は #98)。
-/// `source` の判定も同じ範囲で行う。
-fn multiline_poetry_entry(
-    content: &str,
-    line_start: usize,
-    value_start: usize,
-    parser: &dyn VersionParser,
-    new_version: &str,
-) -> MultilineEntry {
-    let open = line_start + value_start;
-    if !content[open..].starts_with('{') {
-        return MultilineEntry::SingleLine;
-    }
-    let line_end = content[line_start..]
-        .find('\n')
-        .map_or(content.len(), |offset| line_start + offset);
-    let Some(end) = toml_inline_table_end(content, open) else {
-        return MultilineEntry::SingleLine;
-    };
-    if end <= line_end {
-        return MultilineEntry::SingleLine;
-    }
-    let string = |key: &str| {
-        toml_inline_table_string_value(content, open, end, key)
-            .map(|(start, end)| (start + 1, end - 1))
-    };
-    if string("source").is_some_and(|(start, end)| source_name_is_non_pypi(&content[start..end])) {
-        return MultilineEntry::Unwritable;
-    }
-    let Some((version_start, version_end)) = string("version") else {
-        return MultilineEntry::Unwritable;
-    };
-    // Poetry コンテキストでは演算子なしの bare バージョンも完全一致ピンとして扱う
-    let Some(updated) = parser
-        .parse_exact_pin(&content[version_start..version_end])
-        .and_then(|spec| spec.try_format_updated(new_version))
-    else {
-        return MultilineEntry::Unwritable;
-    };
-    let block_end = content[end..]
-        .find('\n')
-        .map_or(content.len(), |offset| end + offset + 1);
-    MultilineEntry::Rewritten {
-        end: block_end,
-        block: format!(
-            "{}{updated}{}",
-            &content[line_start..version_start],
-            &content[version_end..block_end]
-        ),
-    }
-}
-
-/// Poetry の依存エントリの値 (`"^1.0"` / `{ version = "^1.0", ... }`) を更新する。
-fn update_poetry_entry_value(
-    line: &str,
-    value_start: usize,
-    parser: &dyn VersionParser,
-    new_version: &str,
-) -> Option<String> {
-    // `name = "^1.0.0"` (演算子付き / bare の文字列指定)
-    if let Some(span) = quoted_value_span(line, value_start) {
-        return replace_quoted_version(line, span, parser, new_version);
-    }
-
-    // `name = { version = "^1.0.0", ... }`
-    if !line[value_start..].starts_with('{') {
-        // 配列 (Poetry のマルチプル制約) 等は安全に更新できないので触らない
-        return None;
-    }
-    let entries = inline_table_entries(line, value_start);
-    // PyPI 以外の source を持つ inline table は PyPI の候補で書き換えない
-    if entries.iter().any(|(keys, start)| {
-        keys.len() == 1
-            && keys[0] == "source"
-            && quoted_value_span(line, *start)
-                .is_some_and(|(s, e)| source_name_is_non_pypi(&line[s..e]))
-    }) {
-        return None;
-    }
-    let version_start = entries
-        .iter()
-        .find(|(keys, _)| keys.len() == 1 && keys[0] == "version")
-        .map(|(_, start)| *start)?;
-    let span = quoted_value_span(line, version_start)?;
-    replace_quoted_version(line, span, parser, new_version)
-}
-
-/// Poetry の依存テーブルが inline table で書かれている場合
-/// (`dependencies = { requests = "^2.28", ... }`) に、対象パッケージのエントリを更新する。
-fn update_poetry_table_value(
-    line: &str,
-    value_start: usize,
-    package: &str,
-    parser: &dyn VersionParser,
-    new_version: &str,
-) -> Option<String> {
-    if !line[value_start..].starts_with('{') {
-        return None;
-    }
-    for (keys, start) in inline_table_entries(line, value_start) {
-        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        match keys.as_slice() {
-            // `{ requests = "^2.28" }` / `{ requests = { version = "^2.28" } }`
-            [name] if *name == package => {
-                return update_poetry_entry_value(line, start, parser, new_version);
-            }
-            // dotted key の `{ requests.version = "^2.28" }`
-            [name, "version"] if *name == package => {
-                let span = quoted_value_span(line, start)?;
-                return replace_quoted_version(line, span, parser, new_version);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// TOML 行から `#` 以降の行コメントを取り除く。文字列リテラル内 (`"..."` / `'...'`)
-/// の `#` は保持する。改行コードや末尾の空白はそのまま残す。
-fn strip_toml_line_comment(line: &str) -> &str {
-    // TOML ではバックスラッシュをリテラル扱いする (Plain モード)
-    strip_hash_line_comment(line, HashCommentMode::Plain)
-}
-
-/// PEP 508 配列を含む依存セクション内の 1 行を更新する。更新が起きた場合のみ `Some` を返す
-fn update_pep508_array_line(
-    line: &str,
-    pep508_re: Option<&Regex>,
-    package: &str,
-    parser: &dyn VersionParser,
-    new_version: &str,
-) -> Option<String> {
-    let re = pep508_re?;
-    // `# "requests>=1.0",` のようにコメントアウトされた依存指定は parse 側 (TOML パーサ)
-    // でも無視されているため、書き換えも見送る。コメント前の部分だけマッチング対象とする。
-    // インラインコメント (`"requests>=2.0",  # used in prod`) の左側は引き続き処理する。
-    //
-    // 置換はマッチした byte span に対して行い、行全体の文字列一致置換
-    // (`str::replace`) は使わない。`strip_toml_line_comment` は行の先頭からの
-    // 部分文字列を返すのでマッチ位置のオフセットは元の行にそのまま使えるが、
-    // 全出現を置換するとコメント側に同じ依存指定が引用符付きで書かれている行
-    // (`"requests>=2.0",  # TODO: revert to "requests>=2.0" if X breaks`) で
-    // コメント内まで書き換わり、「行末コメントの右側は触らない」という
-    // 不変条件が壊れる。Poetry 側の `replace_quoted_version` と同じ span 方式に揃える。
-    let scan_target = strip_toml_line_comment(line);
-    let mut new_line = String::with_capacity(line.len());
-    // 出力へコピー済みの位置 (元の行のバイトオフセット)
-    let mut copied_to = 0;
-    let mut updated = false;
-
-    for caps in re.captures_iter(scan_target) {
-        // グループ 1 は `"..."`、グループ 2 は `'...'` の中身。
-        // クォート自体はマッチ範囲の外側なので、中身だけ差し替えれば種別は保たれる。
-        let Some(matched) = caps.get(1).or_else(|| caps.get(2)) else {
-            continue;
-        };
-        let full_dep = matched.as_str();
-        if let Some(pep_caps) = PEP508_RE.captures(full_dep) {
-            let pkg_name = pep_caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let after_name = &full_dep[pkg_name.len()..];
-            let (extras_str, version_part) = split_pep508_extras_and_version(after_name);
-
-            if pkg_name == package
-                && !version_part.is_empty()
-                && let Some(new_ver) =
-                    format_pep508_updated_version(version_part, parser, new_version)
-            {
-                let new_dep = format!("{}{}{}", package, extras_str, new_ver);
-                // `captures_iter` は重ならないマッチを前方から順に返すので、
-                // 直前のマッチ終端から今回のマッチ開始までをそのまま繋いでいけばよい
-                new_line.push_str(&line[copied_to..matched.start()]);
-                new_line.push_str(&new_dep);
-                copied_to = matched.end();
-                updated = true;
-            }
-        }
-    }
-
-    if !updated {
-        return None;
-    }
-    // 残り (最後のマッチ以降。行コメントを含む) をそのまま繋ぐ
-    new_line.push_str(&line[copied_to..]);
-    Some(new_line)
-}
-
-fn normalize_python_package_name(name: &str) -> String {
-    name.chars()
-        .map(|ch| match ch {
-            '_' | '.' => '-',
-            _ => ch.to_ascii_lowercase(),
-        })
-        .collect()
-}
-
 fn source_name_is_non_pypi(source: &str) -> bool {
     !source.eq_ignore_ascii_case("pypi")
 }
 
-fn poetry_table_has_non_pypi_source(table: &toml::map::Map<String, Value>) -> bool {
-    table
-        .get("source")
-        .and_then(|v| v.as_str())
-        .is_some_and(source_name_is_non_pypi)
+fn poetry_table_has_non_pypi_source(table: &DeTable<'_>) -> bool {
+    ["git", "url", "path"]
+        .iter()
+        .any(|key| table.contains_key(*key))
+        || table
+            .get("source")
+            .and_then(|v| v.get_ref().as_str())
+            .is_some_and(source_name_is_non_pypi)
 }
 
 /// uv の `[tool.uv.sources]` エントリが PyPI 以外のソースを指しているか判定する。
@@ -773,122 +372,68 @@ fn poetry_table_has_non_pypi_source(table: &toml::map::Map<String, Value>) -> bo
 /// PyPI 上の同名パッケージとは別物であり、`index = "..."` はカスタムインデックス
 /// 指定なので、いずれも PyPI の候補で書き換えてはいけない
 /// (Poetry の `source = "..."` と同じ安全側の扱い)。
-fn uv_source_is_non_pypi(table: &toml::map::Map<String, Value>) -> bool {
+fn uv_source_is_non_pypi(table: &DeTable<'_>) -> bool {
     if table.contains_key("git") || table.contains_key("path") || table.contains_key("url") {
         return true;
     }
-    if table.get("workspace").and_then(Value::as_bool) == Some(true) {
+    if table.get("workspace").and_then(|v| v.get_ref().as_bool()) == Some(true) {
         return true;
     }
     table
         .get("index")
-        .and_then(|v| v.as_str())
+        .and_then(|v| v.get_ref().as_str())
         .is_some_and(source_name_is_non_pypi)
 }
 
 /// `[tool.uv.sources]` で PyPI 以外のソースを指定された依存名を集める。
 /// 値はテーブル、または環境マーカー別のテーブル配列 (`[[tool.uv.sources.foo]]`) を取りうる。
-fn uv_non_pypi_source_names(toml: &Value) -> HashSet<String> {
+fn uv_non_pypi_source_names(toml: &DeValue<'_>) -> HashSet<String> {
     let mut names = HashSet::new();
-    let Some(sources) = toml
-        .get("tool")
-        .and_then(|t| t.get("uv"))
-        .and_then(|u| u.get("sources"))
-        .and_then(|s| s.as_table())
-    else {
+    let Some(sources) = at(toml, &["tool", "uv", "sources"]).and_then(DeValue::as_table) else {
         return names;
     };
 
     for (name, value) in sources {
-        let is_non_pypi = match value {
-            Value::Table(table) => uv_source_is_non_pypi(table),
-            Value::Array(items) => items
+        let is_non_pypi = match value.get_ref() {
+            DeValue::Table(table) => uv_source_is_non_pypi(table),
+            DeValue::Array(items) => items
                 .iter()
-                .any(|item| item.as_table().is_some_and(uv_source_is_non_pypi)),
+                .any(|item| item.get_ref().as_table().is_some_and(uv_source_is_non_pypi)),
             _ => false,
         };
         if is_non_pypi {
-            names.insert(normalize_python_package_name(name));
+            names.insert(normalize_python_package_name(name.get_ref()));
         }
     }
     names
 }
 
 /// PyPI の候補で書き換えてはいけない依存名を、Poetry と uv の両方から集める。
-fn non_pypi_source_names(toml: &Value) -> HashSet<String> {
-    let mut names = poetry_non_pypi_source_names(toml);
-    names.extend(uv_non_pypi_source_names(toml));
-    names
-}
-
-fn collect_poetry_non_pypi_source_names(
-    deps: &toml::map::Map<String, Value>,
-    names: &mut HashSet<String>,
-) {
-    for (name, value) in deps {
-        let has_non_pypi_source = match value {
-            Value::Table(table) => poetry_table_has_non_pypi_source(table),
-            Value::Array(items) => items.iter().any(|item| {
-                item.as_table()
-                    .is_some_and(poetry_table_has_non_pypi_source)
-            }),
-            _ => false,
-        };
-        if has_non_pypi_source {
-            names.insert(normalize_python_package_name(name));
-        }
-    }
-}
-
-fn poetry_non_pypi_source_names(toml: &Value) -> HashSet<String> {
-    let mut names = HashSet::new();
-
-    if let Some(poetry_deps) = toml
-        .get("tool")
-        .and_then(|t| t.get("poetry"))
-        .and_then(|p| p.get("dependencies"))
-        .and_then(|d| d.as_table())
-    {
-        collect_poetry_non_pypi_source_names(poetry_deps, &mut names);
-    }
-
-    if let Some(poetry_dev_deps) = toml
-        .get("tool")
-        .and_then(|t| t.get("poetry"))
-        .and_then(|p| p.get("dev-dependencies"))
-        .and_then(|d| d.as_table())
-    {
-        collect_poetry_non_pypi_source_names(poetry_dev_deps, &mut names);
-    }
-
-    if let Some(groups) = toml
-        .get("tool")
-        .and_then(|t| t.get("poetry"))
-        .and_then(|p| p.get("group"))
-        .and_then(|g| g.as_table())
-    {
-        for group in groups.values() {
-            if let Some(deps) = group.get("dependencies").and_then(|d| d.as_table()) {
-                collect_poetry_non_pypi_source_names(deps, &mut names);
+fn non_pypi_source_names(toml: &DeValue<'_>) -> HashSet<String> {
+    let mut names = uv_non_pypi_source_names(toml);
+    visit_poetry_tables(toml, |deps, _| {
+        for (name, value) in deps {
+            let has_non_pypi_source = match value.get_ref() {
+                DeValue::Table(table) => poetry_table_has_non_pypi_source(table),
+                DeValue::Array(items) => items.iter().any(|item| {
+                    item.get_ref()
+                        .as_table()
+                        .is_some_and(poetry_table_has_non_pypi_source)
+                }),
+                _ => false,
+            };
+            if has_non_pypi_source {
+                names.insert(normalize_python_package_name(name.get_ref()));
             }
         }
-    }
-
+    });
     names
-}
-
-fn pep508_uses_non_pypi_source(dep_str: &str, source_names: &HashSet<String>) -> bool {
-    PEP508_RE
-        .captures(dep_str)
-        .and_then(|caps| caps.get(1))
-        .map(|name| source_names.contains(&normalize_python_package_name(name.as_str())))
-        .unwrap_or(false)
 }
 
 /// インデックス URL が PyPI 本体を指しているか判定する。
 ///
-/// ホスト部だけを見て `pypi.org` / `*.pypi.org` を PyPI とみなす。
-/// `pypi.org.evil.example` のような類似ホストは、`.pypi.org` で終わらないので弾かれる。
+/// ホスト部が本番の `pypi.org` と一致するかを調べる。
+/// テスト用のサブドメインも独立したインデックスとして扱う。
 fn index_url_is_pypi(url: &str) -> bool {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let authority = after_scheme
@@ -914,13 +459,8 @@ fn index_url_is_pypi(url: &str) -> bool {
 /// 無効化する。`priority` 省略時は primary 扱い、legacy の `default = true` も
 /// PyPI を置き換える。`name = "pypi"` が併記されていれば PyPI は生きているので対象外。
 /// `secondary = true` (legacy) / `supplemental` / `explicit` は PyPI を残すので対象外。
-fn poetry_disables_default_pypi(toml: &Value) -> bool {
-    let Some(sources) = toml
-        .get("tool")
-        .and_then(|t| t.get("poetry"))
-        .and_then(|p| p.get("source"))
-        .and_then(|s| s.as_array())
-    else {
+fn poetry_disables_default_pypi(toml: &DeValue<'_>) -> bool {
+    let Some(sources) = at(toml, &["tool", "poetry", "source"]).and_then(DeValue::as_array) else {
         return false;
     };
 
@@ -931,12 +471,14 @@ fn poetry_disables_default_pypi(toml: &Value) -> bool {
     // dependency confusion 対策が 1 行足すだけで無効化される)。
     let pypi_declared = sources.iter().any(|source| {
         let is_pypi = source
+            .get_ref()
             .get("name")
-            .and_then(Value::as_str)
+            .and_then(|v| v.get_ref().as_str())
             .is_some_and(|name| name.eq_ignore_ascii_case("pypi"));
         let explicit = source
+            .get_ref()
             .get("priority")
-            .and_then(Value::as_str)
+            .and_then(|v| v.get_ref().as_str())
             .is_some_and(|priority| priority.eq_ignore_ascii_case("explicit"));
         is_pypi && !explicit
     });
@@ -949,67 +491,85 @@ fn poetry_disables_default_pypi(toml: &Value) -> bool {
         // (uv / PDM の判定は URL を見ているので、Poetry だけ名前と優先度で判断すると
         // 本物の PyPI をミラー扱いして全依存を取りこぼす)。
         if source
+            .get_ref()
             .get("url")
-            .and_then(Value::as_str)
+            .and_then(|v| v.get_ref().as_str())
             .is_some_and(index_url_is_pypi)
         {
             return false;
         }
-        match source.get("priority").and_then(Value::as_str) {
+        match source
+            .get_ref()
+            .get("priority")
+            .and_then(|v| v.get_ref().as_str())
+        {
             Some(priority) => {
                 priority.eq_ignore_ascii_case("default") || priority.eq_ignore_ascii_case("primary")
             }
             // priority 省略は primary 扱い。ただし legacy の `secondary = true` は
             // 補助ソースなので PyPI を無効化しない。
-            None => source.get("secondary").and_then(Value::as_bool) != Some(true),
+            None => {
+                source
+                    .get_ref()
+                    .get("secondary")
+                    .and_then(|v| v.get_ref().as_bool())
+                    != Some(true)
+            }
         }
     })
 }
 
 /// uv の既定インデックスが PyPI 以外を指しているか判定する。
 /// `[[tool.uv.index]]` の `default = true` と `[tool.uv] index-url` の両方を見る。
-fn uv_disables_default_pypi(toml: &Value) -> bool {
-    let Some(uv) = toml.get("tool").and_then(|t| t.get("uv")) else {
+fn uv_disables_default_pypi(toml: &DeValue<'_>) -> bool {
+    let Some(uv) = toml.get("tool").and_then(|t| t.get_ref().get("uv")) else {
         return false;
     };
 
-    let default_index_is_non_pypi =
-        uv.get("index")
-            .and_then(|i| i.as_array())
-            .is_some_and(|indexes| {
-                indexes.iter().any(|index| {
-                    index.get("default").and_then(Value::as_bool) == Some(true)
-                        && index
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .is_some_and(|url| !index_url_is_pypi(url))
-                })
-            });
+    let default_index_is_non_pypi = uv
+        .get_ref()
+        .get("index")
+        .and_then(|i| i.get_ref().as_array())
+        .is_some_and(|indexes| {
+            indexes.iter().any(|index| {
+                index
+                    .get_ref()
+                    .get("default")
+                    .and_then(|v| v.get_ref().as_bool())
+                    == Some(true)
+                    && index
+                        .get_ref()
+                        .get("url")
+                        .and_then(|v| v.get_ref().as_str())
+                        .is_some_and(|url| !index_url_is_pypi(url))
+            })
+        });
     if default_index_is_non_pypi {
         return true;
     }
 
-    uv.get("index-url")
-        .and_then(Value::as_str)
+    uv.get_ref()
+        .get("index-url")
+        .and_then(|v| v.get_ref().as_str())
         .is_some_and(|url| !index_url_is_pypi(url))
 }
 
 /// PDM の `[[tool.pdm.source]]` が既定の PyPI を別 URL で上書きしているか判定する。
 /// PDM では `name = "pypi"` のエントリが既定インデックスを置き換える。
-fn pdm_overrides_default_pypi(toml: &Value) -> bool {
-    toml.get("tool")
-        .and_then(|t| t.get("pdm"))
-        .and_then(|p| p.get("source"))
-        .and_then(|s| s.as_array())
+fn pdm_overrides_default_pypi(toml: &DeValue<'_>) -> bool {
+    at(toml, &["tool", "pdm", "source"])
+        .and_then(DeValue::as_array)
         .is_some_and(|sources| {
             sources.iter().any(|source| {
                 source
+                    .get_ref()
                     .get("name")
-                    .and_then(Value::as_str)
+                    .and_then(|v| v.get_ref().as_str())
                     .is_some_and(|name| name.eq_ignore_ascii_case("pypi"))
                     && source
+                        .get_ref()
                         .get("url")
-                        .and_then(Value::as_str)
+                        .and_then(|v| v.get_ref().as_str())
                         .is_some_and(|url| !index_url_is_pypi(url))
             })
         })
@@ -1022,202 +582,10 @@ fn pdm_overrides_default_pypi(toml: &Value) -> bool {
 /// ように依存側には何の印も無いまま private index から取得されるため、PyPI 上の
 /// 同名パッケージ (typosquat を含む) の版で書き換えると別物へ差し替わる。
 /// Cargo の `registry = "..."` 付き依存を除外しているのと同型の防御。
-fn uses_non_pypi_default_index(toml: &Value) -> bool {
+fn uses_non_pypi_default_index(toml: &DeValue<'_>) -> bool {
     poetry_disables_default_pypi(toml)
         || uv_disables_default_pypi(toml)
         || pdm_overrides_default_pypi(toml)
-}
-
-/// PEP 508 依存配列を読み取るコンテキスト。
-///
-/// `[project]` / `[dependency-groups]` / `[tool.pdm.dev-dependencies]` / `[tool.rye]` /
-/// `[tool.uv]` はいずれも「PEP 508 文字列の配列」または「グループ名 → 配列」の形なので、
-/// 走査を 1 箇所へ集約する (非 PyPI ソース除外の適用漏れも構造的に防ぐ)。
-struct Pep508Collector<'a> {
-    parser: &'a dyn VersionParser,
-    excluded: &'a HashSet<String>,
-    output: &'a mut Vec<Dependency>,
-}
-
-impl Pep508Collector<'_> {
-    /// PEP 508 文字列の配列を読む
-    fn collect_array(&mut self, value: Option<&Value>, is_dev: bool) {
-        let Some(items) = value.and_then(|v| v.as_array()) else {
-            return;
-        };
-        for item in items {
-            if let Some(dep_str) = item.as_str()
-                && !pep508_uses_non_pypi_source(dep_str, self.excluded)
-                && let Some(parsed) = parse_pep508_dependency(dep_str, self.parser, is_dev)
-            {
-                self.output.push(parsed);
-            }
-        }
-    }
-
-    /// 「グループ名 → PEP 508 配列」のテーブルを読む。
-    /// 開発依存かどうかはグループ名から判定する。
-    fn collect_group_table(&mut self, value: Option<&Value>, is_dev: impl Fn(&str) -> bool) {
-        let Some(groups) = value.and_then(|v| v.as_table()) else {
-            return;
-        };
-        for (group_name, deps) in groups {
-            self.collect_array(Some(deps), is_dev(group_name));
-        }
-    }
-}
-
-/// Poetry の「名前 → 制約」テーブルを読む。
-/// Python 自体の要求バージョンは依存更新の対象にしない。
-///
-/// `excluded` (= `non_pypi_source_names`) に含まれる依存はエントリ自身に `source` が
-/// 無くてもスキップする。writer は先頭でこの集合による名前一致の除外を行い
-/// `Err("package uses a non-PyPI source")` を返すため、ここで見ないと
-/// 「片方の宣言にだけ `source` が付いている」構成 (`[tool.poetry.dependencies]` は
-/// `source = "internal"`、`[tool.poetry.group.dev.dependencies]` は素の制約) や
-/// uv の `[tool.uv.sources]` 由来の除外で parse だけが依存を surface し、
-/// 「N updated」と報告した直後に書き込みが失敗する (exit code 2) 非対称が生まれる。
-/// 社内パッケージ名で PyPI へ問い合わせが飛ぶのも同時に防ぐ。
-fn collect_poetry_table(
-    value: Option<&Value>,
-    parser: &dyn VersionParser,
-    is_dev: bool,
-    excluded: &HashSet<String>,
-    output: &mut Vec<Dependency>,
-) {
-    let Some(deps) = value.and_then(|v| v.as_table()) else {
-        return;
-    };
-    for (name, value) in deps {
-        if name == "python" {
-            continue;
-        }
-        if excluded.contains(&normalize_python_package_name(name)) {
-            continue;
-        }
-        if let Some(parsed) = parse_poetry_dependency(name, value, parser, is_dev) {
-            output.push(parsed);
-        }
-    }
-}
-
-fn parse_pep508_dependency(
-    dep_str: &str,
-    parser: &dyn VersionParser,
-    is_dev: bool,
-) -> Option<Dependency> {
-    let caps = PEP508_RE.captures(dep_str)?;
-    let name = caps.get(1)?.as_str();
-    let mut version_part = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
-
-    // `package[extra]>=1.0` の extras を version 部分から取り除く
-    if version_part.starts_with('[')
-        && let Some(idx) = version_part.find(']')
-    {
-        version_part = version_part[idx + 1..].trim();
-    }
-
-    // 環境マーカー（`;` 以降）は更新判定の対象外にする
-    let version_part = version_part
-        .split(';')
-        .next()
-        .unwrap_or(version_part)
-        .trim();
-    let (version_part, _) = strip_pep508_version_parens(version_part);
-
-    if version_part.is_empty() {
-        return None;
-    }
-
-    let spec = parser.parse(version_part)?;
-    Some(if is_dev {
-        Dependency::development(name, spec, Language::Python)
-    } else {
-        Dependency::production(name, spec, Language::Python)
-    })
-}
-
-fn strip_pep508_version_parens(version_part: &str) -> (&str, bool) {
-    let trimmed = version_part.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix('(')
-        .and_then(|value| value.strip_suffix(')'))
-    {
-        (inner.trim(), true)
-    } else {
-        (trimmed, false)
-    }
-}
-
-fn split_pep508_extras_and_version(after_name: &str) -> (&str, &str) {
-    let leading_ws_len = after_name.len() - after_name.trim_start().len();
-    let mut prefix_end = leading_ws_len;
-
-    if let Some(rest) = after_name.get(prefix_end..)
-        && rest.starts_with('[')
-        && let Some(idx) = rest.find(']')
-    {
-        prefix_end += idx + 1;
-        if let Some(after_extras) = after_name.get(prefix_end..) {
-            prefix_end += after_extras.len() - after_extras.trim_start().len();
-        }
-    }
-
-    (&after_name[..prefix_end], after_name[prefix_end..].trim())
-}
-
-fn format_pep508_updated_version(
-    version_part: &str,
-    parser: &dyn VersionParser,
-    new_version: &str,
-) -> Option<String> {
-    let (constraint, marker) = version_part
-        .split_once(';')
-        .map(|(constraint, marker)| (constraint.trim(), Some(marker)))
-        .unwrap_or((version_part.trim(), None));
-    let (parse_target, has_parens) = strip_pep508_version_parens(constraint);
-    if parse_target.is_empty() {
-        return None;
-    }
-    let spec = parser.parse(parse_target)?;
-    let updated = spec.try_format_updated(new_version)?;
-    let mut result = if has_parens {
-        format!("({})", updated)
-    } else {
-        updated
-    };
-    if let Some(marker) = marker {
-        result.push(';');
-        result.push_str(marker);
-    }
-    Some(result)
-}
-
-fn parse_poetry_dependency(
-    name: &str,
-    value: &Value,
-    parser: &dyn VersionParser,
-    is_dev: bool,
-) -> Option<Dependency> {
-    let version_str = match value {
-        Value::String(s) => s.clone(),
-        Value::Table(t) => {
-            if poetry_table_has_non_pypi_source(t) {
-                return None;
-            }
-            t.get("version")?.as_str()?.to_string()
-        }
-        _ => return None,
-    };
-
-    // Poetry の bare バージョン (`requests = "2.28.0"`) は完全一致ピンなので、
-    // parse_exact_pin で拾って更新チェック対象に含める (明示 `==2.28.0` と挙動を揃える)。
-    let spec = parser.parse_exact_pin(&version_str)?;
-    Some(if is_dev {
-        Dependency::development(name, spec, Language::Python)
-    } else {
-        Dependency::production(name, spec, Language::Python)
-    })
 }
 
 #[cfg(test)]
@@ -2225,8 +1593,8 @@ dev = [
         // `optional-dependencies` 内の自己参照はバージョンなしなのでスキップする
         assert!(!deps.iter().any(|d| d.name == "style-bert-vits2"));
 
-        // onnx は train と infer 両方に出現するので2つ
-        assert_eq!(deps.iter().filter(|d| d.name == "onnx").count(), 2);
+        // train と infer の同じ指定を 1 件にまとめる
+        assert_eq!(deps.iter().filter(|d| d.name == "onnx").count(), 1);
 
         // `dependency-groups` では `coverage` のみが対象になる
         let coverage = deps.iter().find(|d| d.name == "coverage").unwrap();
@@ -2679,26 +2047,6 @@ dev = [
         assert!(updated.contains("\"requests>=2.31.0\""));
         // コメント内の "requests>=1.0" は単なる説明文字列で引用符もないので書き換えられない
         assert!(updated.contains("旧: requests>=1.0"));
-    }
-
-    #[test]
-    fn test_strip_toml_line_comment_respects_strings() {
-        // 文字列リテラル内の `#` は保持する
-        assert_eq!(
-            super::strip_toml_line_comment("a = \"x#y\"  # comment\n"),
-            "a = \"x#y\"  "
-        );
-        assert_eq!(
-            super::strip_toml_line_comment("a = 'x#y'  # comment"),
-            "a = 'x#y'  "
-        );
-        // 文字列外の `#` 以降を切り捨てる
-        assert_eq!(
-            super::strip_toml_line_comment("a = 1  # comment"),
-            "a = 1  "
-        );
-        // コメントなしはそのまま返る
-        assert_eq!(super::strip_toml_line_comment("a = 1\n"), "a = 1\n");
     }
 
     // --- uv / PDM / 多行 Poetry テーブル / クォート付きキーの回帰テスト ---
@@ -3650,7 +2998,7 @@ mylib = { workspace = true }
     }
 
     /// 回帰テスト: source 指定が無ければ、同じ依存が複数セクションにあっても
-    /// 従来どおり全て surface する (除外集合の適用で取りこぼさないこと)。
+    /// 両方のグループで使う通常依存として残す。
     #[test]
     fn test_parse_poetry_without_source_still_collected_in_all_sections() {
         let content = r#"
@@ -3661,8 +3009,9 @@ requests = "^2.28.0"
 requests = "^2.28.0"
 "#;
         let deps = parse(content).unwrap();
-        assert_eq!(deps.len(), 2);
-        assert!(deps.iter().all(|d| d.name == "requests"));
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "requests");
+        assert!(!deps[0].is_dev);
     }
 
     /// 依存ごとの source と既定の index の両方に当たる依存は、依存ごとの source を先に報告する。
@@ -3688,73 +3037,50 @@ index-url = "https://pypi.internal.example.com/simple/"
         );
     }
 
-    fn keys(path: &[&str]) -> Vec<String> {
-        path.iter().map(|key| key.to_string()).collect()
+    #[test]
+    fn pep508_spans_preserve_markers_metadata_and_include_groups() {
+        let content = r#"project = { dependencies = ["Demo>=1; os_name == \"nt\""], description = 'Demo>=1' }
+dependency-groups = { dev = [{include-group = 'Demo'}, 'Demo>=1; os_name == "nt"'] }
+"#;
+        let deps = parse(content).unwrap();
+        assert_eq!(deps.len(), 1);
+        let updated = PyprojectTomlParser
+            .update_version(content, "demo", "2")
+            .unwrap();
+        assert_eq!(updated, content.replace("Demo>=1;", "Demo>=2;"));
+        assert_eq!(parse(&updated).unwrap().len(), 1);
     }
 
-    /// 代入行 1 行の書き換えを、ファイル全体の走査なしに確かめる。
     #[test]
-    fn test_assignment_edit_selects_the_rewrite_for_each_dependency_form() {
-        let parser = get_parser(Language::Python);
-        let rewrite = PyprojectRewrite::new("requests", "2.31.0", parser.as_ref());
-        let project = keys(&["project"]);
-        let poetry = keys(&["tool", "poetry", "dependencies"]);
-        let edit = |line: &str, section: &[String]| rewrite.assignment(line, 0, line, section);
-
-        // 配列が次の行へ続く宣言の行は、書き換えが無くても PEP 508 の配列として扱う
-        assert_eq!(
-            edit("dependencies = [\n", &project),
-            AssignmentEdit::Pep508Array(None)
-        );
-        assert_eq!(
-            edit("dependencies = [\"requests>=2.28.0\"]\n", &project),
-            AssignmentEdit::Pep508Array(Some("dependencies = [\"requests>=2.31.0\"]\n".into()))
-        );
-        assert_eq!(
-            edit("requests = \"^2.28.0\"\n", &poetry),
-            AssignmentEdit::Line(Some("requests = \"^2.31.0\"\n".into()))
-        );
-        assert_eq!(
-            edit("requests.version = \"^2.28.0\"\n", &poetry),
-            AssignmentEdit::Line(Some("requests.version = \"^2.31.0\"\n".into()))
-        );
-        assert_eq!(
-            edit(
-                "dependencies = { requests = \"^2.28.0\" }\n",
-                &keys(&["tool", "poetry"])
-            ),
-            AssignmentEdit::Line(Some("dependencies = { requests = \"^2.31.0\" }\n".into()))
-        );
-        // 依存でない代入と、代入でない行は書き換えない
-        assert_eq!(
-            edit("name = \"requests\"\n", &project),
-            AssignmentEdit::Line(None)
-        );
-        assert_eq!(
-            edit("# requests = \"^2.28.0\"\n", &poetry),
-            AssignmentEdit::Line(None)
-        );
+    fn python_escaped_and_multiline_strings_update_together() {
+        let content = "[dependency-groups]\r\ndev = [\"D\\u0065mo>=1\"]\r\ntest = [\"\"\"\r\nDemo>=1\"\"\"]\r\n";
+        let deps = parse(content).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert!(deps[0].is_dev);
+        let updated = PyprojectTomlParser
+            .update_version(content, "demo", "2")
+            .unwrap();
+        assert!(updated.contains("\"\"\"\r\nDemo>=2\"\"\""));
+        assert_eq!(updated, content.replace(">=1", ">=2"));
+        assert_eq!(parse(&updated).unwrap()[0].version(), "2");
     }
 
-    /// 改行した inline table の依存は、閉じた行の終わりまでを 1 つの塊として書き換える。
     #[test]
-    fn test_assignment_edit_rewrites_a_multiline_inline_table_as_one_block() {
-        let content = "[tool.poetry.dependencies]\nrequests = { extras = [\n  \"socks\",\n], version = \"^2.20.0\" }\nflask = \"^2.0\"\n";
-        let start = content.find("requests").unwrap();
-        let line_end = start + content[start..].find('\n').unwrap() + 1;
-        let parser = get_parser(Language::Python);
-        let rewrite = PyprojectRewrite::new("requests", "2.31.0", parser.as_ref());
-        assert_eq!(
-            rewrite.assignment(
-                content,
-                start,
-                &content[start..line_end],
-                &keys(&["tool", "poetry", "dependencies"]),
-            ),
-            AssignmentEdit::Block {
-                end: content.find("flask").unwrap(),
-                text: "requests = { extras = [\n  \"socks\",\n], version = \"^2.31.0\" }\n".into(),
-            }
-        );
+    fn poetry_alternative_sources_exclude_the_equivalent_registry_name() {
+        for source in [
+            "path = '../demo'",
+            "git = 'https://example.com/demo.git'",
+            "url = 'https://example.com/demo.whl'",
+        ] {
+            let content = format!(
+                "[project]\ndependencies = ['Demo__pkg>=1']\n[tool.poetry.dependencies]\ndemo-pkg = {{ {source} }}\n"
+            );
+            assert!(parse(&content).unwrap().is_empty());
+            assert!(
+                PyprojectTomlParser
+                    .update_version(&content, "Demo__pkg", "2")
+                    .is_err()
+            );
+        }
     }
 }

@@ -326,7 +326,7 @@ fn mise_package_manager_and_node_dependency_writes_share_recovery() {
             );
         }
         if command.language == Language::Node {
-            // A successful Node command can still rewrite the packageManager pin.
+            // Node のコマンドが成功しても packageManager の固定版が書き換わることがある。
             let contents = fs::read_to_string(&package).unwrap();
             fs::write(&package, contents.replace("npm@2.0.0", "npm@1.0.0")).unwrap();
         }
@@ -378,7 +378,7 @@ fn uv_install_normalizes_transient_cutoff_without_changing_the_resolution() {
             }
             let lock = directory.join("uv.lock");
             fs::write(&lock, "# old lock\n").unwrap();
-            // A member-local lock selects uv, but the workspace owns the real lock.
+            // メンバー内の lock で uv を選ぶが、実際の lock はワークスペースが持つ。
             if workspace {
                 fs::write(selected.join("uv.lock"), "# unrelated member lock\n").unwrap();
             }
@@ -721,7 +721,7 @@ fn line_ending_write_failure_is_reported_and_keeps_the_adopted_bytes() {
         let mut readonly = writable.clone();
         readonly.set_readonly(true);
         fs::set_permissions(&lock, readonly.clone()).unwrap();
-        // Privileged Unix processes can write through read-only permissions.
+        // 特権で動く Unix プロセスは読み取り専用のファイルにも書き込める。
         let protected = fs::OpenOptions::new().write(true).open(&lock).is_err();
         if !audit {
             fs::set_permissions(&lock, writable.clone()).unwrap();
@@ -762,7 +762,7 @@ fn line_ending_write_failure_is_reported_and_keeps_the_adopted_bytes() {
             tx.files[&identity(&lock)].expected.bytes.as_deref(),
             Some(after.as_slice())
         );
-        // Restore permissions so the temporary directory can be removed on Windows.
+        // Windows でも一時ディレクトリを削除できるよう権限を戻す。
         fs::set_permissions(&lock, writable).unwrap();
     }
 }
@@ -835,7 +835,7 @@ fn cargo_install_and_age_audit_preserve_each_files_line_endings() {
         let expected = format!("# installed{newline}version = 4{newline}");
         assert_eq!(fs::read(&lock).unwrap(), expected.as_bytes());
         tx.check_lock(&lock, Some(expected.as_bytes())).unwrap();
-        // The audited Cargo operation may rewrite the lock a second time.
+        // 監査対象の Cargo コマンドが lock をもう一度書き換える場合がある。
         let audited = format!("# audited{other}version = 4{other}");
         fs::write(&lock, &audited).unwrap();
         tx.accept_audit_lock(&lock, expected.as_bytes(), audited.as_bytes())

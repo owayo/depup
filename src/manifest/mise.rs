@@ -28,7 +28,7 @@ pub(crate) fn mise_project_directory(config: &Path) -> &Path {
     config.ancestors().nth(depth).unwrap_or(config)
 }
 
-/// Count declarations even when a selector (such as `latest` or an array) cannot be updated.
+/// latest や配列など、更新対象外の指定も宣言の数に含める。
 pub(super) fn count_mise_tool_declarations(
     content: &str,
     matches_tool: impl Fn(&str) -> bool,
@@ -86,7 +86,7 @@ fn is_python_tool(tool: &str) -> bool {
     matches!(tool.split('[').next(), Some("python" | "core:python"))
 }
 
-/// Intersect constraints from every selected project that inherits this interpreter.
+/// このインタープリターを継承する対象プロジェクトすべての制約を重ねる。
 pub(crate) fn read_mise_requires_python(
     manifest: &Path,
     dep: &Dependency,
@@ -124,7 +124,7 @@ fn inherits_python(member: &Path, project: &Path) -> Result<bool, String> {
     if member == project || !member.starts_with(project) {
         return Ok(false);
     }
-    // An intermediate directory can override Python without being listed in .depup.
+    // .depup に記載のない中間ディレクトリでも Python の宣言を上書きできる。
     for scope in member.ancestors().take_while(|dir| *dir != project) {
         if has_tool_declarations(scope, 1, is_python_tool)? {
             return Ok(false);

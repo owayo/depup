@@ -232,7 +232,7 @@ Updates allowed under these conditions report fixed vulnerabilities, new vulnera
 - [Running the Package Manager](docs/usage.md#running-the-package-manager---install): the command `--install` runs for each package manager, and how far the age filter reaches into transitive dependencies
 - [When a Dependency Is Not Updated](docs/usage.md#when-a-dependency-is-not-updated): the skip reasons that `--verbose` lists
 - [Command-Line Reference](docs/cli-reference.md): all options, the text / JSON / diff output, and the exit codes
-- [Ecosystems and Monorepos](docs/ecosystems.md): workspaces and Tauri projects, and the exact declarations depup reads in each ecosystem
+- [Ecosystems and Monorepos](docs/ecosystems.md): Python dependency groups, npm version ranges, workspaces, Tauri, and supported declarations
 
 ## Configuration
 

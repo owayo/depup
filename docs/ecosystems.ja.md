@@ -73,6 +73,8 @@ depup --submodules --only third_party/example
 
 ### Node.js
 
+npm の `~> 1.2.X` は `~1.2.X` と同じチルダ指定です。更新時も演算子・空白・ワイルドカードの表記を保ちます（例：`~> 2.3.X`）。
+
 `package.json` で更新するのは `dependencies`、`devDependencies`、`peerDependencies`、`optionalDependencies` です。`overrides` などのセクションは変更しません。
 
 プロジェクトの設定で公開の npm レジストリ以外から取ることにしている依存は、対象外にします（`non-public source`）。scope のレジストリ（`.npmrc` / `.yarnrc` の `@scope:registry`、`.yarnrc.yml` の `npmScopes`、`bunfig.toml` の `install.scopes`、`pnpm-workspace.yaml` の `registries`）はその scope のパッケージを、既定のレジストリの差し替え（`registry`、`npmRegistryServer`、`install.registry`）は公開のレジストリを明示した scope 以外のすべてのパッケージを外します。depup は registry.npmjs.org しか問い合わせないため、更新すると同名の公開パッケージの版を書き込むおそれがあります（dependency confusion）。ミラーは私設のレジストリと区別できないので、同じく外します。これらのファイルは、マニフェストのディレクトリからリポジトリのルート（リポジトリの外なら実行のルート）までを読み、ホームディレクトリの設定や環境変数は読みません。読めない設定や、URL に環境変数を使うなど解釈できない設定があれば、影響しうる依存を外します（`source could not be verified`）。npm alias は参照先のパッケージの scope で判定します。
@@ -94,6 +96,8 @@ npm では、更新対象として解析する前に、バージョン文字列�
 Bun のワークスペースでは、ルートの `package.json` にあるトップレベルの `catalog` / `catalogs` と、`workspaces.catalog` / `workspaces.catalogs` を解析・更新します。ワークスペース内パッケージの `"react": "catalog:"` や `"jest": "catalog:testing"` のような参照は `catalog:` のまま残し、共有の catalog 定義側のバージョンだけを更新します。`pnpm-workspace.yaml` で定義する pnpm の catalogs は、まだマニフェストとして解析していません。pnpm の catalogs を参照する `package.json` の `catalog:` は、安全のため対象外にします。
 
 ### Python
+
+同じ `httpx>=0.27` が複数の依存グループにある場合、depup は更新を 1 件と数え、すべての宣言を書き換えます。パッケージ名は大文字小文字を区別せず、連続する `-`・`_`・`.` を同一視します。元の名前の綴りは各宣言に残ります。制約の表記、extras、環境マーカー、Poetry の付帯属性が異なる場合は、その依存の書き込みを拒否します。Poetry の `path`・`git`・`url` 指定がある名前は、別のグループでも PyPI への問い合わせから外します。
 
 PEP 621 / PEP 735 / Poetry に加えて、uv の旧形式 `[tool.uv] dev-dependencies` と PDM の `[tool.pdm.dev-dependencies]` も読み取ります。`[tool.uv.sources]` で PyPI 以外を指す依存（`workspace = true` / `git` / `path` / `url` / `pypi` 以外の `index`）は、ワークスペースのメンバーやカスタムインデックスの依存を PyPI の同名パッケージで上書きしないよう、対象外にします。Poetry の複数行の依存テーブル（`[tool.poetry.dependencies.<name>]` / `[tool.poetry.group.<g>.dependencies.<name>]`）と、TOML の引用符付きキー（`"zope.interface"` / `"ruamel.yaml"`。ドットを含む名前は、TOML では引用符で囲む必要があります）も解析・更新します。
 

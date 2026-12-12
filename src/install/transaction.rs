@@ -381,7 +381,7 @@ impl InstallTransactions {
                         .and_then(|write| write.package_manager_sync.as_ref())
                     && let Some(journal) = &sync.journal
                 {
-                    // Use the original identity so a replaced alias cannot detach the write from recovery.
+                    // 別名のリンクが差し替わっても復元対象を見失わないよう、元のファイルの識別情報を使う。
                     task.claimed.insert(journal.guard.alias.clone());
                     task.files.insert(journal.target.clone());
                     task.package_manager_pins.push(PackageManagerPin {
@@ -734,7 +734,7 @@ impl InstallTransactions {
         self.verify_package_manager_pins();
     }
 
-    /// Install the selected package manager before Node reads or rewrites its lockfile.
+    /// Node の処理が lockfile を読み書きする前に、選択したパッケージマネージャーをインストールする。
     ///
     /// 入れ直した後、そのマネージャーを使う Node のタスクの実行ファイルを mise に解決し直させる。
     /// depup の起動時の PATH には更新前の版が残っていることがある (#237)。

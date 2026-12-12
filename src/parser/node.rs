@@ -98,8 +98,9 @@ static WILDCARD_RE: LazyLock<Regex> = LazyLock::new(|| {
 // `^1.x` / `~1.2.*` のような caret/tilde + x-range。
 // `^1` / `^1.2.3` は先に CARET_RE / TILDE_RE が消費するため、ここに到達するのは
 // ワイルドカード文字 (x/X/*) を含むものだけ。
-static CARET_TILDE_WILDCARD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[\^~]\s*v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2}$").unwrap());
+static CARET_TILDE_WILDCARD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\^|~>?)\s*v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2}$").unwrap()
+});
 static RANGE_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(NODE_VERSION_PATTERN).unwrap());
 // node-semver の hyphen range は両端が裸の version でなければならない
@@ -421,7 +422,10 @@ fn parse_spec(version_str: &str) -> Option<VersionSpec> {
             && (trimmed.contains('x') || trimmed.contains('X') || trimmed.contains('*'))
         {
             // ワイルドカード位置の検査は `^` / `~` を剥がした本体に対して行う
-            let body = trimmed.trim_start_matches(['^', '~']).trim_start();
+            let body = trimmed
+                .strip_prefix("~>")
+                .unwrap_or(&trimmed[1..])
+                .trim_start();
             return build_wildcard_spec(trimmed, body);
         }
 

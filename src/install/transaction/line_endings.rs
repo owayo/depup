@@ -1,8 +1,8 @@
-//! Keep the pre-install newline convention when a manager rewrites a text file.
+//! マネージャーがテキストを再生成したときに、インストール前の改行形式を保つ。
 use super::*;
 
 pub(super) fn preserve(record: &mut FileRecord) -> io::Result<()> {
-    // Known binary manager files and arbitrary mise sidecar metadata are opaque.
+    // 既知のバイナリと mise が付加した任意形式のメタデータはそのまま扱う。
     let path = &record.guards[0].alias;
     if path
         .extension()
@@ -30,8 +30,8 @@ pub(super) fn preserve(record: &mut FileRecord) -> io::Result<()> {
     let Some(bytes) = convert(before, after) else {
         return Ok(());
     };
-    // Only a state already adopted from a manager command or an audit receipt
-    // may be normalized. Never use normalized text for ownership comparisons.
+    // 改行を正規化できるのは、マネージャーの実行結果または監査記録で確認済みの状態だけ。
+    // 所有状態の照合には正規化前の内容を使う。
     for guard in &record.guards {
         guard.check()?;
     }
@@ -81,7 +81,7 @@ fn convert(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
         if byte == b'\n' && crlf {
             converted.push(b'\r');
         }
-        // A trailing newline is neither added nor removed.
+        // 末尾の改行の有無を保つ。
         converted.push(byte);
     }
     (converted != after).then_some(converted)
@@ -135,7 +135,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("Cargo.lock");
         let mut record = record(&path, Some(b"old\n"), b"new\r\n");
-        // Normalizing first would mask this unowned change.
+        // 先に正規化すると、外部からの変更を見落とす。
         fs::write(&path, b"new\n").unwrap();
         assert!(preserve(&mut record).is_err());
         assert_eq!(fs::read(path).unwrap(), b"new\n");

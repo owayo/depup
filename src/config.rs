@@ -9,7 +9,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-/// Tool-specific limits in the project that owns the mise declaration.
+/// mise の宣言を持つプロジェクトで指定した、ツールごとの更新幅。
 pub(crate) fn read_mise_change_limits(
     project: &Path,
 ) -> Result<BTreeMap<String, ChangeLevel>, String> {
