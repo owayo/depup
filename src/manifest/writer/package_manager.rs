@@ -36,6 +36,7 @@ pub(crate) fn mise_package_manager(tool: &str) -> Option<&'static str> {
         "npm" | "aqua:npm/cli" | "npm:npm" => Some("npm"),
         "pnpm" | "aqua:pnpm/pnpm" | "npm:pnpm" => Some("pnpm"),
         "yarn" | "aqua:yarnpkg/berry" | "npm:@yarnpkg/cli-dist" | "npm:yarn" => Some("yarn"),
+        "bun" | "core:bun" => Some("bun"),
         _ => None,
     }
 }
