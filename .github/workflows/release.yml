@@ -61,10 +61,10 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # cargo update を mise.toml の版の Rust で実行する (無いとランナーに最初から入っている Rust で動く)
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           minimum_release_age: 14d
           cache: false
@@ -160,14 +160,14 @@ jobs:
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare-release.outputs.tag }}
           persist-credentials: false
 
       # ビルドのキャッシュ (rust-cache) は使わない。配布物を作るジョブがキャッシュを読むと、キャッシュを
       # 書けるほかのジョブの汚染が配布物に入る。Rust の版と mise.toml の [env] は mise-action が渡す
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           minimum_release_age: 14d
           cache: false
@@ -201,7 +201,7 @@ jobs:
 
       # archive: false で添付のファイルをそのまま上げる (artifact の名前はファイル名になる)。zip を展開させない
       # ため、release のジョブは skip-decompress: true で落とす
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.package.outputs.asset }}
           archive: false
@@ -220,7 +220,7 @@ jobs:
       # 添付を build が上げた形 (tar.gz / zip) のまま集める。download-artifact@v8 は content-type が zip の
       # artifact を展開するので、skip-decompress が無いと Windows の .zip が展開されて <bin>.exe だけが残る。
       # skip-decompress はほかの artifact も zip の塊のまま落とすので、pattern で添付だけに絞る
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release
           pattern: ${{ env.BINARY_NAME }}-*
@@ -262,7 +262,7 @@ jobs:
 
       # タイトルはタグ名だけ。本文は導入の手順で、変更点は generate_release_notes が後ろに足す
       - name: Create the release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           name: ${{ needs.prepare-release.outputs.tag }}
@@ -375,7 +375,7 @@ jobs:
       - name: Create a token for the tap
         id: app-token
         if: steps.app.outputs.enabled == 'true'
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.PRIVATE_KEY }}
@@ -383,7 +383,7 @@ jobs:
           repositories: homebrew-depup
           permission-contents: write
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.app.outputs.enabled == 'true'
         with:
           repository: ${{ github.repository_owner }}/homebrew-depup
@@ -549,7 +549,7 @@ jobs:
       - name: Create a token for the winget fork
         id: sync-token
         if: steps.registration.outputs.registered == 'true'
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.WINGET_SYNC_APP_CLIENT_ID }}
           private-key: ${{ secrets.WINGET_SYNC_APP_PRIVATE_KEY }}
@@ -572,7 +572,7 @@ jobs:
       - name: Submit the manifest to winget-pkgs
         id: submit
         if: steps.registration.outputs.registered == 'true'
-        uses: vedantmgoyal9/winget-releaser@v2
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: ${{ env.WINGET_IDENTIFIER }}
           version: ${{ needs.prepare-release.outputs.version }}
