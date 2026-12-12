@@ -50,6 +50,28 @@ tauri: 2.9.0 → 2.10.1
 
 Both packages are automatically adjusted to the same major.minor version (e.g., 2.10.x). If one side cannot reach the newer major.minor (for example, the `tauri` crate release is still newer than the age cutoff), the other side's update is held at its current version and reported as `held at <MAJOR.MINOR> for Tauri sync`. Other Tauri npm packages such as `@tauri-apps/cli` that are already in the synchronized major.minor are left as they are; depup never moves them below their current version.
 
+## GitHub Actions
+
+Run these commands from the repository root to preview and then pin external actions and reusable workflows in `.github/workflows/*.yml` and `*.yaml`. This mode operates on that directory alone. Ordinary dependency updates leave workflows untouched.
+
+```bash
+depup --github-actions --dry-run --diff
+depup --github-actions
+```
+
+For example, if `v4.4.0` is the newest eligible release of `actions/checkout@v4`, depup writes the following step.
+
+```yaml
+- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+```
+
+Run the same command again to refresh the SHA and comment. depup checks existing pins against numbered tags. If a tag has moved, the version comment can identify the series. It skips unknown pins without a version, conflicting majors, local actions, Docker references, branches and expressions.
+
+- The default stays within the current major. Use `depup --github-actions --max-change major` to allow a new major for this run. A global `max_change = "major"` alone does not enable it. Use `--max-change patch` to stay within the current minor.
+- Use `--only actions/checkout` or `--exclude actions/checkout` to select by repository, including actions in subdirectories.
+- The usual [age settings](configuration.md) apply. For example, `--age 2w` requires both the release and the commit to be at least two weeks old. When a GitHub Release is absent, depup uses the date of an annotated tag pointing to that commit. An undated lightweight tag cannot pass the age check. If no eligible stable version is available, the reference stays unchanged.
+- Set `GITHUB_TOKEN` or `GH_TOKEN` for authenticated GitHub API requests. This mode skips OSV checks and does not run package managers.
+
 ## Git Submodules
 
 Use `--submodules` to update initialized submodules recorded in `.gitmodules`. Give depup the repository root or a directory that contains the submodules you want to update. To select one submodule, pass its repository-relative path to `--only`.

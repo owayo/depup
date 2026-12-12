@@ -51,6 +51,8 @@ osv_risk_tradeoff = true
 
 既存の設定ファイルに `osv_risk_tradeoff` がなくても、脆弱性を修正する更新は、脆弱性が残る場合も条件付きで許可します。件数の数え方と比較基準は「[脆弱性チェック](usage.ja.md#脆弱性チェックosvdev)」を参照してください。
 
+[GitHub Actions](ecosystems.ja.md#github-actions) にもグローバル設定の `patch` 制限が適用されます。メジャー更新を許可するときは、コマンドラインで `--max-change major` を指定してください。ワークフローの参照には公開者による age の例外を適用しません。
+
 ## 確認済みの公開者による age の例外
 
 通常の待機期間を維持し、指定した GitHub アカウントだけを例外にするには、グローバル設定に次のように書きます。

@@ -1,4 +1,4 @@
-//! Swift Package Manager 用 GitHub Tags API アダプタ
+//! Swift Package Manager と GitHub Actions 用 GitHub Tags API アダプタ
 //!
 //! GitHub Tags API からパッケージバージョン情報を取得する。
 //! API エンドポイント: https://api.github.com/repos/{owner}/{repo}/tags
@@ -217,6 +217,7 @@ struct GitHubObject {
 #[derive(Debug, Deserialize)]
 struct GitHubTagObject {
     tagger: Option<GitHubTagger>,
+    object: Option<GitHubObject>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -253,6 +254,197 @@ impl GitHubTagsAdapter {
             token,
             api_url: GITHUB_API_URL.to_string(),
             source_tags: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Swift と Actions は一覧取得とページ上限を共有する。タグの解釈は呼び出し側に任せる。
+    async fn list_tags<T: DeserializeOwned>(&self, package: &str) -> Result<Vec<T>, RegistryError> {
+        self.validate_package_name(package)?;
+        let mut all = Vec::new();
+        let mut url = self.build_url(package);
+
+        // 次ページが残ったままページ上限に達したか (取りこぼしの通知用)
+        let mut truncated = false;
+
+        // `Link` ヘッダの rel="next" を辿って全ページ取得する
+        // (per_page=100 の 1 ページのみだと 100 タグ超のリポジトリで最新タグを取り逃す)。
+        // 安全弁として最大 MAX_TAG_PAGES ページ (= 1000 タグ) まで。
+        for page in 0..MAX_TAG_PAGES {
+            let response = self.send(&url, package).await?;
+            if let Some(error) = map_status_error(response.status(), package, self.registry_name())
+            {
+                return Err(error);
+            }
+
+            // 次ページ URL は body の消費前にヘッダから取り出しておく
+            let next_url = response
+                .headers()
+                .get("link")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_next_link);
+
+            let tags: Vec<T> =
+                response
+                    .json()
+                    .await
+                    .map_err(|e| RegistryError::InvalidResponse {
+                        package: package.to_string(),
+                        registry: self.registry_name().to_string(),
+                        message: format!("failed to parse JSON: {}", e),
+                    })?;
+
+            all.extend(tags);
+
+            truncated = is_page_limit_truncated(page, next_url.is_some());
+            match next_url {
+                Some(next) if next.starts_with(&format!("{}/", self.api_url)) => url = next,
+                Some(_) => {
+                    return Err(
+                        self.invalid_response(package, "unexpected GitHub pagination URL".into())
+                    );
+                }
+                None => break,
+            }
+        }
+
+        // ページ上限で打ち切った場合は取りこぼしを通知する (無言の切り捨てを避ける)
+        if truncated {
+            eprintln!("{}", page_limit_warning(package));
+        }
+        Ok(all)
+    }
+
+    async fn annotated_date(
+        &self,
+        package: &str,
+        tag: &str,
+        expected_commit: Option<&str>,
+    ) -> Result<Option<DateTime<Utc>>, RegistryError> {
+        let Some(reference) = self
+            .get_json::<GitHubReference>(
+                &self.repo_url(package, &format!("git/ref/tags/{tag}")),
+                package,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if reference.object.kind != "tag" {
+            return Ok(None);
+        }
+        if reference.object.sha.is_empty()
+            || !reference.object.sha.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(self.invalid_response(
+                package,
+                format!("unexpected tag object {:?}", reference.object.sha),
+            ));
+        }
+        let object: Option<GitHubTagObject> = self
+            .get_json(
+                &self.repo_url(package, &format!("git/tags/{}", reference.object.sha)),
+                package,
+            )
+            .await?;
+        if let Some(expected) = expected_commit
+            && !object
+                .as_ref()
+                .and_then(|tag| tag.object.as_ref())
+                .is_some_and(|target| target.kind == "commit" && target.sha == expected)
+        {
+            return Ok(None);
+        }
+        object
+            .and_then(|object| object.tagger)
+            .map(|tagger| self.parse_date(package, &tagger.date))
+            .transpose()
+    }
+
+    /// Actions はタグオブジェクトの ID ではなく、タグ一覧の commit.sha に固定する。
+    pub(crate) async fn action_tags(
+        &self,
+        package: &str,
+    ) -> Result<Vec<(String, String)>, RegistryError> {
+        #[derive(Deserialize)]
+        struct Tag {
+            name: String,
+            commit: Commit,
+        }
+        #[derive(Deserialize)]
+        struct Commit {
+            sha: String,
+        }
+        self.list_tags::<Tag>(package)
+            .await?
+            .into_iter()
+            .map(|tag| {
+                let sha = tag.commit.sha;
+                if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(self.invalid_response(package, "expected a full commit SHA".into()));
+                }
+                Ok((tag.name, sha))
+            })
+            .collect()
+    }
+
+    /// 公開後にタグが移動した場合、古い公開日だけでは新しいコミットが通ってしまう。
+    pub(crate) async fn action_eligible(
+        &self,
+        package: &str,
+        tag: &str,
+        sha: &str,
+        cutoff: Option<DateTime<Utc>>,
+    ) -> Result<bool, RegistryError> {
+        #[derive(Deserialize)]
+        struct Release {
+            draft: bool,
+            prerelease: bool,
+            published_at: Option<DateTime<Utc>>,
+        }
+        #[derive(Deserialize)]
+        struct Commit {
+            sha: String,
+            committer: GitHubTagger,
+        }
+
+        let release = self
+            .get_json::<Release>(
+                &self.repo_url(package, &format!("releases/tags/{tag}")),
+                package,
+            )
+            .await?;
+        if release.as_ref().is_some_and(|r| r.draft || r.prerelease) {
+            return Ok(false);
+        }
+        let Some(cutoff) = cutoff else {
+            return Ok(true);
+        };
+        let published = match release {
+            Some(release) => release.published_at,
+            None => self.annotated_date(package, tag, Some(sha)).await?,
+        };
+        if !published.is_some_and(|date| date <= cutoff) {
+            return Ok(false);
+        }
+        let commit = self
+            .get_json::<Commit>(
+                &self.repo_url(package, &format!("git/commits/{sha}")),
+                package,
+            )
+            .await?
+            .ok_or_else(|| self.invalid_response(package, "missing tag commit".into()))?;
+        if commit.sha != sha {
+            return Err(self.invalid_response(package, "unexpected tag commit".into()));
+        }
+        Ok(self.parse_date(package, &commit.committer.date)? <= cutoff)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(api_url: String) -> Self {
+        Self {
+            api_url,
+            token: None,
+            ..Self::new(HttpClient::new().unwrap())
         }
     }
 
@@ -425,60 +617,14 @@ impl RegistryAdapter for GitHubTagsAdapter {
     }
 
     async fn fetch_versions(&self, package: &str) -> Result<Vec<VersionInfo>, RegistryError> {
-        self.validate_package_name(package)?;
-
         let mut versions = Vec::new();
-        // 正規化後のバージョン → SPM が使うタグ (`1.2` と `1.2.0` の同居に備える)
-        let mut tags_by_version: HashMap<String, SourceTag> = HashMap::new();
-        let mut url = self.build_url(package);
-
-        // 次ページが残ったままページ上限に達したか (取りこぼしの通知用)
-        let mut truncated = false;
-
-        // `Link` ヘッダの rel="next" を辿って全ページ取得する
-        // (per_page=100 の 1 ページのみだと 100 タグ超のリポジトリで最新タグを取り逃す)。
-        // 安全弁として最大 MAX_TAG_PAGES ページ (= 1000 タグ) まで。
-        for page in 0..MAX_TAG_PAGES {
-            let response = self.send(&url, package).await?;
-            if let Some(error) = map_status_error(response.status(), package, self.registry_name())
-            {
-                return Err(error);
-            }
-
-            // 次ページ URL は body の消費前にヘッダから取り出しておく
-            let next_url = response
-                .headers()
-                .get("link")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_next_link);
-
-            let tags: Vec<GitHubTag> =
-                response
-                    .json()
-                    .await
-                    .map_err(|e| RegistryError::InvalidResponse {
-                        package: package.to_string(),
-                        registry: self.registry_name().to_string(),
-                        message: format!("failed to parse JSON: {}", e),
-                    })?;
-
-            collect_tag_versions(
-                tags.into_iter().map(|tag| tag.name),
-                &mut tags_by_version,
-                &mut versions,
-            );
-
-            truncated = is_page_limit_truncated(page, next_url.is_some());
-            match next_url {
-                Some(next) => url = next,
-                None => break,
-            }
-        }
-
-        // ページ上限で打ち切った場合は取りこぼしを通知する (無言の切り捨てを避ける)
-        if truncated {
-            eprintln!("{}", page_limit_warning(package));
-        }
+        let mut tags_by_version = HashMap::new();
+        let tags = self.list_tags::<GitHubTag>(package).await?;
+        collect_tag_versions(
+            tags.into_iter().map(|tag| tag.name),
+            &mut tags_by_version,
+            &mut versions,
+        );
 
         // バージョンでソート
         versions.sort();
@@ -534,36 +680,7 @@ impl RegistryAdapter for GitHubTagsAdapter {
         if let Some(published_at) = release.and_then(|release| release.published_at) {
             return self.parse_date(package, &published_at).map(Some);
         }
-        let Some(reference) = self
-            .get_json::<GitHubReference>(
-                &self.repo_url(package, &format!("git/ref/tags/{tag}")),
-                package,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        if reference.object.kind != "tag" {
-            return Ok(None);
-        }
-        if reference.object.sha.is_empty()
-            || !reference.object.sha.chars().all(|c| c.is_ascii_hexdigit())
-        {
-            return Err(self.invalid_response(
-                package,
-                format!("unexpected tag object {:?}", reference.object.sha),
-            ));
-        }
-        let object: Option<GitHubTagObject> = self
-            .get_json(
-                &self.repo_url(package, &format!("git/tags/{}", reference.object.sha)),
-                package,
-            )
-            .await?;
-        object
-            .and_then(|object| object.tagger)
-            .map(|tagger| self.parse_date(package, &tagger.date))
-            .transpose()
+        self.annotated_date(package, &tag, None).await
     }
 }
 
@@ -866,9 +983,7 @@ mod tests {
     }
 
     fn local_adapter(api_url: String) -> GitHubTagsAdapter {
-        let mut adapter = GitHubTagsAdapter::new(HttpClient::new().unwrap());
-        adapter.api_url = api_url;
-        adapter
+        GitHubTagsAdapter::for_test(api_url)
     }
 
     const JSON: &str = "200 OK\r\nContent-Type: application/json\r\n";

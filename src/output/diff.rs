@@ -144,6 +144,37 @@ impl OutputFormatter for DiffFormatter {
             writeln!(writer, "{prefix}# Warning: {warning}")?;
         }
 
+        for workflow in result.summary.github_actions.iter().flatten() {
+            use crate::domain::ReferenceOutcome;
+            let path = crate::user_path::display(&workflow.path);
+            let mut header = false;
+            for action in &workflow.actions {
+                let line = action.line;
+                let name = &action.action;
+                match &action.outcome {
+                    ReferenceOutcome::Updated {
+                        from,
+                        to,
+                        reference,
+                    } => {
+                        if !header {
+                            writeln!(writer, "{prefix}--- a/{path}")?;
+                            writeln!(writer, "{prefix}+++ b/{path}")?;
+                            header = true;
+                        }
+                        writeln!(writer, "@@ -{line} +{line} @@")?;
+                        writeln!(writer, "-uses: {name}@{from}")?;
+                        writeln!(writer, "+uses: {name}@{to} # {reference}")?;
+                    }
+                    ReferenceOutcome::Skipped { reason } => {
+                        writeln!(writer, "{prefix}# {path}:{line} {name} skipped: {reason}")?
+                    }
+                    ReferenceOutcome::Failed { error } => {
+                        writeln!(writer, "{prefix}# {path}:{line} {name} failed: {error}")?
+                    }
+                }
+            }
+        }
         for module in result.summary.submodules.iter().flatten() {
             let path = &module.path;
             match &module.outcome {
@@ -171,7 +202,7 @@ impl OutputFormatter for DiffFormatter {
             }
         }
 
-        if result.summary.submodules.is_some() {
+        if result.summary.reference_label().is_some() {
             for error in &result.errors {
                 writeln!(writer, "{prefix}# {error}")?;
             }
@@ -201,11 +232,11 @@ impl OutputFormatter for DiffFormatter {
         let updates = summary.total_updates();
         let skips = summary.total_skips();
 
-        if summary.submodules.is_some() {
+        if let Some(label) = summary.reference_label() {
             let failed = summary.total_failed();
             return writeln!(
                 writer,
-                "{prefix}# Git submodules: {updates} updated, {failed} failed, {skips} skipped"
+                "{prefix}# {label}: {updates} updated, {failed} failed, {skips} skipped"
             );
         }
 

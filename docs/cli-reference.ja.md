@@ -27,6 +27,7 @@ depup [OPTIONS] [PATH]
 | `--java` | | Java の依存関係のみ更新 |
 | `--swift` | | Swift の依存関係のみ更新 |
 | `--mise` | | mise（mise.toml / .tool-versions）のツールバージョンのみ更新 |
+| `--github-actions` | | [GitHub Actions](ecosystems.ja.md#github-actions) の `uses` のみを SHA に固定・更新。`--only` と `--exclude` には `owner/repo` を指定。言語フィルター・`--submodules`・`--install` とは併用不可 |
 | `--submodules` | | [Git サブモジュール](ecosystems.ja.md#git-サブモジュール)のみ更新。`--only` と `--exclude` にはリポジトリルートからの相対パスを指定。言語フィルター・`--install` とは併用不可 |
 | `--submodule-tags` | | `--submodules` と併用し、サブモジュールごとにリモートの版番号が最大のタグを選択。該当するタグがなければスキップ |
 | `--exclude <PKG>` | | 指定したパッケージを除外（複数指定可） |
@@ -37,7 +38,7 @@ depup [OPTIONS] [PATH]
 | `--osv` | | OSV.dev で照会し、既知の脆弱性がない版を優先。既存の脆弱性を修正できる更新は、脆弱性が残る場合も条件付きで許可（デフォルトで有効） |
 | `--no-osv` | | この実行に限り OSV の脆弱性チェックを無効化（グローバル設定とデフォルトを上書き） |
 | `--no-osv-risk-tradeoff` | | この実行では、既存の脆弱性を修正できる場合でも、既知の脆弱性が残る候補をすべて除外 |
-| `--max-change <LEVEL>` | | 許容する更新の上限。`patch`（patch のみ）/ `minor`（patch と minor）/ `major`（すべて許可、デフォルト） |
+| `--max-change <LEVEL>` | | 更新幅の上限を `patch`、`minor`、`major` から選択。既定は `major`。`--github-actions` では `major` を明示した場合のみメジャー更新を許可 |
 | `--json` | | JSON 形式で出力 |
 | `--diff` | | 変更内容を diff 形式で表示 |
 | `--install` | | 更新後にパッケージマネージャーの install を実行 |
@@ -46,6 +47,8 @@ depup [OPTIONS] [PATH]
 | `--help` | `-h` | ヘルプを表示 |
 
 `--only` と `--exclude` の両方を指定した場合は、`--only` が優先されます。`--only` で明示したパッケージは、同じ名前を `--exclude` に指定していても更新対象に残ります。
+
+`--github-actions --json` の `github_actions` にはファイルごとに `path` と `actions` が入ります。各参照には `line`、`action`、`status` が付きます。更新時は元の参照 `from`、コミット SHA `to`、タグ `reference`、スキップ時は `reason`、失敗時は `error` を出力します。ファイルの読み書きや API のエラーがあれば終了コードは `2` です。
 
 サブモジュールモードの `--json` は `submodules` に結果を出力します。各項目には `path` と `status` が入ります。更新には完全なコミット ID の `from` と `to`、および Git の `reference` が付きます。スキップには `reason`、失敗には `error` が入り、失敗があれば終了コードは `2` です。事前確認であるかどうかは `dry_run` で判別できます。
 

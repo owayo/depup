@@ -20,6 +20,7 @@ use crate::global_config::GlobalConfig;
 
 mod age;
 mod cargo_requirements;
+mod github_actions;
 mod node_preflight;
 mod osv_policy;
 pub(crate) mod osv_report;
@@ -770,6 +771,16 @@ impl Orchestrator {
     pub async fn run_with_progress(&self, show_progress: bool) -> OrchestratorResult {
         if self.args.submodules {
             return crate::submodules::run(&self.args).await;
+        }
+        if self.args.github_actions {
+            let (filter, notices) = self.build_filter_for(&self.args.path);
+            if !self.args.quiet {
+                for notice in notices {
+                    eprintln!("{notice}");
+                }
+            }
+            let github = GitHubTagsAdapter::new(self.client.clone());
+            return github_actions::run(&self.args, &filter, self.evaluated_at, &github).await;
         }
 
         let mut progress = Progress::new(show_progress);

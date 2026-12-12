@@ -27,6 +27,7 @@ depup [OPTIONS] [PATH]
 | `--java` | | Update only Java dependencies |
 | `--swift` | | Update only Swift dependencies |
 | `--mise` | | Update only mise tool versions (mise.toml / .tool-versions) |
+| `--github-actions` | | Pin or update only [GitHub Actions](ecosystems.md#github-actions) `uses` references. Pass `owner/repo` to `--only` and `--exclude`. Incompatible with language flags, `--submodules` and `--install`. |
 | `--submodules` | | Update only [Git submodules](ecosystems.md#git-submodules). Use repository-relative paths with `--only` and `--exclude`. Incompatible with language flags and `--install`. |
 | `--submodule-tags` | | With `--submodules`, select the highest numbered remote tag for each submodule. Skip submodules with no matching tag. |
 | `--exclude <PKG>` | | Exclude specific packages (repeatable) |
@@ -37,7 +38,7 @@ depup [OPTIONS] [PATH]
 | `--osv` | | Check OSV.dev and prefer versions without known vulnerabilities; allow updates that fix existing vulnerabilities under severity and count limits by default |
 | `--no-osv` | | Disable OSV vulnerability check for this run (overrides global config and default) |
 | `--no-osv-risk-tradeoff` | | Reject every candidate with known vulnerabilities for this run, even if it fixes existing vulnerabilities |
-| `--max-change <LEVEL>` | | Limit allowed bumps: `patch` (patch only), `minor` (patch + minor), `major` (default — all) |
+| `--max-change <LEVEL>` | | Limit updates to `patch`, `minor` or `major`. The default allows major updates except in `--github-actions` mode, where they require an explicit `--max-change major`. |
 | `--json` | | Output results in JSON format |
 | `--diff` | | Show changes in diff format |
 | `--install` | | Run package manager install after update |
@@ -46,6 +47,8 @@ depup [OPTIONS] [PATH]
 | `--help` | `-h` | Show help |
 
 When `--only` is present, it takes precedence over `--exclude`. This lets an explicit allow-list entry remain updatable even if the same package also appears in a broader exclude list.
+
+With `--github-actions --json`, `github_actions` lists each workflow `path` and its `actions`. Each entry includes `line`, `action` and `status`. Updates include the previous ref (`from`), full commit SHA (`to`) and tag (`reference`). Skips include `reason` and failures include `error`. File and API errors produce exit code `2`.
 
 In submodule mode, `--json` reports results in `submodules`. Each entry has a `path` and a `status`. Updates include full `from` and `to` commit IDs and the Git `reference`. Skips include a `reason`, and failures include an `error` and produce exit code `2`. The `dry_run` field indicates whether reported updates were previews.
 

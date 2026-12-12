@@ -52,6 +52,8 @@ A key that is missing from the file falls back to the built-in default (`age = "
 
 Updates that fix existing vulnerabilities may still be allowed under severity and count limits, even when an existing configuration file has no `osv_risk_tradeoff` key. See [Vulnerability Check](usage.md#vulnerability-check-osvdev) for the counting rules and baseline requirements.
 
+[GitHub Actions](ecosystems.md#github-actions) honors a global `patch` limit. To allow a new major, pass `--max-change major` on the command line. Publisher exemptions do not apply to workflow references.
+
 ## Age Exemptions by Verified Publisher
 
 Keep the normal waiting period and exempt selected GitHub identities in your global configuration:

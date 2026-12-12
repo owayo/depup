@@ -25,7 +25,7 @@ Unless a dependency is pinned, depup looks up its published versions, picks the 
 - Versions without known vulnerabilities are preferred; updates that fix existing vulnerabilities may still be allowed under severity and count limits by default ([Vulnerability Check](#vulnerability-check-osvdev)).
 - Prereleases are not proposed while the current version is stable ([Candidate Ordering and Prereleases](#candidate-ordering-and-prereleases)).
 - Ranges keep their shape and upper bound; only the lower bound moves ([Upper and Lower Bounds of Ranges](#upper-and-lower-bounds-of-ranges)).
-- Major bumps are allowed unless `--max-change` caps them ([Limiting Bumps](#limiting-bumps---max-change)).
+- Package updates allow major bumps unless [`--max-change`](#limiting-bumps---max-change) caps them. [GitHub Actions](ecosystems.md#github-actions) stays within the current major unless you run `depup --github-actions --max-change major`.
 
 This guide uses two terms for a dependency that depup leaves unchanged:
 

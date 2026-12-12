@@ -28,6 +28,7 @@ colored = "3.1.1"
 futures = "0.3.34"
 dirs = "7.0.0"
 which = "8.0.7"
+saphyr-parser = "0.4.1"
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

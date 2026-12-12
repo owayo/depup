@@ -80,6 +80,48 @@ require (
     temp_dir
 }
 
+#[test]
+fn github_actions_is_opt_in_and_only_checks_root_workflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let workflows = dir.path().join(".github/workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    let path = workflows.join("broken.yaml");
+    fs::write(&path, "jobs: [").unwrap();
+    fs::write(dir.path().join("package.json"), "{}").unwrap();
+    let execute = |args: &[&str]| {
+        Command::new(get_binary_path())
+            .current_dir(dir.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ordinary = execute(&[]);
+    assert!(ordinary.status.success(), "{ordinary:?}");
+    let json: serde_json::Value = serde_json::from_slice(&ordinary.stdout).unwrap();
+    assert!(json.get("github_actions").is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "jobs: [");
+
+    let actions = execute(&["--github-actions"]);
+    assert_eq!(actions.status.code(), Some(2));
+    let json: serde_json::Value = serde_json::from_slice(&actions.stdout).unwrap();
+    assert_eq!(json["manifests"], serde_json::json!([]));
+    assert!(json["errors"][0].as_str().unwrap().contains("broken.yaml"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "jobs: [");
+
+    fs::write(
+        &path,
+        "jobs:\n  call:\n    uses: o/r/.github/workflows/foo.yml@v1\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("package.json"), "{").unwrap();
+    fs::write(workflows.join("ignored.txt"), "jobs: [").unwrap();
+    let filtered = execute(&["--github-actions", "--only", "other/repo"]);
+    assert!(filtered.status.success(), "{filtered:?}");
+    let json: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(json["github_actions"][0]["actions"], serde_json::json!([]));
+}
+
 mod dry_run_tests {
     use super::*;
 

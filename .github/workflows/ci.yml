@@ -29,7 +29,7 @@ jobs:
         # レシピの POSIX シェル前提 ($$(...)、[ -n ... ] など) の解釈に癖がある。Windows のテストは build で回す
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -37,14 +37,14 @@ jobs:
       # 確かめて入れる。cache は切る。mise-action のキャッシュは mise の導入済みの印だけを戻し、rustup が持つ
       # ツールチェーンと components (clippy / rustfmt) を戻さないため、復元した回だけ
       # 'cargo-clippy' is not installed で落ちる (jdx/mise-action#215)
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           minimum_release_age: 14d
           cache: false
 
       # target/ と Cargo の依存をキャッシュする (鍵に rustc の版が入る)。~/.cargo/bin は戻さない。
       # 導入済みの rustup を上書きすると macOS のコード署名キャッシュが不整合になり、SIGKILL されることがある
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
 
@@ -82,19 +82,19 @@ jobs:
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # ビルドに効く環境変数 (MACOSX_DEPLOYMENT_TARGET など) は mise.toml の [env] に置く。mise-action が
       # 後続のステップへ渡すので、ci.yml と release.yml と手元の make で同じ値になる
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           minimum_release_age: 14d
           cache: false
 
       # quality と同じく、mise が使う rustup をキャッシュから上書きしない
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           key: ${{ matrix.target }}
