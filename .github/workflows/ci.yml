@@ -37,7 +37,7 @@ jobs:
       # 確かめて入れる。cache は切る。mise-action のキャッシュは mise の導入済みの印だけを戻し、rustup が持つ
       # ツールチェーンと components (clippy / rustfmt) を戻さないため、復元した回だけ
       # 'cargo-clippy' is not installed で落ちる (jdx/mise-action#215)
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@v5
         with:
           minimum_release_age: 14d
           cache: false
@@ -88,7 +88,7 @@ jobs:
 
       # ビルドに効く環境変数 (MACOSX_DEPLOYMENT_TARGET など) は mise.toml の [env] に置く。mise-action が
       # 後続のステップへ渡すので、ci.yml と release.yml と手元の make で同じ値になる
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@v5
         with:
           minimum_release_age: 14d
           cache: false

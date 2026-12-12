@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # cargo update を mise.toml の版の Rust で実行する (無いとランナーに最初から入っている Rust で動く)
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@v5
         with:
           minimum_release_age: 14d
           cache: false
@@ -167,7 +167,7 @@ jobs:
 
       # ビルドのキャッシュ (rust-cache) は使わない。配布物を作るジョブがキャッシュを読むと、キャッシュを
       # 書けるほかのジョブの汚染が配布物に入る。Rust の版と mise.toml の [env] は mise-action が渡す
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@v5
         with:
           minimum_release_age: 14d
           cache: false
