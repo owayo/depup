@@ -231,7 +231,7 @@ impl OrchestratorResult {
                 .manifests
                 .iter()
                 .find(|manifest| manifest.path == write.path)?;
-            // A failed install marks the source update as cancelled, so the sync cannot be reported as applied.
+            // install 失敗時は元の更新が取り消されるため、同期も適用済みとして報告しない。
             source
                 .results
                 .get(sync.source_index)?
@@ -255,7 +255,7 @@ pub enum OrchestratorError {
     RegistryError { package: String, message: String },
     /// マニフェストの書き込みに失敗
     WriteError { path: String, message: String },
-    /// The mise tool was updated without changing its paired packageManager field.
+    /// mise のツールは更新したが、対応する packageManager フィールドは更新していない。
     PackageManagerSyncWarning { path: PathBuf, reason: String },
     /// pnpm の最終的な解決結果が、表示した更新先へ到達しなかった。
     InstallResolutionError { directory: PathBuf, message: String },

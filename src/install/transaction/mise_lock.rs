@@ -168,8 +168,8 @@ fn identity_fields(entry: &Entry) -> toml::Value {
     let mut value = entry.resolution.as_table().unwrap().clone();
     value.remove("version");
     value.remove("specifiers");
-    // mise can discover an unsupported target during install, even for an
-    // unchanged version. Keep it in the snapshot checked after lock repair.
+    // 版を据え置いても、mise がインストール時に未対応のターゲットを検出することがある。
+    // lock 修復後の検証用スナップショットにもこのターゲットを残す。
     value.remove("unsupported_platforms");
     if value
         .get("options")

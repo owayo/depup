@@ -379,3 +379,16 @@ Cargo の `= 1.*`、`^  1.x`、`~ 1.2.X` は `semver::VersionReq` が受理す�
 Cargo が拒否するタブ・全角空白・wildcard の後の数値も、過剰に受理しないことを確かめる。
 
 Node の上記の取りこぼしと各言語の意図的なスキップは、今回の変更でも維持する。
+
+## 2026-12-12 の仕様監査
+
+| 言語 | 確認した指定と境界 |
+|---|---|
+| [Node](https://github.com/npm/node-semver) | exact、部分版、caret、tilde、x-range、比較、hyphen、alias。今回、`~> 1.2.X` の読み取り・書き戻し・再実行を追加。比較演算子付きの単独 x-range（例：`>1.x`）と、ワイルドカードの後に無視される数値がある `1.x.3` は自動更新の対象外。 |
+| [Python](https://packaging.python.org/en/latest/specifications/dependency-groups/) | exact、compatible、除外、prefix matching、epoch、pre/post/dev。複数グループに書いた同一指定を一括更新し、制約・extras・marker・Poetry の付帯属性が違えば拒否する。 |
+| [Cargo](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html) | caret、tilde、exact、wildcard、複合要件を扱う。別レジストリや path の依存は公開レジストリの候補から外す。 |
+| [Go](https://go.dev/ref/mod) | require は単一版で、pseudo-version、`+incompatible`、exclude・retract を考慮する。 |
+| [Ruby](https://guides.rubygems.org/patterns/) | exact、`~>`、比較と複合要件を扱う。`!=` を含む条件は自動で書き換えない。 |
+| [Composer](https://getcomposer.org/doc/articles/versions.md) | exact、caret、tilde、wildcard、比較、hyphen、stability flag に対応。OR・除外・inline alias は自動書き換えの対象外。 |
+| [Gradle](https://docs.gradle.org/current/userguide/dependency_versions.html) | exact、動的プレフィックス、Maven range、strict/prefer/reject、catalog を解析。latest・SNAPSHOT は浮動参照として保持する。 |
+| [Swift](https://docs.swift.org/package-manager/PackageDescription/PackageDescription.html) | GitHub URL の from、exact、upToNextMajor/Minor、開・閉範囲を扱う。branch・revision・path・registry の id は対象外。 |

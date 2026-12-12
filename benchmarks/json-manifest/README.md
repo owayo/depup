@@ -45,7 +45,7 @@ after  f322c96fd27618a58281cee09e43346335a9bd84f424b6cdce4125e751a76552
 - AST structure and calls were inspected across the codebase, including install transaction setup, OSV judgment, shared registry fetching, path validation, and checked file replacement. `astro-sight context`, `impact`, and `review --git` reported no unresolved callers, public API changes, or newly dead symbols.
 - The temporary collection and string ownership in the JSON walker were chosen because the baseline showed over 1,000 allocations per large update. The longer install transaction and OSV functions coordinate recovery/security decisions; splitting them without a specific improvement would broaden this change's risk. Public `enforce_lock_age_rust` remains available even though there is no internal caller.
 - No reproducible product bug was found. Open GitHub issues were empty at the initial collection and subsequent check. No issue or PR was needed for this maintenance change.
-- The documentation-link script `/Users/owa/GitHub/mac-shell/shell/link_agent.md.sh` is absent on Windows, and no equivalent was found in the local Windows scripts. It was not run. `CLAUDE.md` is a regular file in this checkout; it was preserved rather than replaced or edited.
+- The documentation-link script `link_agent.md.sh` is absent on Windows, and no equivalent was found in the local Windows scripts. It was not run. `CLAUDE.md` is a regular file in this checkout; it was preserved rather than replaced or edited.
 
 ## Node and Bun section lookup on 2026-11-28
 

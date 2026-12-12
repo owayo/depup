@@ -2,7 +2,7 @@ use super::*;
 use crate::domain::SkipReason;
 use std::process::Command;
 
-/// An excluded branch must not pull in its new requirement and cancel mature updates.
+/// 除外したブランチが新しい依存要件を持ち込んで待機期間を満たす更新を取り消さないこと。
 #[tokio::test]
 async fn excluded_git_dependency_keeps_its_commit_and_age_eligible_updates() {
     for excluded in ["gitdep", "alias"] {
@@ -49,7 +49,7 @@ async fn excluded_git_dependency_keeps_its_commit_and_age_eligible_updates() {
         );
         let project = TestProject::new(&registry, &manifest);
         let cargo = |argv: &[&str]| {
-            // All sources are local; online mode allows Cargo to fetch file:// Git commits.
+            // すべての取得元はローカルに置き、オンラインモードで file:// の Git コミットを取得する。
             let output = Command::new(TestProject::cargo_program())
                 .args(argv)
                 .current_dir(project.path())
@@ -101,7 +101,7 @@ async fn excluded_git_dependency_keeps_its_commit_and_age_eligible_updates() {
         let mut args = args(project.path());
         args.exclude = vec![excluded.into()];
         let orchestrator = Orchestrator::new(args.clone()).unwrap();
-        // Use the same only=false input as the CLI's --exclude-only path.
+        // CLI で --exclude だけを指定した場合と同じ only=false を渡す。
         let plan = InstallPlan::new_scoped(&orchestrator, &result, &None, project.path(), false);
         let mut checks = Fixed::node(
             NodeBaseline::Known(BTreeSet::new()),

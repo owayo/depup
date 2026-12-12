@@ -968,8 +968,8 @@ async fn only_an_initial_lock_can_add_a_git_dependency_at_its_full_revision() {
                     .arg("update")
                     .current_dir(&command.directory)
                     .envs(project.cargo_envs())
-                    // The registry and the Git repository are both local. Cargo needs online mode
-                    // to fetch an uncached file:// Git source.
+                    // レジストリと Git リポジトリはどちらもローカルに置く。
+                    // 未取得の file:// の Git ソースを読むために Cargo のオンラインモードを使う。
                     .env("CARGO_NET_OFFLINE", "false")
                     .output()
                     .unwrap();

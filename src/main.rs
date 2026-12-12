@@ -61,7 +61,7 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     // age はプロジェクト設定 (pnpm/bun の minimumReleaseAge) と統合判定するため
     // orchestrator 側の build_filter で最終解決する。main では生の CLI 値を保持。
     args.osv = resolve_osv(args.osv, args.no_osv, global_config.as_ref());
-    // Preserve the explicit CLI option for project-specific mise limits.
+    // プロジェクトごとの mise の更新幅に適用するため、CLI の明示指定を保持する。
     let orchestrator_args = args.clone();
     args.max_change = resolve_max_change(args.max_change, global_config.as_ref());
     args.validate_refresh_lock().map_err(anyhow::Error::msg)?;

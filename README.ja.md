@@ -232,7 +232,7 @@ depup は、固定されていない依存について公開済みのバージ�
 - [パッケージマネージャーの実行](docs/usage.ja.md#パッケージマネージャーの実行--install): `--install` がパッケージマネージャーごとに実行するコマンドと、推移的依存に age フィルターがどこまで効くか
 - [更新されないとき](docs/usage.ja.md#更新されないとき): `--verbose` で表示されるスキップの理由
 - [コマンドラインリファレンス](docs/cli-reference.ja.md): すべてのオプション、テキスト・JSON・diff の出力、終了コード
-- [エコシステムとモノレポ](docs/ecosystems.ja.md): ワークスペースと Tauri プロジェクトの扱い、エコシステムごとに depup が読み取る宣言
+- [エコシステムとモノレポ](docs/ecosystems.ja.md): Python の依存グループ、npm のバージョン範囲、ワークスペース、Tauri の対応範囲
 
 ## 設定
 

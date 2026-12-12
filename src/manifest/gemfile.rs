@@ -9,10 +9,7 @@
 
 use crate::domain::{Dependency, Language, VersionSpec, VersionSpecKind};
 use crate::error::ManifestError;
-use crate::manifest::{
-    ManifestParser,
-    line_utils::{HashCommentMode, split_line_ending, strip_hash_line_comment},
-};
+use crate::manifest::{ManifestParser, line_utils::split_line_ending};
 use crate::parser::get_parser;
 use regex::Regex;
 use std::collections::HashMap;
@@ -356,8 +353,23 @@ fn versionless_insertion_point<'a>(line: &'a str, name: &str) -> Option<Versionl
 /// クォート外の `#` 以降 (行コメント) を取り除いた部分文字列を返す。
 /// 文字列リテラル内の `#` (例: `source 'http://x#y'`) はコメント扱いしない
 fn strip_line_comment(line: &str) -> &str {
-    // Ruby はバックスラッシュエスケープを解釈する (`"a\"#b"` の `#` は文字列内)
-    strip_hash_line_comment(line, HashCommentMode::BackslashEscapes)
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_single || in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
 }
 
 /// クォート外に Ruby の `end` キーワードがあるかを判定する。
@@ -2314,5 +2326,14 @@ gem "activesupport", "~> 7.1"
             .update_version(content, "pg", "1.5.0")
             .unwrap();
         assert_eq!(result, "gem 'rails', '~> 7.0'\r\ngem 'pg', '~> 1.5'\n");
+    }
+    #[test]
+    fn quoted_hashes_and_escaped_quotes_are_not_ruby_comments() {
+        assert_eq!(strip_line_comment("gem 'x#y' # 説明"), "gem 'x#y' ");
+        assert_eq!(
+            strip_line_comment(r##"value = "a\"#b" # 説明"##),
+            r##"value = "a\"#b" "##
+        );
+        assert_eq!(strip_line_comment("gem 'rails'\r\n"), "gem 'rails'\r\n");
     }
 }

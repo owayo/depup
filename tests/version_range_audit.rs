@@ -6,6 +6,44 @@ use depup::manifest::get_parser;
 use depup::update::{UpdateFilter, UpdateJudge, VersionInfo};
 
 #[test]
+fn node_tilde_arrow_wildcards_round_trip() {
+    let parser = get_parser(Language::Node);
+    let now = Utc.with_ymd_and_hms(2024, 6, 1, 12, 0, 0).unwrap();
+    let judge = UpdateJudge::with_time(UpdateFilter::new(), now);
+    let versions = [VersionInfo::new("2.3.4", now)];
+    for (raw, expected) in [
+        ("~>1.x", "~>2.x"),
+        ("~>  v1.2.X", "~>  v2.3.X"),
+        ("~>1.2.*", "~>2.3.*"),
+    ] {
+        let manifest = format!(r#"{{"dependencies":{{"demo":"{raw}"}}}}"#);
+        let deps = parser.parse(&manifest).unwrap();
+        assert_eq!(deps.len(), 1, "{raw}");
+        let UpdateResult::Update { new_version, .. } = judge.judge(&deps[0], &versions) else {
+            panic!("更新候補を選べること: {raw}");
+        };
+        let updated = parser
+            .update_version(&manifest, "demo", &new_version)
+            .unwrap();
+        assert_eq!(updated, manifest.replace(raw, expected));
+        let reparsed = parser.parse(&updated).unwrap();
+        assert!(matches!(
+            judge.judge(&reparsed[0], &versions),
+            UpdateResult::Skip {
+                reason: SkipReason::AlreadyLatest,
+                ..
+            }
+        ));
+    }
+    assert!(
+        parser
+            .parse(r#"{"dependencies":{"demo":"~>*"}}"#)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn cargo_operator_wildcards_keep_spacing_through_manifest_round_trips() {
     let parser = get_parser(Language::Rust);
     let now = Utc.with_ymd_and_hms(2024, 6, 1, 12, 0, 0).unwrap();

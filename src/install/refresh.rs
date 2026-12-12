@@ -279,7 +279,7 @@ fn cargo_snapshot(path: &Path) -> Result<Snapshot, String> {
     })
 }
 
-/// Cargo writes the requested Git reference in the query and the resolved commit in the fragment.
+/// Cargo はクエリに要求された Git 参照を、フラグメントに解決後のコミットを記録する。
 fn is_commit_pinned_git_source(source: &str) -> bool {
     let Some(url) = source
         .strip_prefix("git+")

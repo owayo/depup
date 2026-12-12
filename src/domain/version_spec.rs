@@ -92,6 +92,15 @@ fn extract_numeric_parts(new_version: &str) -> Option<Vec<String>> {
     if parts.is_empty() { None } else { Some(parts) }
 }
 
+/// 演算子付きのワイルドカードから、版と各桁のワイルドカードを取り出す。
+fn wildcard_body(token: &str) -> &str {
+    token
+        .strip_prefix("~>")
+        .or_else(|| token.strip_prefix(['^', '~', '=']))
+        .unwrap_or(token)
+        .trim_start()
+}
+
 /// バージョントークンがワイルドカードセグメント (`x` / `X` / `*` / `+`) を含むかを判定する。
 ///
 /// `format_wildcard_like` が受理する形と同じ基準 (演算子と `v`/`V` 接頭辞を除いた
@@ -103,11 +112,7 @@ fn extract_numeric_parts(new_version: &str) -> Option<Vec<String>> {
 /// 返して更新ごと落ちる。
 fn has_wildcard_segment(token: &str) -> bool {
     let trimmed = token.trim();
-    let op_len = trimmed
-        .bytes()
-        .take_while(|b| matches!(b, b'^' | b'~' | b'='))
-        .count();
-    let body = trimmed[op_len..].trim_start();
+    let body = wildcard_body(trimmed);
     let body = body
         .strip_prefix('v')
         .or_else(|| body.strip_prefix('V'))
@@ -123,11 +128,7 @@ fn format_wildcard_like(raw: &str, new_version: &str) -> Option<String> {
     // 先頭の `^` / `~` / `=` 演算子を切り出して保持し、残りをワイルドカードとして再構成する。
     // 既存のワイルドカード (`1.x` / `1.2.*` / `v1.*` / `1.+`) は演算子を持たないため
     // op_prefix は空となり、従来どおりの挙動になる。
-    let op_len = trimmed
-        .bytes()
-        .take_while(|b| matches!(b, b'^' | b'~' | b'='))
-        .count();
-    let body = trimmed[op_len..].trim_start();
+    let body = wildcard_body(trimmed);
     // 演算子の後ろの空白も表記の一部として保つ。空白だけを詰めると、
     // 同じ系列内の候補でも見かけの更新を報告してしまう。
     let op_prefix = &trimmed[..trimmed.len() - body.len()];

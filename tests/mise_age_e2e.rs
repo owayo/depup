@@ -239,7 +239,7 @@ fn project_tool_change_limit_applies_to_preview_write_and_install() {
     }
     assert!(project.project.join("installed-age").is_file());
 
-    // An explicit CLI limit can opt into the next Python minor for this run.
+    // CLI で上限を指定すれば、この実行で次の Python マイナー版を選べる。
     let report = project.run(project.command_for("python").args([
         "--json",
         "--no-age",
