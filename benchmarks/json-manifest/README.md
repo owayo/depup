@@ -63,3 +63,22 @@ Build each revision with `mise exec -- cargo build --release --locked --example 
 | Composer, 1,000 dependencies | 94.186 | 94.194 | -0.01% | 13 → 13 | 66,992 → 66,992 |
 
 The Node case with 1,000 dependencies requested 68,400 fewer bytes per update (66.06%). Its samples ranged from 200.311 to 235.382 µs before the change and 112.566 to 206.373 µs after it. The single slowest new sample overlaps the baseline. The Bun sample ranges were 40.101–47.176 µs and 23.730–25.617 µs. Composer’s median moved by 0.008 µs, within the observed variation, and its allocation counts and bytes matched. No builds or tests ran during these four measurements.
+
+## JSON section scans on 2026-12-12
+
+Once the writer finds a selected object's closing brace, it resumes the parent scan just past that brace. It skips decoding a key only when the spelling differs and the key contains no escapes. Matching keys and escaped keys still pass through `serde_json`. Composer now returns the finished string directly.
+
+The baseline was `38c49f2` and the updated code was `bd150f9`. Both used the same Cargo.lock, Rust 1.100.1 (MSVC), Windows x86_64, and Ryzen 7 5700X. Build each revision with `mise exec -- cargo build --release --locked --example manifest_update_bench`. Run `manifest_update_bench 1000 7` in the order before, after, after, before on logical CPU 2 (affinity mask 4), with builds and tests idle. Each process warms up with 100 updates per case, then records seven samples of 1,000 updates each.
+
+Each cell shows the median and range of 14 samples in µs per update. The benchmark changes the last dependency in memory. It excludes network requests and file I/O. Allocation counts and bytes include reallocations and come from a separate update after warm-up. [All 168 samples](json-scan.csv)
+
+| Case | Before µs | After µs | Time saved | Allocations | Bytes requested |
+|---|---:|---:|---:|---:|---:|
+| Node, 1 | 1.634 (1.617–2.079) | 1.540 (1.518–1.683) | 5.74% | 19 | 1,182 |
+| Node, 100 | 12.287 (12.157–13.315) | 7.610 (7.462–9.229) | 38.06% | 19 | 4,548 |
+| Node, 1,000 | 128.100 (109.921–178.975) | 92.853 (61.516–98.517) | 27.52% | 19 | 35,148 |
+| Node, 100 escaped keys and CRLF | 25.249 (24.771–26.327) | 20.731 (19.945–39.310) | 17.89% | 319 | 9,161 |
+| Bun catalog, 100 | 23.190 (22.969–23.615) | 13.194 (12.962–32.931) | 43.11% | 19 | 5,041 |
+| Composer, 1,000 | 96.067 (95.158–103.386) | 51.640 (51.086–68.159) | 46.25% | 13 → 12 | 66,992 → 33,798 |
+
+For Node with 100 or 1,000 dependencies and Composer with 1,000, the slowest new sample was faster than the fastest baseline sample. All six medians decreased. The ranges overlap for Node with one dependency, escaped keys, and Bun. Some escaped-key and Bun samples took longer than any baseline sample. Allocation requests did not increase in any case. Composer requested 33,194 fewer bytes per update (49.55%). These figures describe the rewrite step alone.

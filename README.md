@@ -286,7 +286,9 @@ make ci      # Run the same checks as CI (no changes)
 Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
 <!-- standard:dev:end -->
 
-The additional test targets, JSON and Cargo manifest benchmarks, what CI runs on each OS, and the release steps are described in [docs/development.md](docs/development.md). On Windows, run the `make` targets in Git Bash; the guide also lists equivalent PowerShell commands.
+The [development guide](docs/development.md) covers additional test targets, benchmarks, CI on each OS, and releases. On Windows, run the `make` targets in Git Bash or use the equivalent PowerShell commands in the guide.
+
+The [JSON](benchmarks/json-manifest/README.md) and [Cargo](benchmarks/cargo-manifest/README.md) benchmark reports include timings, allocation counts, and raw samples for in-memory manifest updates.
 
 ## License
 
