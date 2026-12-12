@@ -139,6 +139,67 @@ fn rewrites_manifest(dependency: &Dependency) -> bool {
     }
 }
 
+/// パーサが書き換え先を区別できない依存名を集める。同名の別宣言が
+/// 更新対象外でも、名前だけで書き戻すと一緒に変更してしまう。
+fn duplicate_names(dependencies: &[Dependency]) -> HashSet<&str> {
+    let mut seen = HashSet::new();
+    dependencies
+        .iter()
+        .map(Dependency::manifest_name)
+        .filter(|name| !seen.insert(*name))
+        .collect()
+}
+
+/// 共有変数は原則として更新しない。Gradle の version catalog では、
+/// 参照するすべての alias が同じ更新先を選んだときだけ許可する。
+fn ambiguous_variables<'a>(
+    dependencies: &'a [Dependency],
+    manifest: &ManifestUpdateResult,
+) -> HashSet<&'a str> {
+    let mut counts = HashMap::new();
+    for variable in dependencies
+        .iter()
+        .filter_map(|dep| dep.variable_name.as_deref())
+    {
+        *counts.entry(variable).or_insert(0usize) += 1;
+    }
+    counts.retain(|_, count| *count > 1);
+    if counts.is_empty()
+        || !manifest
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".versions.toml"))
+    {
+        return counts.into_keys().collect();
+    }
+
+    // 変数ごとに全更新を探し直さず、共有する変数の更新先だけを一度に集める。
+    let mut targets = HashMap::<&str, Vec<&str>>::new();
+    for result in &manifest.results {
+        if let UpdateResult::Update {
+            dependency,
+            new_version,
+            ..
+        } = result
+            && let Some(variable) = dependency.variable_name.as_deref()
+            && counts.contains_key(variable)
+        {
+            targets.entry(variable).or_default().push(new_version);
+        }
+    }
+
+    counts
+        .into_iter()
+        .filter_map(|(name, count)| {
+            let agreed = targets.get(name).is_some_and(|versions| {
+                versions.len() == count && versions.windows(2).all(|pair| pair[0] == pair[1])
+            });
+            (!agreed).then_some(name)
+        })
+        .collect()
+}
+
 impl ManifestWriter {
     /// 新しい `ManifestWriter` を作る
     pub fn new(dry_run: bool) -> Self {
@@ -205,56 +266,9 @@ impl ManifestWriter {
         // 付け直す (#103)
         let (bom, body) = super::split_utf8_bom(&content);
 
-        // 現行のパーサAPIは依存名だけで書き換えるため、同じキーが複数箇所にあると
-        // 更新対象外の宣言まで変更してしまう。位置情報付き編集へ移行するまでは、
-        // 曖昧な更新を拒否してマニフェスト破壊を防ぐ。
         let parsed_dependencies = parser.parse(body)?;
-        let mut declaration_counts = HashMap::new();
-        let mut variable_counts = HashMap::new();
-        for dependency in &parsed_dependencies {
-            *declaration_counts
-                .entry(dependency.manifest_name().to_string())
-                .or_insert(0usize) += 1;
-            if let Some(variable) = &dependency.variable_name {
-                *variable_counts.entry(variable.clone()).or_insert(0usize) += 1;
-            }
-        }
-        let ambiguous_declarations: HashSet<String> = declaration_counts
-            .into_iter()
-            .filter_map(|(name, count)| (count > 1).then_some(name))
-            .collect();
-        let is_version_catalog = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".versions.toml"));
-        let ambiguous_variables: HashSet<String> = variable_counts
-            .into_iter()
-            .filter_map(|(name, count)| {
-                if count <= 1 {
-                    return None;
-                }
-                // この catalog の版を共有するすべての alias が、同じ更新先を選ぶ必要がある。
-                // スキップされた alias や異なる更新先がある場合、書き込み先は曖昧なままにする。
-                let targets: Vec<&str> = manifest_result
-                    .results
-                    .iter()
-                    .filter_map(|result| match result {
-                        UpdateResult::Update {
-                            dependency,
-                            new_version,
-                            ..
-                        } if dependency.variable_name.as_deref() == Some(&name) => {
-                            Some(new_version.as_str())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let shared_target_is_safe = is_version_catalog
-                    && targets.len() == count
-                    && targets.iter().all(|target| *target == targets[0]);
-                (!shared_target_is_safe).then_some(name)
-            })
-            .collect();
+        let ambiguous_declarations = duplicate_names(&parsed_dependencies);
+        let ambiguous_variables = ambiguous_variables(&parsed_dependencies, manifest_result);
 
         // 更新は順番に適用する
         let mut current_content = body.to_string();
@@ -278,7 +292,7 @@ impl ManifestWriter {
 
                 let ambiguous_variable = dependency
                     .variable_name
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|name| ambiguous_variables.contains(name));
                 if ambiguous_declarations.contains(dependency.manifest_name()) || ambiguous_variable
                 {
@@ -1000,6 +1014,52 @@ android-library = { id = "com.android.library", version.ref = "agp" }
         let updated = fs::read_to_string(path).unwrap();
         assert!(updated.contains("agp = \"9.4.1\""));
         assert!(updated.contains("version.ref = \"agp\""));
+    }
+
+    #[test]
+    fn catalog_rejects_conflicting_targets_without_blocking_another_shared_version() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = r#"[versions]
+conflict = "1.0.0"
+agreed = "1.1.0"
+
+[libraries]
+alpha = { module = "com.example:alpha", version.ref = "conflict" }
+beta = { module = "com.example:beta", version.ref = "agreed" }
+gamma = { module = "com.example:gamma", version.ref = "conflict" }
+delta = { module = "com.example:delta", version.ref = "agreed" }
+"#;
+        let path = temp_dir.path().join("libs.versions.toml");
+        fs::write(&path, content).unwrap();
+        let parser = crate::manifest::GradleVersionCatalogParser;
+        let mut manifest = ManifestUpdateResult::new(&path, Language::Java);
+        let mut dependencies = parser.parse(content).unwrap();
+        dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+        for dependency in dependencies {
+            let version = if dependency.name == "com.example:gamma" {
+                "3.0.0"
+            } else {
+                "2.0.0"
+            };
+            manifest.add_result(UpdateResult::update(dependency, version));
+        }
+
+        let result = ManifestWriter::new(false)
+            .apply_updates(&manifest, &parser)
+            .unwrap();
+        assert_eq!(result.updates_applied, 1);
+        assert_eq!(
+            result
+                .failed_updates
+                .iter()
+                .map(|failure| failure.index)
+                .collect::<Vec<_>>(),
+            [0, 3]
+        );
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            content.replace("1.1.0", "2.0.0")
+        );
     }
 
     #[test]
