@@ -2009,15 +2009,17 @@ dev = [
             "protobuf missing"
         );
 
-        // `infer` グループでは `gradio` と `onnx` が重複して現れる
-        assert!(
-            deps.iter().filter(|d| d.name == "gradio").count() >= 2,
-            "gradio should appear in both train and infer"
-        );
-        assert!(
-            deps.iter().filter(|d| d.name == "onnx").count() >= 2,
-            "onnx should appear in both train and infer"
-        );
+        // train と infer に共通の同一指定は 1 件と数え、両方の宣言を書き換える。
+        for (name, version) in [("gradio", "6.6.0"), ("onnx", "1.20.1")] {
+            assert_eq!(deps.iter().filter(|d| d.name == name).count(), 1);
+            let updated = PyprojectTomlParser
+                .update_version(content, name, "9.0.0")
+                .unwrap();
+            let old = format!("{name}>={version}");
+            let new = format!("{name}>=9.0.0");
+            assert_eq!(updated.matches(&new).count(), 2);
+            assert_eq!(updated, content.replace(&old, &new));
+        }
 
         // `dependency-groups` では `coverage[toml]` のみが対象になる
         assert!(

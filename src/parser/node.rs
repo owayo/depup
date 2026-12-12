@@ -256,10 +256,8 @@ fn has_multi_comparator(raw: &str) -> bool {
     comparator_count >= 2 || (has_bound_operator && simple_count >= 2)
 }
 
-/// ワイルドカードトークン列 (`1.x.3` のような形) で、いったんワイルドカード文字 (`x`/`X`/`*`)
-/// が現れた後に数値セグメントが続いていないかを検査する。node-semver / semver の規約では、
-/// あるセグメントがワイルドカードなら以降の minor/patch もワイルドカードでなければならない
-/// (`1.x.3` は invalid)。先頭の `^` / `~` / `=` / `v` / `V` は事前に剥がしてから呼ぶ。
+/// ワイルドカードより後に数値があれば、自動更新から外す。
+/// node-semver は `1.x.3` を `1.x` と解決するため、末尾の 3 に対応する更新先はない。
 fn has_digit_after_wildcard(body: &str) -> bool {
     let mut seen_wildcard = false;
     for segment in body.split('.') {
@@ -282,7 +280,7 @@ fn build_wildcard_spec(trimmed: &str, body: &str) -> Option<VersionSpec> {
         return None;
     }
     // `1.x.3` / `^x.0.0` のように一度ワイルドカードが出た後に数値セグメントが続く形は
-    // semver / node-semver の x-range 規約上 invalid (Rust の semver crate も同様に拒否)。
+    // node-semver が無視する後続の数値を、更新する桁として扱わない。
     // 誤って受理して `version="0.0.0"` のような捏造値で比較されるのを防ぐためここで弾く。
     let body = body.strip_prefix(['v', 'V']).unwrap_or(body);
     if has_digit_after_wildcard(body) {
@@ -1226,8 +1224,7 @@ mod tests {
     }
 
     /// 回帰テスト: ワイルドカード文字 (`x`/`X`/`*`) の後ろに数値セグメントが続く形式は
-    /// node-semver / semver の x-range 規約上 invalid。受理するとフォーマット時に
-    /// `1.x.3` → `2.x.4` のような不正出力や、捏造 version での比較が起こる。
+    /// node-semver が最後の数値を無視するため、depup でもその桁を書き換えない。
     #[test]
     fn test_parse_wildcard_rejects_digit_after_wildcard() {
         assert!(parse("1.x.3").is_none());
@@ -1236,7 +1233,7 @@ mod tests {
     }
 
     /// 回帰テスト: caret/tilde + ワイルドカードでも、ワイルドカード後の数値は弾く。
-    /// `^x.0.0` は major がワイルドカードなのに minor/patch が数値という invalid 形式。
+    /// `^x.0.0` は major が浮動するため、後続の 0 を元に候補を選ばない。
     #[test]
     fn test_parse_caret_tilde_wildcard_rejects_digit_after_wildcard() {
         assert!(parse("^x.0.0").is_none());
