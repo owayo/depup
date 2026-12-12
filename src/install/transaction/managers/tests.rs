@@ -41,6 +41,10 @@ fn updated_declarations_lists_written_package_manager_updates_of_mise_configs() 
         dependency("aqua:pnpm/pnpm", Language::Mise),
         "2.0.0",
     ));
+    written.add_result(UpdateResult::update(
+        dependency("core:bun", Language::Mise),
+        "1.4.5",
+    ));
     // Node のパッケージマネージャーではないツールと、更新しなかった宣言は数えない
     written.add_result(UpdateResult::update(
         dependency("node", Language::Mise),
@@ -83,6 +87,7 @@ fn updated_declarations_lists_written_package_manager_updates_of_mise_configs() 
         found,
         [
             (identity(&config), root.clone(), "pnpm"),
+            (identity(&config), root.clone(), "bun"),
             (identity(&nested), root.join("app"), "npm"),
         ]
     );

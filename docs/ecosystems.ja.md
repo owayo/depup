@@ -328,7 +328,7 @@ depup は mise の確認を自動では承認しません（`MISE_YES` を渡し
 
 #### Node のパッケージマネージャーの版
 
-mise 設定で npm・pnpm・Yarn の固定版を更新すると、同じプロジェクトの `package.json` にある同名の `packageManager` も更新します。`--mise` でも適用します。更新内容は `--dry-run --diff` や JSON の `package_manager_syncs` 配列で確認できます。`--install` で復元が必要になった場合は、両方の変更を同じ単位として戻します。
+mise 設定で npm・pnpm・Yarn・Bun の固定版を更新すると、同じプロジェクトの `package.json` にある同名の `packageManager` も更新します。mise の `bun` と `core:bun` はどちらも `bun@…` に対応します。`--mise` でも適用します。更新内容は `--dry-run --diff` や JSON の `package_manager_syncs` 配列で確認できます。`--install` で復元が必要になった場合は、両方の変更を同じ単位として戻します。
 
 pnpm 本体の更新では、固定版の書き換え前に Node の監査対象の依存グラフを読み取ります。監査対象に既存の pnpm ロックがあり、Node 依存の更新がない場合は、`pnpm --version` で新しい pnpm の版をロックに反映します。
 

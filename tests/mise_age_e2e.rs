@@ -251,30 +251,46 @@ fn project_tool_change_limit_applies_to_preview_write_and_install() {
 
 #[test]
 fn mise_package_manager_is_synchronized_before_install() {
+    for manager in ["pnpm", "npm", "yarn", "bun"] {
+        assert_package_manager_sync(manager);
+    }
+}
+
+fn assert_package_manager_sync(manager: &str) {
     let project = MiseProject::new();
     let manifest = project.project.join("mise.toml");
     let package = project.project.join("package.json");
-    let original = "\u{feff}{\r\n\t\"packageManager\": \"pnpm@12.15.0\",\r\n\t\"nested\": {\"packageManager\": \"pnpm@12.15.0\"}\r\n}";
-    let expected = original.replacen("pnpm@12.15.0", "pnpm@12.18.0", 1);
-    fs::write(&manifest, "[tools]\npnpm = '12.15.0'\n").unwrap();
-    fs::write(&package, original).unwrap();
+    let config = format!("[tools]\n{manager} = '12.15.0'\n");
+    let from = format!("{manager}@12.15.0");
+    let to = format!("{manager}@12.18.0");
+    let original = format!(
+        "\u{feff}{{\r\n\t\"packageManager\": \"{from}\",\r\n\t\"nested\": {{\"packageManager\": \"{from}\"}}\r\n}}"
+    );
+    let expected = original.replacen(&from, &to, 1);
+    fs::write(&manifest, &config).unwrap();
+    fs::write(&package, &original).unwrap();
     project.stub_package_manager_versions();
 
     let preview = project
-        .command_for("pnpm")
+        .command_for(manager)
         .args(["--no-age", "--dry-run", "--diff"])
         .output()
         .unwrap();
     assert!(preview.status.success(), "{preview:?}");
     let diff = String::from_utf8(preview.stdout).unwrap();
     assert!(
-        diff.contains("+  \"packageManager\": \"pnpm@12.18.0\""),
+        diff.contains(&format!("+  \"{manager}\": \"12.18.0\"")),
         "{diff}"
     );
+    assert!(
+        diff.contains(&format!("+  \"packageManager\": \"{to}\"")),
+        "{diff}"
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), config);
     assert_eq!(fs::read_to_string(&package).unwrap(), original);
 
     let failed = project
-        .command_for("pnpm")
+        .command_for(manager)
         .args(["--no-age", "--install", "--json"])
         .env("FAIL_INSTALL", "1")
         .output()
@@ -287,22 +303,20 @@ fn mise_package_manager_is_synchronized_before_install() {
         expected
     );
     assert_eq!(fs::read_to_string(&package).unwrap(), original);
-    assert_eq!(
-        fs::read_to_string(&manifest).unwrap(),
-        "[tools]\npnpm = '12.15.0'\n"
-    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), config);
 
-    let report = project.run(
-        project
-            .command_for("pnpm")
-            .args(["--no-age", "--install", "--json"]),
-    );
+    let report =
+        project.run(
+            project
+                .command_for(manager)
+                .args(["--no-age", "--install", "--json"]),
+        );
     assert_eq!(report["summary"]["updates"], 1);
-    assert_eq!(report["package_manager_syncs"][0]["from"], "pnpm@12.15.0");
-    assert_eq!(report["package_manager_syncs"][0]["to"], "pnpm@12.18.0");
+    assert_eq!(report["package_manager_syncs"][0]["from"], from);
+    assert_eq!(report["package_manager_syncs"][0]["to"], to);
     assert_eq!(
         fs::read_to_string(&manifest).unwrap(),
-        "[tools]\npnpm = '12.18.0'\n"
+        config.replace("12.15.0", "12.18.0")
     );
     assert_eq!(fs::read_to_string(&package).unwrap(), expected);
     assert_eq!(
@@ -469,11 +483,16 @@ fn mise_package_manager_keeps_checksummed_and_unrelated_fields() {
     project.stub_package_manager_versions();
     let manifest = project.project.join("mise.toml");
     let package = project.project.join("package.json");
-    for (pin, warning) in [("pnpm@12.15.0+sha512.abcdef", true), ("yarn@4.5.0", false)] {
+    for (manager, pin, warning) in [
+        ("pnpm", "pnpm@12.15.0+sha512.abcdef", true),
+        ("pnpm", "yarn@4.5.0", false),
+        ("bun", "bun@12.15.0+sha512.abcdef", true),
+        ("bun", "pnpm@12.15.0", false),
+    ] {
         let original = format!("{{\"packageManager\":\"{pin}\"}}");
-        fs::write(&manifest, "[tools]\npnpm = '12.15.0'\n").unwrap();
+        fs::write(&manifest, format!("[tools]\n{manager} = '12.15.0'\n")).unwrap();
         fs::write(&package, &original).unwrap();
-        let report = project.run(project.command_for("pnpm").args(["--no-age", "--json"]));
+        let report = project.run(project.command_for(manager).args(["--no-age", "--json"]));
         assert_eq!(report["summary"]["updates"], 1);
         assert!(report.get("package_manager_syncs").is_none(), "{report}");
         assert_eq!(

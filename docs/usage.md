@@ -414,7 +414,7 @@ Existing text manifests and lock files keep their uniform LF or CRLF line ending
 
 For mise, a successful `mise install` is followed by a targeted lock refresh only when existing platform metadata was lost. The refresh preserves the original platform coverage and lock format; a failure or incomplete result follows the same recovery path as an install failure. See [mise lockfile platforms](ecosystems.md#lockfile-platforms).
 
-When a mise config update changes the npm, pnpm, or Yarn version that a Node project uses, `mise install` runs before that project's Node install, which then uses the version mise installed rather than the one on depup's `PATH`. See [Node package manager versions](ecosystems.md#node-package-manager-versions).
+When a mise config update changes the npm, pnpm, Yarn, or Bun version that a Node project uses, depup runs `mise install` first. The project's Node install then uses the version mise installed. See [Node package manager versions](ecosystems.md#node-package-manager-versions).
 
 If an install fails, depup restores that project's manifests and known package-manager files, then exits with code 1 (`Error: Some package manager installs failed`). This also applies to command startup, policy, scope preparation, snapshot, and Gradle Wrapper failures. Jobs sharing a Cargo lock, a pnpm workspace, a Tauri project, or a Gradle Wrapper succeed or recover together; remaining jobs in a failed unit are skipped. Independent projects continue and keep their successful changes.
 
