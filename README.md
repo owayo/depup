@@ -46,7 +46,7 @@ Add `--install` to run each project's package manager and audit the resolved ver
 | Registry sources | Checks supported Node.js and Composer project settings to avoid replacing private dependencies with same-named public packages. |
 | Lockfile audits | `--install` passes the age policy to pnpm, uv, and mise and checks direct and transitive versions in `Cargo.lock` and supported npm and pnpm lockfiles. If a newly added version still violates the age policy, depup restores the affected files and returns exit code `2`. |
 | Multi-language updates | Rewrites declarations for eight languages and mise tools in one run, including Bun catalogs in `package.json`. |
-| Git submodules | Previews or advances submodule pointers with [`--submodules`](docs/ecosystems.md#git-submodules). |
+| Git submodules | [`--submodules`](docs/ecosystems.md#git-submodules) follows the tracking branch by default. Add `--submodule-tags` to follow the latest numbered tag. |
 | Version constraints | Keeps intentional pins by default. Preserves range operators and upper bounds, including prerelease and patch qualifiers, and Cargo wildcard notation such as `= 1.*`. |
 | Monorepos | Supports `.depup`, Cargo, pnpm and Go workspaces, Gradle multi-project builds, nested installs, and Tauri projects. |
 | Output formats | Shows release dates in colored text and supports JSON and diffs. |

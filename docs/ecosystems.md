@@ -61,6 +61,15 @@ depup --submodules --only third_party/example
 
 depup uses the remote's `HEAD` by default and honors `submodule.<name>.branch` in `.gitmodules`, with the parent repository's local Git configuration taking precedence. A branch value of `.` follows the parent repository's current branch. See [Git's submodule documentation](https://git-scm.com/docs/git-submodule).
 
+To follow numbered releases, add `--submodule-tags`. The first command shows the selected tag and both commit IDs. The second applies the update.
+
+```bash
+depup --submodules --submodule-tags --only third_party/example --dry-run --diff
+depup --submodules --submodule-tags --only third_party/example
+```
+
+depup compares three dot-separated numbers, so `3.10.0` wins over `3.9.99`. An optional `v` or `V` prefix is allowed. Dates such as `2018-02-26` and `2026.12.12` (a four-digit year followed by a valid month and day), prereleases and other suffixes are excluded. Both lightweight and annotated tags resolve to the commit they point to. This mode ignores the branch setting and skips the submodule if no remote tag matches.
+
 depup skips uninitialized or dirty submodules, staged or locally changed pointers, and updates it cannot verify as fast-forwards. Dry-run queries the remote without fetching objects. If the target commit is missing locally, depup checks ancestry when applying the update. `--age`, `--osv`, and `--max-change` apply to package versions and have no effect on submodule commits.
 
 depup checks out the new commit with a detached `HEAD`. Review the unstaged pointer changes with `git diff --submodule=log`, then stage and commit the desired paths in the parent repository. To initialize a missing checkout, run `git submodule update --init -- <path>` in the parent repository first.

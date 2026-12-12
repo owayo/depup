@@ -46,7 +46,7 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
 | 取得元の確認 | Node.js と Composer の対応するプロジェクト設定を調べ、私設の依存を同名の公開パッケージで置き換えるリスクを減らします。 |
 | lockfile の監査 | `--install` は pnpm・uv・mise に age を渡し、`Cargo.lock` と対応する npm・pnpm の lockfile で、直接依存と推移依存の版を確認します。この実行で加わった版が age 条件を満たせなければ、影響を受けるファイルを復元し、終了コード `2` を返します。 |
 | 複数言語の更新 | 8 言語の依存と mise のツールを 1 回で更新します。`package.json` の Bun カタログにも対応します。 |
-| Git サブモジュール | [`--submodules`](docs/ecosystems.ja.md#git-サブモジュール) で参照コミットの更新と事前確認が可能です。 |
+| Git サブモジュール | [`--submodules`](docs/ecosystems.ja.md#git-サブモジュール) は既定でブランチの先端を追跡します。`--submodule-tags` を加えると最新の番号付きタグを追跡します。 |
 | バージョン制約 | 固定版はデフォルトで維持します。範囲指定の演算子や、プレリリースとパッチの修飾子を含む上限、Cargo の `= 1.*` の形も保ちます。 |
 | モノレポ | `.depup`、Cargo・pnpm・Go の workspace、Gradle のマルチプロジェクト、ネストした install、Tauri プロジェクトに対応します。 |
 | 出力形式 | 公開日を色付きのテキストで表示し、JSON や diff でも出力できます。 |

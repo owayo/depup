@@ -28,6 +28,7 @@ depup [OPTIONS] [PATH]
 | `--swift` | | Update only Swift dependencies |
 | `--mise` | | Update only mise tool versions (mise.toml / .tool-versions) |
 | `--submodules` | | Update only [Git submodules](ecosystems.md#git-submodules). Use repository-relative paths with `--only` and `--exclude`. Incompatible with language flags and `--install`. |
+| `--submodule-tags` | | With `--submodules`, select the highest numbered remote tag for each submodule. Skip submodules with no matching tag. |
 | `--exclude <PKG>` | | Exclude specific packages (repeatable) |
 | `--only <PKG>` | | Update only specific packages (repeatable) |
 | `--include-pinned` | | Include pinned versions in update |
