@@ -120,9 +120,13 @@ pub struct CliArgs {
     #[arg(long)]
     pub mise: bool,
 
-    /// Git サブモジュールだけを追跡ブランチの先端へ更新する
+    /// Git サブモジュールだけを更新する（既定は追跡ブランチの先端）
     #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "mise", "install"])]
     pub submodules: bool,
+
+    /// --submodules の更新先にリモートの最新の番号付きタグ（1.2.3、v1.2.3 など）を使う
+    #[arg(long, requires = "submodules")]
+    pub submodule_tags: bool,
 
     // パッケージフィルタ
     /// 指定したパッケージを更新対象から除外する（複数回指定可）
@@ -227,6 +231,13 @@ impl CliArgs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn submodule_tags_require_explicit_submodule_mode() {
+        assert!(CliArgs::try_parse_from(["depup", "--submodule-tags"]).is_err());
+        assert!(!CliArgs::parse_from(["depup", "--submodules"]).submodule_tags);
+        assert!(CliArgs::parse_from(["depup", "--submodules", "--submodule-tags"]).submodule_tags);
+    }
+
     #[test]
     fn refresh_lock_requires_install_and_rejects_selection_filters() {
         use super::CliArgs;

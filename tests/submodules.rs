@@ -20,6 +20,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
             "-c",
             "commit.gpgSign=false",
             "-c",
+            "tag.gpgSign=false",
+            "-c",
             "protocol.file.allow=always",
         ])
         .args(args)
@@ -144,6 +146,109 @@ fn preview_and_update_gitlinks_in_a_subdirectory_without_staging() {
         repeated["submodules"][0]["reason"],
         "checked-out commit differs from the recorded pointer"
     );
+}
+
+#[test]
+fn version_tags_preview_and_checkout_the_peeled_commit_before_unreleased_changes() {
+    let fixture = Fixture::new();
+    let upstream = &fixture.upstream;
+    git(upstream, &["tag", "3.9.99", &fixture.old]);
+    git(upstream, &["tag", "-a", "3.10.0", "-m", "Release"]);
+    git(upstream, &["commit", "--allow-empty", "-m", "Unreleased"]);
+    let tip = git(upstream, &["rev-parse", "HEAD"]);
+    for tag in [
+        "2018-02-26",
+        "2026.12.12",
+        "3.11.0-rc.1",
+        "4.0.0beta1",
+        "5.0",
+        "6.0.0.1",
+        "7.0.0+build",
+        "V3.10.0",
+    ] {
+        git(upstream, &["tag", tag]);
+    }
+
+    let default = fixture.json(&["--dry-run", "--only", SUBMODULE], 0);
+    assert_eq!(default["submodules"][0]["to"], tip);
+    git(
+        &fixture.parent,
+        &["config", "submodule.source-alias.branch", "missing-branch"],
+    );
+    let diff = fixture.depup(&[
+        "--submodule-tags",
+        "--only",
+        SUBMODULE,
+        "--dry-run",
+        "--diff",
+    ]);
+    assert!(diff.status.success(), "{diff:?}");
+    let diff = String::from_utf8(diff.stdout).unwrap();
+    assert!(diff.contains("refs/tags/3.10.0"));
+    assert!(diff.contains(&format!("-Subproject commit {}", fixture.old)));
+    assert!(diff.contains(&format!("+Subproject commit {}", fixture.new)));
+    assert!(!diff.contains(OTHER));
+    assert_eq!(fixture.head(SUBMODULE), fixture.old);
+    assert_eq!(git(&fixture.parent, &["status", "--porcelain"]), "");
+    assert!(
+        !Command::new("git")
+            .current_dir(fixture.parent.join(SUBMODULE))
+            .args(["cat-file", "-e", &fixture.new])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let result = fixture.json(&["--submodule-tags", "--only", SUBMODULE], 0);
+    assert_eq!(result["summary"]["updates"], 1);
+    assert_eq!(result["submodules"][0]["reference"], "refs/tags/3.10.0");
+    assert_eq!(result["submodules"][0]["to"], fixture.new);
+    assert_eq!(fixture.head(SUBMODULE), fixture.new);
+    assert_eq!(fixture.head(OTHER), fixture.old);
+    assert_eq!(git(&fixture.parent.join(SUBMODULE), &["tag"]), "");
+    assert_eq!(
+        git(&fixture.parent, &["diff", "--cached", "--name-only"]),
+        ""
+    );
+}
+
+#[test]
+fn version_tags_require_a_remote_release_and_preserve_local_changes_and_history() {
+    let fixture = Fixture::new();
+    let module = fixture.parent.join(SUBMODULE);
+    let args = ["--submodule-tags", "--only", SUBMODULE];
+    git(&module, &["tag", "99.0.0"]);
+    git(&fixture.upstream, &["tag", "2.0.0-beta.1"]);
+    let skipped = fixture.json(&args, 0);
+    assert_eq!(
+        skipped["submodules"][0]["reason"],
+        "no matching version tag on remote"
+    );
+    assert_eq!(fixture.head(SUBMODULE), fixture.old);
+
+    git(&fixture.upstream, &["tag", "v1.0.0"]);
+    fs::write(module.join("local.txt"), "local work").unwrap();
+    let dirty = fixture.json(&args, 0);
+    assert_eq!(
+        dirty["submodules"][0]["reason"],
+        "working tree has local changes"
+    );
+    assert_eq!(fixture.head(SUBMODULE), fixture.old);
+    fs::remove_file(module.join("local.txt")).unwrap();
+
+    let updated = fixture.json(&args, 0);
+    assert_eq!(updated["submodules"][0]["reference"], "refs/tags/v1.0.0");
+    assert_eq!(fixture.head(SUBMODULE), fixture.new);
+    git(&fixture.parent, &["add", "--", SUBMODULE]);
+    git(&fixture.parent, &["commit", "-m", "Record release"]);
+    git(&fixture.upstream, &["tag", "2.0.0", &fixture.old]);
+    let rewind = fixture.json(&args, 0);
+    assert_eq!(
+        rewind["submodules"][0]["reason"],
+        "remote commit is not a verified fast-forward"
+    );
+    assert_eq!(fixture.head(SUBMODULE), fixture.new);
 }
 
 #[test]
