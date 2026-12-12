@@ -27,6 +27,7 @@ src/
   global_config.rs - グローバル設定ファイル (~/.config/depup/config.toml) パーサ
   osv.rs           - OSV.dev API による脆弱性チェック
   orchestrator.rs  - ワークフロー制御 (detect → parse → fetch → judge → write)
+  orchestrator/github_actions.rs - `--github-actions` 専用の SHA 固定と再更新。プロジェクトの age と明示された更新幅を適用し、`--max-change major` を指定したときだけメジャーをまたぐ。workflow.rs が YAML の jobs.<id>.uses と jobs.<id>.steps[].uses を特定する
   submodules.rs    - `--submodules` で追跡ブランチの先端、`--submodule-tags` 併用時はリモートの最新の番号付きタグを選ぶ。どちらも親の gitlink と作業ツリーを照合し、fast-forward だけを適用する
   orchestrator/cargo_requirements.rs - 同じ Cargo workspace の直接依存どうしの要求 (完全一致の宣言が取り込む公開版の依存・同じ crate の上限のある宣言) に合わせ、書き込みの前に Rust の更新先を下げるか据え置く (#236)
   orchestrator/cargo_requirements/solver.rs - 宣言の選択肢から、互換の系列ごとに 1 版の規則で全要求を同時に満たす組を探す計算 (通信なし)
@@ -78,7 +79,7 @@ src/
     rubygems.rs      - RubyGems
     packagist.rs     - Packagist
     maven_central.rs - Maven Central
-    github_tags.rs   - GitHub Tags (Swift)
+    github_tags.rs   - GitHub Tags (Swift と GitHub Actions の一覧取得・日付検証。Actions は公開日とコミット日時の両方を確認)
     git_remote.rs    - git ls-remote で branch/tag/HEAD を取得 (Rust git 依存向け)
     mise_registry.rs - mise ls-remote --json でツールのバージョン一覧を取得
   update/
