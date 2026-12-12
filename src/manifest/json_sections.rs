@@ -1,18 +1,14 @@
 use std::borrow::Cow;
 
 fn find_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut escaped = false;
     let mut i = start + 1;
     while i < bytes.len() {
-        let byte = bytes[i];
-        if escaped {
-            escaped = false;
-        } else if byte == b'\\' {
-            escaped = true;
-        } else if byte == b'"' {
-            return Some(i);
+        match bytes[i] {
+            b'"' => return Some(i),
+            // エスケープされた引用符やバックスラッシュを区切りとして読まない。
+            b'\\' => i += 2,
+            _ => i += 1,
         }
-        i += 1;
     }
     None
 }
@@ -105,16 +101,28 @@ pub(super) fn child_object_sections(
     select: impl Fn(&str) -> bool,
 ) -> impl Iterator<Item = (Cow<'_, str>, (usize, usize))> {
     let bytes = content.as_bytes();
-    direct_child_properties(content, start, end).filter_map(move |(raw_key, value_start)| {
-        if bytes[value_start] != b'{' {
-            return None;
+    let mut cursor = start;
+    std::iter::from_fn(move || {
+        loop {
+            let (raw_key, value_start) = direct_child_properties(content, cursor, end).next()?;
+            cursor = value_start;
+            if bytes[value_start] != b'{' {
+                continue;
+            }
+            let Some(key) = decode_json_string(raw_key) else {
+                continue;
+            };
+            if !select(&key) {
+                continue;
+            }
+            let object_end = find_matching_json_object_end(bytes, value_start)?;
+            if object_end > end {
+                return None;
+            }
+            // 本文は閉じ括弧を探すときに走査済み。次の兄弟はその直後から探す。
+            cursor = object_end + 1;
+            return Some((key, (value_start + 1, object_end)));
         }
-        let key = decode_json_string(raw_key)?;
-        if !select(&key) {
-            return None;
-        }
-        let object_end = find_matching_json_object_end(bytes, value_start)?;
-        (object_end <= end).then_some((key, (value_start + 1, object_end)))
     })
 }
 
@@ -148,7 +156,7 @@ pub(crate) fn unique_top_level_string_property<'a>(
         return Ok(None);
     };
     let mut matches = direct_child_properties(content, start, end)
-        .filter(|(key, _)| decode_json_string(key).as_deref() == Some(property));
+        .filter(|(key, _)| json_key_matches(key, property));
     let Some((_, start)) = matches.next() else {
         return Ok(None);
     };
@@ -188,6 +196,13 @@ fn decode_json_string(raw: &str) -> Option<Cow<'_, str>> {
         .map(|value| value.0)
 }
 
+/// 引用符を含むキーのうち、エスケープのない別名はデコードせずに除く。
+/// 綴りが一致しても不正な制御文字などがないかは serde_json で検証する。
+fn json_key_matches(raw: &str, name: &str) -> bool {
+    let inner = &raw[1..raw.len() - 1];
+    (inner == name || inner.contains('\\')) && decode_json_string(raw).as_deref() == Some(name)
+}
+
 /// 文字列を JSON 文字列リテラル (引用符込み) へエンコードする
 fn encode_json_string(value: &str) -> Option<String> {
     serde_json::to_string(value).ok()
@@ -204,7 +219,7 @@ pub(crate) fn replace_string_property_in_ranges(
     for (start, end) in ranges {
         for (raw_key, value_start) in direct_child_properties(content, start, end) {
             // parse と同じく直下の文字列値だけを対象にし、キーもデコードして照合する。
-            if decode_json_string(raw_key).as_deref() == Some(property_name)
+            if json_key_matches(raw_key, property_name)
                 && bytes[value_start] == b'"'
                 && let Some(value_end) = find_json_string_end(bytes, value_start)
                 && value_end < end
@@ -368,6 +383,37 @@ mod tests {
                 .replace(r#""~1.0""#, r#""~1.0\n\"日本語\"\\""#)
         );
         assert!(serde_json::from_str::<serde_json::Value>(&updated).is_ok());
+    }
+
+    #[test]
+    fn escaped_keys_are_compared_by_value_even_when_the_raw_spelling_matches() {
+        let content = r#"{"dependencies":{"\u0061":"letter","\\u0061":"literal","x\"}\\":"tail"},"devDependencies":{"\\u0061":"dev"}}"#;
+        let (updated, changed) = replace_string_property_in_top_level_sections(
+            content,
+            &["dependencies", "devDependencies"],
+            r"\u0061",
+            |old| Some(format!("{old}-new")),
+        );
+        assert!(changed);
+        assert_eq!(
+            updated,
+            content
+                .replace("literal", "literal-new")
+                .replace("\"dev\"", "\"dev-new\"")
+        );
+    }
+
+    #[test]
+    fn an_unescaped_control_character_cannot_match_a_property_name() {
+        let content = "{\"dependencies\":{\"bad\nkey\":\"old\",\"bad\\nkey\":\"escaped\"}}";
+        let (updated, changed) = replace_string_property_in_top_level_sections(
+            content,
+            &["dependencies"],
+            "bad\nkey",
+            |_| Some("new".to_owned()),
+        );
+        assert!(changed);
+        assert_eq!(updated, content.replace("escaped", "new"));
     }
 
     #[test]

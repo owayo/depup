@@ -80,7 +80,7 @@ impl ManifestParser for ComposerJsonParser {
             });
         }
 
-        Ok(result.to_string())
+        Ok(result)
     }
 }
 
