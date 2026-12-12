@@ -40,7 +40,7 @@
 - コードベース全体の AST 構造と呼び出しを調べ、install transaction の準備・OSV 判定・共有レジストリ取得・パス検証・検証付きファイル置換も確認しました。`astro-sight context`・`impact`・`review --git` で未対応の呼び出し元・公開 API 変更・新たな未参照シンボルはありません。
 - 大きい入力の 1 更新で 1,000 回超の確保があったため、JSON 走査の一時コレクションと文字列の所有を改善しました。install transaction と OSV の長い関数は復元・安全性の判断をまとめており、具体的な改善目的のない分割は今回の変更リスクを広げるため見送りました。内部の呼び出しがない公開 API `enforce_lock_age_rust` も保持しました。
 - 再現できる製品不具合は見つかりませんでした。開始時と途中の GitHub open Issue は 0 件で、今回の点検変更に Issue・PR は不要でした。
-- `/Users/owa/GitHub/mac-shell/shell/link_agent.md.sh` は Windows に存在せず、ローカルの Windows スクリプトにも同等のものを確認できなかったため未実行です。`CLAUDE.md` は通常ファイルだったため、編集やリンクへの置き換えをせず保持しました。
+- `link_agent.md.sh` は Windows に存在せず、ローカルの Windows スクリプトにも同等のものを確認できなかったため未実行です。`CLAUDE.md` は通常ファイルだったため、編集やリンクへの置き換えをせず保持しました。
 
 ## 2026-11-28 の Node・Bun 依存セクション探索
 

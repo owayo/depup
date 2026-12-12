@@ -64,7 +64,7 @@ Node の 100・1,000 件では時間の範囲が引き続き重ならず、ほ�
 - Cargo の重複していた整形経路を共通化し、`update_version` の複雑度は 17 → 11、`update_git_tag` は 10 → 8 になりました。大きい install/OSV の関数は復元・安全性の境界を維持しました。内部で使われない公開 API `enforce_lock_age_rust` も保持しています。全パーサと writer のガードに影響する一括書き換え API は、残る走査時間に対して変更範囲が広いため今回導入していません。
 - 開始時はクリーンな `main` で同期済み、退避や追加の取り込みは不要でした。`mise exec -- depup --install --include-pinned` はライブラリ依存 22 件と Rust ツールチェーンを更新不要と判定し、`Cargo.toml`・`Cargo.lock`・`mise.toml` は変えていません。開始時と実装中の GitHub open Issue は 0 件で、再現できる新規製品不具合も見つかりませんでした。
 - README と開発文書は英語・日本語の両方に計測コマンドと Git Bash/PowerShell の検査手順を追記しました。確認したファイル置換処理の説明コメント 2 件は、コードを変えず日本語にしました。
-- `/Users/owa/GitHub/mac-shell/shell/link_agent.md.sh` は Windows に存在せず、ローカルの Windows スクリプト名にも同等のものを確認できなかったため未実行です。`CLAUDE.md` は Git 上ではシンボリックリンク、チェックアウト上では通常ファイルのため、編集・置き換えをせず保持しました。
+- `link_agent.md.sh` は Windows に存在せず、ローカルの Windows スクリプト名にも同等のものを確認できなかったため未実行です。`CLAUDE.md` は Git 上ではシンボリックリンク、チェックアウト上では通常ファイルのため、編集・置き換えをせず保持しました。
 
 ## TOML のキーとして照合する書き換え (#168) の再測定
 
