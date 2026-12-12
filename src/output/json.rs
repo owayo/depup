@@ -37,6 +37,8 @@ struct JsonOutput<'a> {
     lock_age_failures: Vec<crate::domain::LockAgeFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     submodules: Option<&'a [SubmoduleResult]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_actions: Option<&'a [crate::domain::WorkflowResult]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     package_manager_syncs: Vec<JsonPackageManagerSync<'a>>,
     /// dry-run だったかどうか
@@ -358,6 +360,7 @@ impl OutputFormatter for JsonFormatter {
 
         let output = JsonOutput {
             submodules: result.summary.submodules.as_deref(),
+            github_actions: result.summary.github_actions.as_deref(),
             package_manager_syncs: result
                 .package_manager_syncs()
                 .map(|sync| JsonPackageManagerSync {

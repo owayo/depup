@@ -60,7 +60,7 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     let global_config = GlobalConfig::load();
     // age はプロジェクト設定 (pnpm/bun の minimumReleaseAge) と統合判定するため
     // orchestrator 側の build_filter で最終解決する。main では生の CLI 値を保持。
-    args.osv = resolve_osv(args.osv, args.no_osv, global_config.as_ref());
+    args.osv = !args.github_actions && resolve_osv(args.osv, args.no_osv, global_config.as_ref());
     // プロジェクトごとの mise の更新幅に適用するため、CLI の明示指定を保持する。
     let orchestrator_args = args.clone();
     args.max_change = resolve_max_change(args.max_change, global_config.as_ref());
@@ -89,7 +89,7 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     }
 
     // .depup モノレポ設定を確認
-    let monorepo_config = if args.submodules {
+    let monorepo_config = if args.submodules || args.github_actions {
         None
     } else {
         DepupConfig::from_dir(&args.path)
@@ -163,7 +163,10 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     // 設計どおりの正常動作の通知なので、エラー扱い (exit code 2) にしない。
     let has_errors = result.errors.iter().any(|e| !e.is_warning());
 
-    if has_errors || age_audit_failed || (args.submodules && result.summary.total_failed() > 0) {
+    if has_errors
+        || age_audit_failed
+        || ((args.submodules || args.github_actions) && result.summary.total_failed() > 0)
+    {
         // 部分的な成功 - 一部エラーが発生
         Ok(ExitCode::from(2))
     } else {

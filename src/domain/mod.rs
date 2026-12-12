@@ -24,8 +24,9 @@ pub(crate) use git_source::git_urls_match;
 pub use git_source::{GitReference, GitSource};
 pub use language::Language;
 pub use summary::{
-    LanguageCounts, LockAgeFailure, LockAgePackageFailure, LockRefreshResult, ManifestUpdateResult,
-    SubmoduleOutcome, SubmoduleResult, UpdateSummary,
+    ActionResult, LanguageCounts, LockAgeFailure, LockAgePackageFailure, LockRefreshResult,
+    ManifestUpdateResult, ReferenceOutcome, ReferenceOutcome as SubmoduleOutcome, SubmoduleResult,
+    UpdateSummary, WorkflowResult,
 };
 pub use update_result::{
     AgeWaitingVersion, CargoRequirementConflict, OsvBlocked, SkipReason, UpdateCancellation,

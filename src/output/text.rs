@@ -1031,6 +1031,28 @@ impl OutputFormatter for TextFormatter {
             )?;
         }
 
+        for workflow in result.summary.github_actions.iter().flatten() {
+            use crate::domain::ReferenceOutcome;
+            let path = crate::user_path::display(&workflow.path);
+            for action in &workflow.actions {
+                write!(
+                    writer,
+                    "{}{path}:{} {} ",
+                    self.dry_run_prefix(),
+                    action.line,
+                    action.action
+                )?;
+                match &action.outcome {
+                    ReferenceOutcome::Updated {
+                        from,
+                        to,
+                        reference,
+                    } => writeln!(writer, "{from} → {to} # {reference}")?,
+                    ReferenceOutcome::Skipped { reason } => writeln!(writer, "skipped: {reason}")?,
+                    ReferenceOutcome::Failed { error } => writeln!(writer, "failed: {error}")?,
+                }
+            }
+        }
         for module in result.summary.submodules.iter().flatten() {
             use crate::domain::SubmoduleOutcome;
             let prefix = self.dry_run_prefix();
@@ -1146,10 +1168,10 @@ impl OutputFormatter for TextFormatter {
         let failed = summary.total_failed() - canceled;
         let skips = summary.total_skips();
 
-        if summary.submodules.is_some() {
+        if let Some(label) = summary.reference_label() {
             return writeln!(
                 writer,
-                "{prefix}Git submodules: {updates} updated, {failed} failed, {skips} skipped"
+                "{prefix}{label}: {updates} updated, {failed} failed, {skips} skipped"
             );
         }
 

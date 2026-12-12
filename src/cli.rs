@@ -120,6 +120,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub mise: bool,
 
+    /// GitHub Actions の uses だけを age を満たす SHA に固定・更新する（メジャー更新には --max-change major を指定）
+    #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "mise", "install", "submodules"])]
+    pub github_actions: bool,
+
     /// Git サブモジュールだけを更新する（既定は追跡ブランチの先端）
     #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "mise", "install"])]
     pub submodules: bool,
@@ -236,6 +240,15 @@ mod tests {
         assert!(CliArgs::try_parse_from(["depup", "--submodule-tags"]).is_err());
         assert!(!CliArgs::parse_from(["depup", "--submodules"]).submodule_tags);
         assert!(CliArgs::parse_from(["depup", "--submodules", "--submodule-tags"]).submodule_tags);
+    }
+
+    #[test]
+    fn github_actions_is_an_explicit_standalone_mode() {
+        assert!(!CliArgs::parse_from(["depup"]).github_actions);
+        assert!(CliArgs::parse_from(["depup", "--github-actions", "--age", "2w"]).github_actions);
+        for incompatible in ["--install", "--rust", "--mise", "--submodules"] {
+            assert!(CliArgs::try_parse_from(["depup", "--github-actions", incompatible]).is_err());
+        }
     }
 
     #[test]
