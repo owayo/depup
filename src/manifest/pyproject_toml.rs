@@ -154,14 +154,15 @@ impl<'a> Declaration<'a> {
         Ok(Some(value.to_string()))
     }
 
-    fn edit(&self, content: &str, updated: &str) -> (Range<usize>, String) {
-        let token = &content[self.span.clone()];
-        let quote_len = if token.starts_with(r#"""""#) || token.starts_with("'''") {
+    fn edit(&self, content: &str, updated: String) -> Option<(Range<usize>, String)> {
+        let token = content.get(self.span.clone())?;
+        let quote_len = if token.starts_with("\"\"\"") || token.starts_with("'''") {
             3
         } else {
             1
         };
-        let body = &token[quote_len..token.len() - quote_len];
+        let body = token.get(quote_len..token.len().checked_sub(quote_len)?)?;
+        // TOML は三重引用符の直後の最初の改行を文字列の値に含めない。
         let body = if quote_len == 3 {
             body.strip_prefix("\r\n")
                 .or_else(|| body.strip_prefix('\n'))
@@ -169,31 +170,49 @@ impl<'a> Declaration<'a> {
         } else {
             body
         };
-        if body.starts_with(&self.literal[..self.constraint.end]) {
-            let start = self.span.end - quote_len - body.len() + self.constraint.start;
-            return (start..start + self.constraint.len(), updated.to_owned());
-        }
-        if body.ends_with(&self.literal[self.constraint.start..]) {
-            let start = self.span.end - quote_len - (self.literal.len() - self.constraint.start);
-            return (start..start + self.constraint.len(), updated.to_owned());
-        }
-        // 名前や制約に TOML エスケープがあると、復号した文字の位置は原文と一致しない。
-        // この場合だけ、解析済みの依存文字列を TOML の文字列として引用し直す。
-        let mut value = self.literal.to_owned();
-        value.replace_range(self.constraint.clone(), updated);
-        let basic = serde_json::Value::String(value).to_string();
-        let opening = &token[..token.len() - quote_len - body.len()];
-        let closing = &token[token.len() - quote_len..];
-        let encoded = if token.starts_with('\'') {
-            // リテラル文字列ではバックスラッシュをそのまま保つ。
-            self.literal[..self.constraint.start].to_owned()
-                + updated
-                + &self.literal[self.constraint.end..]
-        } else {
-            basic[1..basic.len() - 1].to_owned()
-        };
-        (self.span.clone(), format!("{opening}{encoded}{closing}"))
+        let basic = token.starts_with('"');
+        let body_start = self.span.end - quote_len - body.len();
+        let offset =
+            |n| literal_offset(body, self.literal.get(..n)?, basic).map(|p| body_start + p);
+        Some((
+            offset(self.constraint.start)?..offset(self.constraint.end)?,
+            updated,
+        ))
     }
+}
+
+/// 復号後の接頭辞の末尾に対応する原文の位置。TOML の妥当性と文字の値はパーサが検査済み。
+/// エスケープや行継続で長さが変わっても、マーカーやパッケージ名の原文をそのまま残す。
+fn literal_offset(source: &str, prefix: &str, basic: bool) -> Option<usize> {
+    if source.starts_with(prefix) {
+        return Some(prefix.len());
+    }
+    let mut remaining = source;
+    for ch in prefix.chars() {
+        if basic {
+            while let Some(rest) = remaining.strip_prefix('\\') {
+                let whitespace = rest.trim_start_matches([' ', '\t']);
+                if !whitespace.starts_with(['\n', '\r']) {
+                    break;
+                }
+                remaining = whitespace.trim_start_matches([' ', '\t', '\n', '\r']);
+            }
+        }
+        let bytes = if basic && remaining.starts_with('\\') {
+            match remaining.as_bytes().get(1)? {
+                b'x' => 4,
+                b'u' => 6,
+                b'U' => 10,
+                _ => 2,
+            }
+        } else if ch == '\n' && remaining.starts_with("\r\n") {
+            2
+        } else {
+            ch.len_utf8()
+        };
+        remaining = remaining.get(bytes..)?;
+    }
+    Some(source.len() - remaining.len())
 }
 
 /// すべての入口から同じ依存配列と Poetry テーブルをたどる。include-group は文字列ではない。
@@ -332,7 +351,12 @@ impl ManifestParser for PyprojectTomlParser {
             let updated = spec
                 .try_format_updated(new_version)
                 .ok_or_else(|| invalid_spec(package, "constraint cannot be updated safely"))?;
-            edits.push(declaration.edit(content, &updated));
+            edits.push(declaration.edit(content, updated).ok_or_else(|| {
+                invalid_spec(
+                    package,
+                    "could not locate version constraint in TOML string",
+                )
+            })?);
         }
         if edits.is_empty() {
             return Err(invalid_spec(
@@ -3082,5 +3106,23 @@ dependency-groups = { dev = [{include-group = 'Demo'}, 'Demo>=1; os_name == "nt"
                     .is_err()
             );
         }
+    }
+    #[test]
+    fn python_edits_only_the_source_bytes_of_an_escaped_constraint() {
+        let content = r#"[dependency-groups]
+dev = ["D\u0065mo\u003e=1; os_name == \"nt\""]
+test = ["""D\
+    emo\x3e=1; os_name == \"nt\""""]
+"#;
+        let deps = parse(content).unwrap();
+        assert_eq!(deps.len(), 1);
+        let updated = PyprojectTomlParser
+            .update_version(content, "demo", "2")
+            .unwrap();
+        let expected = content
+            .replace(r"\u003e=1", ">=2")
+            .replace(r"\x3e=1", ">=2");
+        assert_eq!(updated, expected);
+        assert_eq!(parse(&updated).unwrap().len(), 1);
     }
 }
