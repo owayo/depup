@@ -27,6 +27,7 @@ src/
   global_config.rs - グローバル設定ファイル (~/.config/depup/config.toml) パーサ
   osv.rs           - OSV.dev API による脆弱性チェック
   orchestrator.rs  - ワークフロー制御 (detect → parse → fetch → judge → write)
+  submodules.rs    - `--submodules` で追跡ブランチの先端、`--submodule-tags` 併用時はリモートの最新の番号付きタグを選ぶ。どちらも親の gitlink と作業ツリーを照合し、fast-forward だけを適用する
   orchestrator/cargo_requirements.rs - 同じ Cargo workspace の直接依存どうしの要求 (完全一致の宣言が取り込む公開版の依存・同じ crate の上限のある宣言) に合わせ、書き込みの前に Rust の更新先を下げるか据え置く (#236)
   orchestrator/cargo_requirements/solver.rs - 宣言の選択肢から、互換の系列ごとに 1 版の規則で全要求を同時に満たす組を探す計算 (通信なし)
   install.rs       - install 実行単位と共有 Cargo.lock の監査計画 (制約・更新先・install 前の版を集約)
@@ -98,6 +99,7 @@ src/
 tests/
   integration_tests.rs - 統合テスト (マニフェスト検出・パース・パイプライン)
   e2e_tests.rs         - E2Eテスト (バイナリ実行)
+  submodules.rs        - ローカルの Git リポジトリを使い、ブランチとタグの選択・事前確認・ローカル変更の保護を検証
 ```
 
 ## Key Patterns

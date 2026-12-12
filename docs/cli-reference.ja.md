@@ -28,6 +28,7 @@ depup [OPTIONS] [PATH]
 | `--swift` | | Swift の依存関係のみ更新 |
 | `--mise` | | mise（mise.toml / .tool-versions）のツールバージョンのみ更新 |
 | `--submodules` | | [Git サブモジュール](ecosystems.ja.md#git-サブモジュール)のみ更新。`--only` と `--exclude` にはリポジトリルートからの相対パスを指定。言語フィルター・`--install` とは併用不可 |
+| `--submodule-tags` | | `--submodules` と併用し、サブモジュールごとにリモートの版番号が最大のタグを選択。該当するタグがなければスキップ |
 | `--exclude <PKG>` | | 指定したパッケージを除外（複数指定可） |
 | `--only <PKG>` | | 指定したパッケージのみ更新（複数指定可） |
 | `--include-pinned` | | 固定指定も更新対象に含める |

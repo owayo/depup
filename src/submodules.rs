@@ -3,7 +3,8 @@
 use crate::cli::CliArgs;
 use crate::domain::{SubmoduleOutcome, SubmoduleResult, UpdateSummary};
 use crate::orchestrator::{OrchestratorError, OrchestratorResult};
-use crate::update::UpdateFilter;
+use crate::registry::parse_ls_remote_output;
+use crate::update::{UpdateFilter, compare_semver_versions};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -52,7 +53,7 @@ async fn update_submodules(args: &CliArgs, results: &mut Vec<SubmoduleResult>) -
         if !root.join(&path).starts_with(&scope) || !filter.should_process_package(&path) {
             continue;
         }
-        let outcome = match update_one(&root, &key, &path, args.dry_run).await {
+        let outcome = match update_one(&root, &key, &path, args).await {
             Ok(outcome) => outcome,
             Err(error) => SubmoduleOutcome::Failed {
                 error: format!("{error:#}"),
@@ -100,7 +101,76 @@ async fn submodule_paths(root: &Path) -> Result<BTreeMap<String, String>> {
     Ok(paths)
 }
 
-async fn update_one(root: &Path, key: &str, path: &str, dry_run: bool) -> Result<SubmoduleOutcome> {
+struct Target {
+    reference: String,
+    commit: String,
+}
+
+async fn branch_target(root: &Path, key: &str, dir: &Path, remote: &str) -> Result<Target> {
+    let reference = match submodule_setting(root, key, "branch").await? {
+        Some(branch) if branch == "." => symbolic_head(root)
+            .await?
+            .context("submodule branch is '.', but the parent HEAD is detached")?,
+        Some(branch) => format!("refs/heads/{branch}"),
+        None => "HEAD".into(),
+    };
+    let refs = git(dir, &["ls-remote", "--exit-code", "--", remote, &reference])
+        .await
+        .with_context(|| format!("could not resolve {remote}/{reference}"))?;
+    let commit = refs
+        .lines()
+        .find_map(|line| {
+            let (commit, name) = line.split_once('\t')?;
+            (name == reference).then_some(commit)
+        })
+        .context("Git did not return a commit ID for the requested ref")?;
+    Ok(Target {
+        reference,
+        commit: commit.to_owned(),
+    })
+}
+
+fn is_version_tag(tag: &str) -> bool {
+    let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    let mut parts = version.split('.');
+    if parts.clone().count() != 3
+        || !parts.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    // ハイフン区切りの日付は上で外れる。ドット区切りの年月日も除く。
+    version.find('.') != Some(4) || chrono::NaiveDate::parse_from_str(version, "%Y.%m.%d").is_err()
+}
+
+async fn tag_target(dir: &Path, remote: &str) -> Result<Option<Target>> {
+    // --refs は付けない。注釈付きタグの指すコミットは ^{} の行にある。
+    let output = git(dir, &["ls-remote", "--tags", "--", remote]).await?;
+    let refs = parse_ls_remote_output(&output);
+    let Some(tag) = refs
+        .tags
+        .keys()
+        .filter(|name| is_version_tag(name))
+        // 同じ版の表記が複数あれば辞書順で先の名前を選ぶ。
+        .max_by(|a, b| compare_semver_versions(a, b).then_with(|| b.cmp(a)))
+    else {
+        return Ok(None);
+    };
+    let commit = refs
+        .tag_commit(tag)
+        .context("could not resolve version tag")?;
+    Ok(Some(Target {
+        reference: format!("refs/tags/{tag}"),
+        commit: commit.to_owned(),
+    }))
+}
+
+async fn update_one(
+    root: &Path,
+    key: &str,
+    path: &str,
+    args: &CliArgs,
+) -> Result<SubmoduleOutcome> {
+    let dry_run = args.dry_run;
     let pathspec = format!(":(literal){path}");
     let Some(from) = index_commit(root, &pathspec, path).await? else {
         return skip("path is not a tracked submodule or has unresolved conflicts");
@@ -135,28 +205,20 @@ async fn update_one(root: &Path, key: &str, path: &str, dry_run: bool) -> Result
         return skip(reason);
     }
 
-    let reference = match submodule_setting(root, key, "branch").await? {
-        Some(branch) if branch == "." => symbolic_head(root)
-            .await?
-            .context("submodule branch is '.', but the parent HEAD is detached")?,
-        Some(branch) => format!("refs/heads/{branch}"),
-        None => "HEAD".into(),
-    };
     let remote = tracking_remote(&dir).await?;
-    let refs = git(
-        &dir,
-        &["ls-remote", "--exit-code", "--", &remote, &reference],
-    )
-    .await
-    .with_context(|| format!("could not resolve {remote}/{reference}"))?;
-    let target = refs
-        .lines()
-        .find_map(|line| {
-            let (commit, name) = line.split_once('\t')?;
-            (name == reference && commit.len() == from.len() && is_object_id(commit))
-                .then_some(commit)
-        })
-        .context("Git did not return a commit ID for the requested ref")?;
+    let Target { reference, commit } = if args.submodule_tags {
+        let Some(target) = tag_target(&dir, &remote).await? else {
+            return skip("no matching version tag on remote");
+        };
+        target
+    } else {
+        branch_target(root, key, &dir, &remote).await?
+    };
+    let target = commit.as_str();
+    ensure!(
+        target.len() == from.len() && is_object_id(target),
+        "Git did not return a valid object ID for the requested ref"
+    );
     if target == from {
         return skip("already at latest commit");
     }
@@ -167,6 +229,13 @@ async fn update_one(root: &Path, key: &str, path: &str, dry_run: bool) -> Result
         .status
         .success();
     if !dry_run && !has_target {
+        // 注釈付きタグでは、コミット ID を直接指定しても取得できないことがある。
+        // タグの ref を取得しても、検証と checkout には照会時のコミット ID だけを使う。
+        let source = if args.submodule_tags {
+            &reference
+        } else {
+            target
+        };
         let args = [
             "fetch",
             "--no-tags",
@@ -176,7 +245,7 @@ async fn update_one(root: &Path, key: &str, path: &str, dry_run: bool) -> Result
             "--refmap=",
             "--",
             &remote,
-            target,
+            source,
         ];
         check_git_status(&git_output(&dir, &args).await?, &args)?;
     }
@@ -223,7 +292,7 @@ async fn update_one(root: &Path, key: &str, path: &str, dry_run: bool) -> Result
     }
     Ok(SubmoduleOutcome::Updated {
         from,
-        to: target.into(),
+        to: commit,
         reference,
     })
 }

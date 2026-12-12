@@ -147,10 +147,18 @@ impl OutputFormatter for DiffFormatter {
         for module in result.summary.submodules.iter().flatten() {
             let path = &module.path;
             match &module.outcome {
-                SubmoduleOutcome::Updated { from, to, .. } => {
+                SubmoduleOutcome::Updated {
+                    from,
+                    to,
+                    reference,
+                } => {
                     writeln!(writer, "{prefix}--- a/{path}")?;
                     writeln!(writer, "{prefix}+++ b/{path}")?;
-                    writeln!(writer, "@@ -1 +1 @@")?;
+                    if reference.starts_with("refs/tags/") {
+                        writeln!(writer, "@@ -1 +1 @@ {reference}")?;
+                    } else {
+                        writeln!(writer, "@@ -1 +1 @@")?;
+                    }
                     writeln!(writer, "-Subproject commit {from}")?;
                     writeln!(writer, "+Subproject commit {to}\n")?;
                 }
