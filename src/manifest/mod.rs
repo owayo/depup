@@ -59,7 +59,7 @@ pub use mise_settings::{MISE_CONFIG_FILENAMES, MiseSettings, has_mise_config, mi
 pub use package_json::PackageJsonParser;
 pub use package_swift::PackageSwiftParser;
 pub use pnpm_settings::{PnpmSettings, has_pnpm_workspace};
-pub use pyproject_toml::PyprojectTomlParser;
+pub use pyproject_toml::{PyprojectTomlParser, PythonGroup};
 pub use tool_versions::TOOL_VERSIONS_FILENAME;
 pub use writer::{ManifestWriter, WriteFailure, WriteResult, read_manifest, write_manifest};
 pub(crate) use writer::{

@@ -41,10 +41,11 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
 
 | 機能 | 動作 |
 |---|---|
-| 公開後の待機期間 | デフォルトは 1 週間。プロジェクトの age 設定を継承し、uv・mise の設定が厳しければそちらに従います。 |
+| 公開後の待機期間 | 既定は 1 週間です。pnpm・Bun・mise にプロジェクトの待機期間が設定されていれば、全言語でその設定を使います。Python では uv、mise のツールでは mise の追加制約も確認します。 |
 | OSV の照会 | 候補の既知の脆弱性とマルウェア報告を確認。脆弱性が残る更新は、重大度と件数の条件に従って判定します。 |
 | 取得元の確認 | Node.js と Composer の対応するプロジェクト設定を調べ、私設の依存を同名の公開パッケージで置き換えるリスクを減らします。 |
-| lockfile の監査 | `--install` は pnpm・uv・mise に age を渡し、`Cargo.lock` と対応する npm・pnpm の lockfile で、直接依存と推移依存の版を確認します。この実行で加わった版が age 条件を満たせなければ、影響を受けるファイルを復元し、終了コード `2` を返します。 |
+| 依存の解決 | `--install` は pnpm・Bun・uv・mise に待機期間または公開日時の上限を渡します。Bun では新たに解決する推移依存にも適用されます。 |
+| lockfile の監査 | `--install` 後に `Cargo.lock` と対応する npm・pnpm の lockfile で直接依存と推移依存を確認します。新たに加わった版が待機期間を満たせない場合は、影響を受けるファイルを復元し、終了コード `2` を返します。 |
 | 複数言語の更新 | 8 言語の依存と mise のツールを 1 回で更新します。`package.json` の Bun カタログにも対応します。 |
 | GitHub Actions | [`--github-actions`](docs/ecosystems.ja.md#github-actions) で、待機期間を満たす同一メジャーの最新版に `uses` を固定します。40 桁のコミット SHA と版コメントを次回以降も更新できます。 |
 | Git サブモジュール | [`--submodules`](docs/ecosystems.ja.md#git-サブモジュール) は既定でブランチの先端を追跡します。`--submodule-tags` を加えると最新の番号付きタグを追跡します。 |
@@ -153,13 +154,16 @@ depup -n
 # Node.js の依存関係のみ更新
 depup --node
 
+# Python の dev グループにある httpx だけを更新
+depup --python-group dependency-groups.dev --only httpx
+
 # lodash と typescript のみ更新
 depup --only lodash --only typescript
 
 # react を更新対象から除外
 depup --exclude react
 
-# 公開から 2 週間以上経過したバージョンにのみ更新（デフォルトは 1 週間）
+# プロジェクトに待機期間の指定がなければ 2 週間に設定
 depup --age 2w
 
 # GitHub Actions の SHA 固定と更新をプレビューしてから適用
@@ -209,7 +213,7 @@ depup --dry-run --age 2w --osv --no-osv-risk-tradeoff
 depup は、固定されていない依存について公開済みのバージョンを調べ、以下の条件を満たす最新のものを選んでマニフェストを書き換えます。デフォルトの条件は次のとおりです。
 
 - `package.json` の `"1.2.3"` のようにバージョンを 1 つに決めた指定は、意図的な固定（固定指定）とみなし、`--include-pinned` を付けない限り更新しません。Go と mise は例外です（[固定指定と `--include-pinned`](docs/usage.ja.md#固定指定と---include-pinned)）。
-- 公開から 1 週間以上経過したバージョンだけを候補にします（[age フィルター](docs/usage.ja.md#age-フィルター)）。
+- 公開から[設定された待機期間](docs/usage.ja.md#age-フィルター)（既定は 1 週間）が過ぎた版を候補にします。
 - 既知の脆弱性がない版を優先します。既存の脆弱性を修正できる更新は、新しい Medium／Low が加わる場合も条件付きで許可します（[脆弱性チェック](docs/usage.ja.md#脆弱性チェックosvdev)）。
 - 現在のバージョンが安定版なら、プレリリースは提案しません（[候補のバージョン順序とプレリリース](docs/usage.ja.md#候補のバージョン順序とプレリリース)）。
 - 範囲指定は形と上限を保ち、下限だけを進めます（[範囲の上限と下限](docs/usage.ja.md#範囲の上限と下限)）。
@@ -246,18 +250,18 @@ depup は、固定されていない依存について公開済みのバージ�
 
 ## 設定
 
-depup のデフォルト、モノレポのディレクトリ、公開期間の制約は次の設定から読み取ります。コマンドラインのオプションは、depup のグローバル設定のデフォルトより優先されます。明示されたプロジェクトの age は `--age` より優先し、uv・mise 自身の厳しい制約も維持します。
+コマンドラインのオプションは depup のグローバル設定より優先されます。ただし、pnpm・Bun・mise でプロジェクトに指定した待機期間は、`--age` や `--no-age` より優先されます。
 
 | 設定 | 置き場所 | 用途 |
 |---|---|---|
 | グローバル設定 | `~/.config/depup/config.toml`（初回実行時に作成） | 共通する `age`・`osv`・`osv_risk_tradeoff`・`max_change` のデフォルトと、確認済み公開者の例外（`age_exempt`） |
 | モノレポのディレクトリ | プロジェクトのルートの `.depup` | 追加で処理するディレクトリ |
-| プロジェクトの age 設定 | pnpm・Bun の設定の `minimumReleaseAge`、mise の設定の `minimum_release_age` | そのプロジェクトの最小公開期間 |
-| PM 自身の age 制約 | uv の `exclude-newer`、mise のグローバル・ローカル・ツール単位の age | 候補選択と install で厳しい cutoff を維持 |
+| 全言語の待機期間 | pnpm の `minimumReleaseAge`（`.npmrc` では `minimum-release-age`）、Bun の `minimumReleaseAge`、mise の `[settings].minimum_release_age` | マニフェストごとに親ディレクトリから継承した設定も含め、最も長い期間を採用 |
+| Python と mise の追加制約 | uv の `exclude-newer`、mise のグローバル・ローカル・ツール別の `minimum_release_age` | 対象の言語やツールにさらに厳しい制約があれば、候補選択とインストールに適用 |
 
-各マニフェストは祖先ディレクトリの age を継承します。install や Cargo ワークスペースの lock を共有する場合は、更新がないメンバーも含めて最も厳しい設定を使います。読み取り元、優先順位、制限は [age フィルター](docs/usage.ja.md#age-フィルター)を参照してください。
+複数のマニフェストをまとめてインストールする場合や、Cargo ワークスペースで lockfile を共有する場合は、更新がないメンバーも含めて最も厳しい設定を使います。詳しくは [age フィルター](docs/usage.ja.md#age-フィルター)と[推移依存への適用範囲](docs/usage.ja.md#推移的依存と-age-フィルター)を参照してください。
 
-たとえば、どのプロジェクトでも 1 週間ではなく 2 週間待ち、メジャーバージョンを上げる更新をしないようにするには、次のように書きます。
+たとえば、待機期間の既定値を 2 週間にし、更新幅をマイナーまでに制限するには、次のように書きます。
 
 ```toml
 # ~/.config/depup/config.toml

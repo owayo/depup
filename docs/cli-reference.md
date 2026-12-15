@@ -20,6 +20,7 @@ depup [OPTIONS] [PATH]
 | `--quiet` | `-q` | Minimal output |
 | `--node` | | Update only Node.js dependencies |
 | `--python` | | Update only Python dependencies |
+| `--python-group <PATH>` | | Select Python and limit its updates to [one dependency group or section](ecosystems.md#python), e.g. `dependency-groups.dev`. |
 | `--rust` | | Update only Rust dependencies |
 | `--go` | | Update only Go dependencies |
 | `--ruby` | | Update only Ruby dependencies |
@@ -34,7 +35,7 @@ depup [OPTIONS] [PATH]
 | `--only <PKG>` | | Update only specific packages (repeatable) |
 | `--include-pinned` | | Include pinned versions in update |
 | `--age <DURATION>` | | Minimum release age (e.g., 2w, 10d, 1m). Overrides global config |
-| `--no-age` | | Disable age filter for this run (overrides global config and default, but not a project `minimumReleaseAge`) |
+| `--no-age` | | Disable depup's default and global cooldown for this run. [Project policies and applicable uv and mise constraints](usage.md#age-filter) still apply. |
 | `--osv` | | Check OSV.dev and prefer versions without known vulnerabilities; allow updates that fix existing vulnerabilities under severity and count limits by default |
 | `--no-osv` | | Disable OSV vulnerability check for this run (overrides global config and default) |
 | `--no-osv-risk-tradeoff` | | Reject every candidate with known vulnerabilities for this run, even if it fixes existing vulnerabilities |
@@ -72,6 +73,9 @@ depup --age 2w
 
 # Update Python and Rust only
 depup --python --rust
+
+# Preview patch updates for httpx in the client extra
+depup --python-group project.optional-dependencies.client --only httpx --max-change patch -n
 
 # Update Java (Gradle) dependencies
 depup --java

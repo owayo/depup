@@ -25,9 +25,9 @@ mod node_preflight;
 mod osv_policy;
 pub(crate) mod osv_report;
 use crate::manifest::{
-    GradleFile, ManifestInfo, ManifestWriter, MiseSettings, RegistryLockEntries, WriteResult,
-    detect_manifests_with_warnings, find_cargo_lock_upward, has_gradle_wrapper_checksum,
-    has_mise_config, parser_for, read_git_entries,
+    GradleFile, ManifestInfo, ManifestParser, ManifestWriter, MiseSettings, PyprojectTomlParser,
+    RegistryLockEntries, WriteResult, detect_manifests_with_warnings, find_cargo_lock_upward,
+    has_gradle_wrapper_checksum, has_mise_config, parser_for, read_git_entries,
 };
 use crate::osv::{OsvCheck, OsvChecker};
 use crate::progress::Progress;
@@ -978,6 +978,16 @@ impl Orchestrator {
         }
     }
 
+    /// 解析と書き戻しの両方に同じグループの指定を渡す。
+    fn manifest_parser(&self, path: &Path, language: Language) -> Box<dyn ManifestParser> {
+        if language == Language::Python
+            && let Some(group) = &self.args.python_group
+        {
+            return Box::new(PyprojectTomlParser::for_group(group.clone()));
+        }
+        parser_for(path, language)
+    }
+
     /// パース phase: 各マニフェストを読み、依存配列を作る。
     /// 言語フィルタに該当しないマニフェストはスキップ、読み込み/パースエラーは `errors` に追加して継続する。
     /// Rust プロジェクトでは Cargo.lock から git 依存の現在コミットも補完する。
@@ -993,7 +1003,7 @@ impl Orchestrator {
             if !self.should_process_language(info.language) {
                 continue;
             }
-            let parser = parser_for(&info.path, info.language);
+            let parser = self.manifest_parser(&info.path, info.language);
             let parse_error = |message: String| OrchestratorError::ManifestParseError {
                 path: info.path.display().to_string(),
                 message,
@@ -1341,7 +1351,7 @@ impl Orchestrator {
         let writer = ManifestWriter::new(self.args.dry_run);
         let write_results = writer.apply_scoped_updates(
             &summary.manifests,
-            parser_for,
+            |path, language| self.manifest_parser(path, language),
             skip,
             manifests,
             pins,
@@ -1556,20 +1566,8 @@ impl Orchestrator {
 
     /// CLI引数に基づいて言語を処理すべきかチェックする
     fn should_process_language(&self, language: Language) -> bool {
-        if !self.args.has_language_filter() {
-            return true;
-        }
-        match language {
-            Language::Node => self.args.node,
-            Language::Python => self.args.python,
-            Language::Rust => self.args.rust_lang,
-            Language::Go => self.args.go,
-            Language::Ruby => self.args.ruby,
-            Language::Php => self.args.php,
-            Language::Java => self.args.java,
-            Language::Swift => self.args.swift,
-            Language::Mise => self.args.mise,
-        }
+        let selected = self.args.selected_languages();
+        selected.is_empty() || selected.contains(&language)
     }
 
     /// crates.io のアダプタ。check フェーズと lock 監査で、同じレート制限状態を使う
@@ -3177,6 +3175,92 @@ mod git_helper_tests {
 
 #[cfg(test)]
 mod tests {
+    // #263: 同じ名前でもグループごとに別の下限を使う。両系列の候補を固定する。
+    async fn run_python_group(dir: &Path, group: &str, dry_run: bool) -> OrchestratorResult {
+        let mut flags = vec![
+            "--python-group",
+            group,
+            "--only",
+            "httpx",
+            "--max-change",
+            "patch",
+            "--no-age",
+            "--no-osv",
+            "--quiet",
+        ];
+        if dry_run {
+            flags.push("--dry-run");
+        }
+        let orchestrator = Orchestrator::new(make_args_with_path(dir, &flags)).unwrap();
+        let released_at = chrono::Utc::now() - chrono::Duration::days(90);
+        orchestrator.versions.cache.lock().await.insert(
+            (Language::Python, "httpx".into()),
+            ["0.27.0", "0.27.2", "0.28.0", "0.28.1"]
+                .map(|version| VersionInfo::new(version, released_at))
+                .into(),
+        );
+        orchestrator.run().await
+    }
+
+    #[tokio::test]
+    async fn python_group_limits_preview_write_and_rerun_to_the_same_declarations() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pyproject.toml");
+        let original = "[project.optional-dependencies]\nclient = ['httpx>=0.27.0']\n\
+                        [dependency-groups]\ndev = ['httpx>=0.28.0']\n";
+        for (group, from, to, is_dev) in [
+            ("dependency-groups.dev", "0.28.0", "0.28.1", true),
+            (
+                "project.optional-dependencies.client",
+                "0.27.0",
+                "0.27.2",
+                false,
+            ),
+        ] {
+            fs::write(&path, original).unwrap();
+            for dry_run in [true, false] {
+                let result = run_python_group(dir.path(), group, dry_run).await;
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+                assert_eq!(result.summary.total_updates(), 1);
+                assert!(matches!(
+                    result.summary.manifests[0].results.as_slice(),
+                    [UpdateResult::Update { dependency, new_version, .. }]
+                        if dependency.version() == from && dependency.is_dev == is_dev && new_version == to
+                ));
+                assert_eq!(result.write_results[0].updates_applied, 1);
+                assert_eq!(result.write_results[0].file_modified, !dry_run);
+                let expected = if dry_run {
+                    original.to_owned()
+                } else {
+                    original.replace(from, to)
+                };
+                assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+            }
+            let rerun = run_python_group(dir.path(), group, false).await;
+            assert!(rerun.errors.is_empty(), "{:?}", rerun.errors);
+            assert_eq!(rerun.summary.total_updates(), 0);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                original.replace(from, to)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn python_group_still_refuses_conflicting_declarations_within_the_group() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pyproject.toml");
+        let original = "[dependency-groups]\ndev = ['httpx>=0.28.0', 'HTTPX==0.27.0']\n";
+        fs::write(&path, original).unwrap();
+        for dry_run in [true, false] {
+            let result = run_python_group(dir.path(), "dependency-groups.dev", dry_run).await;
+            assert_eq!(result.summary.total_updates(), 0);
+            assert_eq!(result.summary.total_failed(), 1);
+            assert!(result.write_results[0].errors[0].contains("ambiguous dependency"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
     #[tokio::test]
     async fn monorepo_candidate_selection_respects_local_age() {
         let root = TempDir::new().unwrap();
