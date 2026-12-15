@@ -562,7 +562,12 @@ fn build_install_map(
 ) -> Vec<(PathBuf, Vec<Language>)> {
     let mut dir_langs: HashMap<PathBuf, Vec<Language>> = HashMap::new();
     for manifest in &result.summary.manifests {
-        if !manifest.has_updates() {
+        if !manifest.has_updates()
+            && !result
+                .write_results
+                .iter()
+                .any(|write| write.path == manifest.path && write.package_manager_sync.is_some())
+        {
             continue;
         }
         let directory = if manifest.language == Language::Node {

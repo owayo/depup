@@ -1,5 +1,7 @@
 use super::ManifestJournal;
-use crate::domain::{ChangeLevel, Dependency, ManifestUpdateResult, UpdateResult, VersionSpecKind};
+use crate::domain::{
+    ChangeLevel, Dependency, ManifestUpdateResult, SkipReason, UpdateResult, VersionSpecKind,
+};
 use crate::file_snapshot::{FileGuard, FileState, resolved_path, write_checked};
 use crate::manifest::json_sections::unique_top_level_string_property;
 use crate::manifest::mise::has_tool_declarations;
@@ -39,6 +41,27 @@ pub(crate) fn mise_package_manager(tool: &str) -> Option<&'static str> {
         "bun" | "core:bun" => Some("bun"),
         _ => None,
     }
+}
+
+/// 明示的な除外や age による保留は、既存の固定版を同期する理由にしない。
+pub(crate) fn mise_pin_target(result: &UpdateResult) -> Option<(&'static str, &str)> {
+    let (dependency, target) = match result {
+        UpdateResult::Update {
+            dependency,
+            new_version,
+            write_error: None,
+            ..
+        } => (dependency, new_version.as_str()),
+        UpdateResult::Skip {
+            dependency,
+            reason: SkipReason::AlreadyLatest,
+            ..
+        } if dependency.version_spec.kind == VersionSpecKind::Exact => {
+            (dependency, dependency.version())
+        }
+        _ => return None,
+    };
+    Some((mise_package_manager(&dependency.name)?, target))
 }
 
 pub(crate) fn capture_package_manager_pins<'a>(
@@ -85,22 +108,17 @@ impl SyncContext<'_> {
         applied: &[usize],
         parsed: &[Dependency],
     ) -> Result<Option<PendingSync>, String> {
-        let candidates = applied.iter().filter_map(|&index| {
-            let UpdateResult::Update {
-                dependency,
-                new_version,
-                ..
-            } = &manifest.results[index]
-            else {
-                return None;
-            };
-            Some((
-                index,
-                mise_package_manager(&dependency.name)?,
-                dependency,
-                new_version,
-            ))
-        });
+        let candidates = manifest
+            .results
+            .iter()
+            .enumerate()
+            .filter_map(|(index, result)| {
+                let (manager, target) = mise_pin_target(result)?;
+                if result.is_update() && !applied.contains(&index) {
+                    return None;
+                }
+                Some((index, manager, result.dependency(), target))
+            });
         if candidates.clone().next().is_none() {
             return Ok(None);
         }
@@ -132,6 +150,10 @@ impl SyncContext<'_> {
             .iter()
             .find(|current| current.manifest_name() == dependency.manifest_name())
             .filter(|current| current.version_spec.kind == VersionSpecKind::Exact)
+            .filter(|current| {
+                manifest.results[index].is_update()
+                    || current.version_spec == dependency.version_spec
+            })
             .and_then(|current| current.version_spec.try_format_updated(new_version))
         else {
             return Err("mise does not specify an exact version for this package manager".into());

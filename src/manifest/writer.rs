@@ -19,7 +19,7 @@ use std::path::Path;
 mod package_manager;
 use package_manager::SyncContext;
 pub(crate) use package_manager::{
-    PackageManagerSync, capture_package_manager_pins, mise_package_manager,
+    PackageManagerSync, capture_package_manager_pins, mise_package_manager, mise_pin_target,
 };
 
 /// マニフェストの書き込み成功時、install 開始前の正確なファイル状態。
@@ -372,6 +372,25 @@ impl ManifestWriter {
             );
             return Ok(result);
         }
+        // 同期だけなら mise 設定を上書きせず、読み取った固定版が今も有効か確認する。
+        if result.updates_applied == 0
+            && !self.dry_run
+            && let Some(companion) = &mut companion
+        {
+            if !guard.read().is_ok_and(|current| current.matches(&before)) {
+                result
+                    .errors
+                    .push("mise config changed before synchronizing packageManager".into());
+                return Ok(result);
+            }
+            if let Err(error) = companion.commit() {
+                let package = crate::user_path::display(&companion.report.path);
+                result
+                    .errors
+                    .push(format!("Cannot write {package}: {error}"));
+                return Ok(result);
+            }
+        }
         // dry-run でなく、実際に変更がある場合のみ書き戻す
         if result.updates_applied > 0 && !self.dry_run {
             let written = format!("{bom}{current_content}");
@@ -471,8 +490,18 @@ impl ManifestWriter {
         };
         manifests
             .iter()
-            // 更新対象があるマニフェストだけ処理する
-            .filter(|manifest| !blocked.contains(&manifest.path) && manifest.has_judged_updates())
+            .filter(|manifest| {
+                !blocked.contains(&manifest.path)
+                    && (manifest.has_judged_updates()
+                        || (manifest.language == Language::Mise
+                            && sync
+                                .project_for(&manifest.path)
+                                .is_some_and(|project| initial_pins.contains_key(project))
+                            && manifest
+                                .results
+                                .iter()
+                                .any(|item| mise_pin_target(item).is_some())))
+            })
             .map(|manifest| {
                 let parser = get_parser(&manifest.path, manifest.language);
                 let sync = (manifest.language == Language::Mise).then_some(&sync);

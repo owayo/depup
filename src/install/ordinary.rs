@@ -228,7 +228,7 @@ pub(crate) async fn run_with(
     audit_failed |= security.failed;
     let recovery = tx.rollback();
     let report_error = recovery.print(&mut std::io::stderr(), args.verbose).err();
-    recovery.mark_summary(&mut result.summary);
+    recovery.mark_result(result);
     for (path, bytes, notices) in security.notices {
         if std::fs::read(path).is_ok_and(|final_bytes| final_bytes == bytes) {
             audit_failed |=

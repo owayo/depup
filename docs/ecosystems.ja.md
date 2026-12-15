@@ -334,7 +334,9 @@ pnpm 本体の更新では、固定版の書き換え前に Node の監査対象
 
 `--install` では、更新した設定のディレクトリの下にあり、更新したパッケージマネージャーを使う Node のプロジェクトについて、`package.json` に `packageManager` がなくても Node の install より先に `mise install` を実行します。続いて、そのプロジェクトのディレクトリで適用される版を mise に確かめます (`mise ls --current --json`)。更新した宣言が適用されていれば、`mise which` が示す実行ファイルで install と、その後の lock の読み取り・監査・検証を行い、install のコマンドではそのディレクトリを `PATH` の先頭に置きます。Windows では、同じディレクトリにある同名の起動できるファイル (`npm.cmd` など) を使います。このため、`mise exec -- depup` や `PATH` 方式の `mise activate` で depup の起動時の `PATH` に古い版が残っていても、新しい固定版を古いパッケージマネージャーが扱うことはありません。宣言した版を mise が入れていない場合や実行ファイルを示せない場合は、Node の install を実行せずにその単位を戻します。より近い mise 設定や環境変数が別の版を選んでいるプロジェクトでは、`PATH` で見つかるパッケージマネージャーをそのまま使います。
 
-古い版にチェックサムが付いている場合や、同じツールが複数の mise 設定にある場合は、警告を表示して `packageManager` の指定を維持します。版が下がる場合や `--max-change` を超える場合も同様です。この同期には mise 側の固定版の更新が必要です。
+mise の固定版がすでに最新版でも、`packageManager` だけが古ければ、mise 設定を変えずに同期します。たとえば `bun = "1.4.5"` と `"packageManager": "bun@1.4.3"` があれば、後者だけを `bun@1.4.5` に更新します。JSON では同期を `package_manager_syncs` に記録し、依存の更新件数には含めません。`--install` ではこの場合も `mise install` を実行します。
+
+古い版にチェックサムが付いている場合や、同じツールが複数の mise 設定にある場合は、警告を表示して `packageManager` の指定を維持します。版が下がる場合や `--max-change` を超える場合も同様です。`--only` や `--exclude` で対象外になったツール、待ち期間が残るため更新を見送った版には同期しません。
 
 #### lock の platform 情報
 

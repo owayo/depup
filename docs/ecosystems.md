@@ -338,7 +338,9 @@ When a pnpm pin changes, depup reads the original dependency graph before updati
 
 With `--install`, `mise install` runs before the Node install of each project under the updated config's directory that uses the updated package manager, even if its `package.json` has no `packageManager` field. depup then asks mise which version applies in the project directory (`mise ls --current --json`). When the updated declaration applies, depup uses the executable reported by `mise which` for the install and for the later lockfile reads, audits, and verification, and puts its directory first on `PATH` for the install commands. On Windows, it uses the launchable file with that name in the same directory, such as `npm.cmd`. A stale package manager left on depup's own `PATH`, as under `mise exec -- depup` or a `PATH`-based `mise activate`, therefore never handles the new pin. If mise has not installed the declared version or cannot report its executable, depup restores that unit without running the Node install. Projects where a nearer mise config or the environment selects another version keep the package manager found on `PATH`.
 
-depup keeps the field and warns if it has a checksum for the old version, the project has competing mise declarations, or the change would downgrade the pin or exceed `--max-change`. Synchronization requires mise to update the corresponding tool version.
+When the exact mise version is already up to date, depup still brings an older `packageManager` pin up to that version. For example, with `bun = "1.4.5"` and `"packageManager": "bun@1.4.3"`, only the latter changes to `bun@1.4.5`. JSON lists the change in `package_manager_syncs` separately from the dependency update count. `--install` still runs `mise install`.
+
+depup keeps the field and warns if it has a checksum for the old version, the project has competing mise declarations, or the change would downgrade the pin or exceed `--max-change`. Tools filtered out by `--only` or `--exclude` and versions held back by the age policy do not trigger synchronization.
 
 #### Lockfile Platforms
 

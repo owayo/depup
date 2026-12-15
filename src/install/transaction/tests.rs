@@ -273,6 +273,73 @@ fn pnpm_pin_baseline_rejects_lock_changes_before_and_after_preparing_the_install
 }
 
 #[test]
+fn unchanged_mise_pin_syncs_package_manager_and_recovers_on_install_failure() {
+    for manager in ["npm", "pnpm", "yarn", "bun"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mise = root.join("mise.toml");
+        let package = root.join("package.json");
+        let config = format!("[tools]\n{manager} = '1.4.5'\n");
+        let original = format!(r#"{{"packageManager":"{manager}@1.4.3"}}"#);
+        fs::write(&mise, &config).unwrap();
+        fs::write(&package, &original).unwrap();
+        let mut result = result();
+        let mut manifest = ManifestUpdateResult::new(&mise, Language::Mise);
+        let dep = parser_for(&mise, Language::Mise)
+            .parse(&config)
+            .unwrap()
+            .remove(0);
+        manifest.add_result(UpdateResult::skip_already_latest(dep));
+        result.summary.add_manifest(manifest);
+        for dry_run in [true, false] {
+            result.write_results = ManifestWriter::new(dry_run).apply_scoped_updates(
+                &result.summary.manifests,
+                parser_for,
+                &BTreeSet::new(),
+                &detect_manifests(root),
+                &crate::manifest::capture_package_manager_pins(std::iter::once(root)),
+                None,
+            );
+            let sync = result.package_manager_syncs().next().expect("missing sync");
+            assert_eq!(sync.to, format!("{manager}@1.4.5"));
+            assert_eq!(fs::read_to_string(&mise).unwrap(), config);
+            assert!(!result.write_results[0].file_modified);
+            if dry_run {
+                assert_eq!(fs::read_to_string(&package).unwrap(), original);
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(&package).unwrap(),
+            original.replace("1.4.3", "1.4.5")
+        );
+        let mut args =
+            crate::cli::CliArgs::parse_from(["depup", "--install", "--mise", "--no-age"]);
+        args.path = root.into();
+        let orchestrator = crate::orchestrator::Orchestrator::new(args).unwrap();
+        let plan = InstallPlan::new(&orchestrator, &result, &None, root);
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(
+            super::managers::updated_declarations(&result)[0].manager,
+            manager
+        );
+        let mut tx = InstallTransactions::begin(&plan, &result, root);
+        tx.execute(|command| {
+            InstallResult::failure(
+                command.language,
+                "mise install".into(),
+                String::new(),
+                "failed".into(),
+            )
+        });
+        let report = tx.rollback();
+        assert!(report.has_install_failures());
+        report.mark_result(&mut result);
+        assert_eq!(result.package_manager_syncs().count(), 0);
+        assert_eq!(fs::read_to_string(&package).unwrap(), original);
+    }
+}
+
+#[test]
 fn mise_package_manager_and_node_dependency_writes_share_recovery() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path();

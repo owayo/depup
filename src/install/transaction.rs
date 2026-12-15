@@ -1636,6 +1636,20 @@ impl RollbackReport {
             !self.holds(&directory.join("Cargo.lock")) && !self.holds(&directory.join("Cargo.toml"))
         });
     }
+    pub(super) fn mark_result(&self, result: &mut OrchestratorResult) {
+        self.mark_summary(&mut result.summary);
+        // 固定版だけを同期した場合、mise 側は Skip のため取り消しを記録する Update がない。
+        for write in &mut result.write_results {
+            if write
+                .package_manager_sync
+                .as_ref()
+                .is_some_and(|sync| self.holds(&sync.path))
+            {
+                write.package_manager_sync = None;
+            }
+        }
+    }
+
     pub fn mark_summary(&self, summary: &mut UpdateSummary) {
         for unit in &self.units {
             let incomplete = if unit.recovered() {
