@@ -32,6 +32,76 @@ use toml::{
 /// `pyproject.toml` 用パーサ
 pub struct PyprojectTomlParser;
 
+impl PyprojectTomlParser {
+    pub(crate) fn for_group(group: PythonGroup) -> impl ManifestParser {
+        ScopedPyprojectParser(Some(group))
+    }
+}
+
+/// CLI が選ぶ依存宣言の場所。グループ名に含まれるドットもキーの一部として扱う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PythonGroup {
+    section: &'static [&'static str],
+    name: Option<String>,
+}
+
+const PROJECT: &[&str] = &["project", "dependencies"];
+const OPTIONAL: &[&str] = &["project", "optional-dependencies"];
+const GROUPS: &[&str] = &["dependency-groups"];
+const PDM: &[&str] = &["tool", "pdm", "dev-dependencies"];
+const RYE: &[&str] = &["tool", "rye", "dev-dependencies"];
+const UV: &[&str] = &["tool", "uv", "dev-dependencies"];
+const POETRY: &[&str] = &["tool", "poetry", "dependencies"];
+const POETRY_DEV: &[&str] = &["tool", "poetry", "dev-dependencies"];
+const POETRY_GROUP: &[&str] = &["tool", "poetry", "group"];
+
+impl std::str::FromStr for PythonGroup {
+    type Err = &'static str;
+
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
+        for section in [PROJECT, RYE, UV, POETRY, POETRY_DEV] {
+            if path == section.join(".") {
+                return Ok(Self {
+                    section,
+                    name: None,
+                });
+            }
+        }
+        for section in [OPTIONAL, GROUPS, PDM, POETRY_GROUP] {
+            let suffix = if section == POETRY_GROUP {
+                ".dependencies"
+            } else {
+                ""
+            };
+            if let Some(name) = path
+                .strip_prefix(&section.join("."))
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|rest| rest.strip_suffix(suffix))
+                && !name.trim().is_empty()
+            {
+                return Ok(Self {
+                    section,
+                    name: Some(name.to_owned()),
+                });
+            }
+        }
+        Err(
+            "expected a Python dependency path such as dependency-groups.dev or project.optional-dependencies.client",
+        )
+    }
+}
+
+/// 候補の列挙・書き込み前の再解析・置換箇所の探索で同じ範囲を使う。
+struct ScopedPyprojectParser(Option<PythonGroup>);
+
+impl ScopedPyprojectParser {
+    fn includes(&self, section: &[&str], name: Option<&str>) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|group| group.section == section && group.name.as_deref() == name)
+    }
+}
+
 static PEP508_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][-a-zA-Z0-9._]*").unwrap());
 
@@ -216,7 +286,7 @@ fn literal_offset(source: &str, prefix: &str, basic: bool) -> Option<usize> {
 }
 
 /// すべての入口から同じ依存配列と Poetry テーブルをたどる。include-group は文字列ではない。
-fn declarations<'a>(root: &'a DeValue<'_>) -> Vec<Declaration<'a>> {
+fn declarations<'a>(root: &'a DeValue<'_>, scope: &ScopedPyprojectParser) -> Vec<Declaration<'a>> {
     let mut result = Vec::new();
     let mut array = |value: Option<&'a DeValue<'a>>, is_dev| {
         if let Some(items) = value.and_then(DeValue::as_array) {
@@ -227,24 +297,27 @@ fn declarations<'a>(root: &'a DeValue<'_>) -> Vec<Declaration<'a>> {
             );
         }
     };
-    array(at(root, &["project", "dependencies"]), false);
-    for (path, group_kind) in [
-        (&["project", "optional-dependencies"][..], Some(false)),
-        (&["dependency-groups"][..], None),
-        (&["tool", "pdm", "dev-dependencies"][..], Some(true)),
-    ] {
+    if scope.includes(PROJECT, None) {
+        array(at(root, PROJECT), false);
+    }
+    for (path, group_kind) in [(OPTIONAL, Some(false)), (GROUPS, None), (PDM, Some(true))] {
         if let Some(groups) = at(root, path).and_then(DeValue::as_table) {
             for (group, value) in groups {
+                if !scope.includes(path, Some(group.get_ref())) {
+                    continue;
+                }
                 let is_dev = group_kind
                     .unwrap_or_else(|| matches!(group.get_ref().as_ref(), "dev" | "test" | "lint"));
                 array(Some(value.get_ref()), is_dev);
             }
         }
     }
-    for tool in ["rye", "uv"] {
-        array(at(root, &["tool", tool, "dev-dependencies"]), true);
+    for path in [RYE, UV] {
+        if scope.includes(path, None) {
+            array(at(root, path), true);
+        }
     }
-    visit_poetry_tables(root, |entries, is_dev| {
+    visit_poetry_tables(root, scope, |entries, is_dev| {
         result.extend(
             entries
                 .iter()
@@ -254,19 +327,23 @@ fn declarations<'a>(root: &'a DeValue<'_>) -> Vec<Declaration<'a>> {
     result
 }
 
-fn visit_poetry_tables<'a>(root: &'a DeValue<'_>, mut visit: impl FnMut(&'a DeTable<'a>, bool)) {
-    let Some(poetry) = at(root, &["tool", "poetry"]) else {
-        return;
-    };
-    for (key, is_dev) in [("dependencies", false), ("dev-dependencies", true)] {
-        if let Some(entries) = at(poetry, &[key]).and_then(DeValue::as_table) {
+fn visit_poetry_tables<'a>(
+    root: &'a DeValue<'_>,
+    scope: &ScopedPyprojectParser,
+    mut visit: impl FnMut(&'a DeTable<'a>, bool),
+) {
+    for (path, is_dev) in [(POETRY, false), (POETRY_DEV, true)] {
+        if scope.includes(path, None)
+            && let Some(entries) = at(root, path).and_then(DeValue::as_table)
+        {
             visit(entries, is_dev);
         }
     }
-    if let Some(groups) = at(poetry, &["group"]).and_then(DeValue::as_table) {
+    if let Some(groups) = at(root, POETRY_GROUP).and_then(DeValue::as_table) {
         for (name, group) in groups {
-            if let Some(entries) =
-                at(group.get_ref(), &["dependencies"]).and_then(DeValue::as_table)
+            if scope.includes(POETRY_GROUP, Some(name.get_ref()))
+                && let Some(entries) =
+                    at(group.get_ref(), &["dependencies"]).and_then(DeValue::as_table)
             {
                 visit(entries, matches!(name.get_ref().as_ref(), "dev" | "test"));
             }
@@ -275,6 +352,25 @@ fn visit_poetry_tables<'a>(root: &'a DeValue<'_>, mut visit: impl FnMut(&'a DeTa
 }
 
 impl ManifestParser for PyprojectTomlParser {
+    fn parse(&self, content: &str) -> Result<Vec<Dependency>, ManifestError> {
+        ScopedPyprojectParser(None).parse(content)
+    }
+
+    fn language(&self) -> Language {
+        Language::Python
+    }
+
+    fn update_version(
+        &self,
+        content: &str,
+        package: &str,
+        new_version: &str,
+    ) -> Result<String, ManifestError> {
+        ScopedPyprojectParser(None).update_version(content, package, new_version)
+    }
+}
+
+impl ManifestParser for ScopedPyprojectParser {
     fn parse(&self, content: &str) -> Result<Vec<Dependency>, ManifestError> {
         let root = document(content)?;
         if uses_non_pypi_default_index(&root) {
@@ -287,7 +383,7 @@ impl ManifestParser for PyprojectTomlParser {
         let mut result: Vec<Dependency> = Vec::new();
         let mut positions = HashMap::new();
         let mut spellings = HashMap::new();
-        for declaration in declarations(&root) {
+        for declaration in declarations(&root, self) {
             let name = normalize_python_package_name(declaration.name);
             if excluded.contains(&name) {
                 continue;
@@ -341,7 +437,7 @@ impl ManifestParser for PyprojectTomlParser {
         }
         let parser = get_parser(Language::Python);
         let mut edits = Vec::new();
-        for declaration in declarations(&root) {
+        for declaration in declarations(&root, self) {
             if normalize_python_package_name(declaration.name) != name {
                 continue;
             }
@@ -435,7 +531,8 @@ fn uv_non_pypi_source_names(toml: &DeValue<'_>) -> HashSet<String> {
 /// PyPI の候補で書き換えてはいけない依存名を、Poetry と uv の両方から集める。
 fn non_pypi_source_names(toml: &DeValue<'_>) -> HashSet<String> {
     let mut names = uv_non_pypi_source_names(toml);
-    visit_poetry_tables(toml, |deps, _| {
+    // 選択外の Poetry テーブルで取得元が指定されていても PyPI へ問い合わせない。
+    visit_poetry_tables(toml, &ScopedPyprojectParser(None), |deps, _| {
         for (name, value) in deps {
             let has_non_pypi_source = match value.get_ref() {
                 DeValue::Table(table) => poetry_table_has_non_pypi_source(table),
@@ -619,6 +716,91 @@ mod tests {
 
     fn parse(content: &str) -> Result<Vec<Dependency>, ManifestError> {
         PyprojectTomlParser.parse(content)
+    }
+
+    #[test]
+    fn python_group_matches_the_section_and_exact_key_even_for_identical_requirements() {
+        let content = r#"[project]
+dependencies = ["demo>=1"]
+[project.optional-dependencies]
+dev = ["demo>=1"]
+[dependency-groups]
+dev = ["demo>=1", { include-group = "other" }]
+other = ["demo>=1"]
+"dev.tools" = ["Demo>=1", "demo>=1"]
+[tool.pdm.dev-dependencies]
+dev = ["demo>=1"]
+[tool.rye]
+dev-dependencies = ["demo>=1"]
+[tool.uv]
+dev-dependencies = ["demo>=1"]
+[tool.poetry.dependencies]
+demo = ">=1"
+[tool.poetry.dev-dependencies]
+demo = ">=1"
+[tool.poetry.group.dev.dependencies]
+demo = { version = ">=1" }
+"#;
+        for (path, section) in [
+            ("project.dependencies", "[project]"),
+            (
+                "project.optional-dependencies.dev",
+                "[project.optional-dependencies]",
+            ),
+            ("dependency-groups.dev", "[dependency-groups]"),
+            ("dependency-groups.dev.tools", "\"dev.tools\""),
+            (
+                "tool.pdm.dev-dependencies.dev",
+                "[tool.pdm.dev-dependencies]",
+            ),
+            ("tool.rye.dev-dependencies", "[tool.rye]"),
+            ("tool.uv.dev-dependencies", "[tool.uv]"),
+            ("tool.poetry.dependencies", "[tool.poetry.dependencies]"),
+            (
+                "tool.poetry.dev-dependencies",
+                "[tool.poetry.dev-dependencies]",
+            ),
+            (
+                "tool.poetry.group.dev.dependencies",
+                "[tool.poetry.group.dev.dependencies]",
+            ),
+        ] {
+            let parser = PyprojectTomlParser::for_group(path.parse().unwrap());
+            let deps = parser.parse(content).unwrap();
+            assert_eq!(deps.len(), 1, "{path}");
+            let updated = parser.update_version(content, &deps[0].name, "2").unwrap();
+            let (before, rest) = content.split_once(section).unwrap();
+            let count = if path == "dependency-groups.dev.tools" {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                updated,
+                format!("{before}{section}{}", rest.replacen(">=1", ">=2", count)),
+                "{path}"
+            );
+        }
+        let missing = PyprojectTomlParser::for_group("dependency-groups.Dev".parse().unwrap());
+        assert!(missing.parse(content).unwrap().is_empty());
+        assert!(missing.update_version(content, "demo", "2").is_err());
+    }
+
+    #[test]
+    fn python_group_keeps_source_exclusions_from_other_sections() {
+        let parser = PyprojectTomlParser::for_group("dependency-groups.dev".parse().unwrap());
+        for source in [
+            "[tool.poetry.group.other.dependencies]\nDemo_Pkg = { path = './local' }",
+            "[tool.uv.sources]\ndemo-pkg = { workspace = true }",
+            "[[tool.uv.index]]\nurl = 'https://example.org/simple'\ndefault = true",
+        ] {
+            let content = format!("[dependency-groups]\ndev = ['demo-pkg>=1']\n{source}\n");
+            assert!(parser.parse(&content).unwrap().is_empty(), "{source}");
+            assert!(
+                parser.update_version(&content, "demo-pkg", "2").is_err(),
+                "{source}"
+            );
+        }
     }
 
     #[test]

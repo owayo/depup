@@ -92,6 +92,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub python: bool,
 
+    /// Python の依存を指定したグループだけに絞る（例: dependency-groups.dev、--python を兼ねる）
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["github_actions", "submodules"])]
+    pub python_group: Option<crate::manifest::PythonGroup>,
+
     /// Rust（Cargo.toml）の依存関係だけを更新する
     #[arg(long = "rust")]
     pub rust_lang: bool,
@@ -217,7 +221,7 @@ impl CliArgs {
         use crate::domain::Language;
         let flags: [(bool, Language); 9] = [
             (self.node, Language::Node),
-            (self.python, Language::Python),
+            (self.python || self.python_group.is_some(), Language::Python),
             (self.rust_lang, Language::Rust),
             (self.go, Language::Go),
             (self.ruby, Language::Ruby),
@@ -372,6 +376,34 @@ mod tests {
             args.selected_languages(),
             vec![crate::domain::Language::Mise]
         );
+    }
+
+    #[test]
+    fn python_group_selects_python_and_requires_one_qualified_path() {
+        use crate::domain::Language;
+        let command = ["depup", "--python-group", "dependency-groups.dev"];
+        let args = CliArgs::parse_from(command);
+        assert_eq!(args.selected_languages(), [Language::Python]);
+        let args = CliArgs::parse_from(command.into_iter().chain(["--python", "--node"]));
+        assert_eq!(
+            args.selected_languages(),
+            [Language::Node, Language::Python]
+        );
+        for invalid in [
+            "dev",
+            "dependency-groups.",
+            "project.name",
+            "tool.poetry.group.dev",
+        ] {
+            assert!(CliArgs::try_parse_from(["depup", "--python-group", invalid]).is_err());
+        }
+        for incompatible in [
+            "--submodules",
+            "--github-actions",
+            "--python-group=dependency-groups.test",
+        ] {
+            assert!(CliArgs::try_parse_from(command.into_iter().chain([incompatible])).is_err());
+        }
     }
 
     #[test]
