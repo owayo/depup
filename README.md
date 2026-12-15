@@ -254,7 +254,8 @@ Command-line flags override depup's global defaults for that run. Project cooldo
 
 | Setting | Location | Purpose |
 |---|---|---|
-| Global defaults | `~/.config/depup/config.toml`, created on the first run | Default `age`, `osv`, `osv_risk_tradeoff`, and `max_change`, plus verified publisher exceptions (`age_exempt`) |
+| Global defaults | `~/.config/depup/config.toml`, created on the first run | Default `age`, `osv`, `osv_risk_tradeoff`, and `max_change`, plus [trusted sources, packages and verified publishers](docs/configuration.md#age-exemptions-by-source-and-package) (`age_exempt`) |
+| Project limits | `.depup.toml` | Narrow age exemptions by source, package and optional version. Set per-tool mise update limits. |
 | Monorepo directories | `.depup` at the project root | Additional directories to process |
 | Cooldown for all languages | pnpm's `minimumReleaseAge` (`minimum-release-age` in `.npmrc`), Bun's `minimumReleaseAge`, and mise's `[settings].minimum_release_age` | Use the longest applicable project cooldown for each manifest, including inherited settings |
 | Additional Python and mise constraints | uv's `exclude-newer` and mise's global, local, and per-tool `minimum_release_age` | Apply stricter cutoffs to the relevant language or tool during candidate selection and installation |

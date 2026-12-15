@@ -1,6 +1,6 @@
 # 設定
 
-depup 自身の設定ファイルは 2 つあります。自分用のデフォルトを書くグローバル設定ファイルと、モノレポで処理するディレクトリを並べる `.depup` です。このほか、プロジェクトの pnpm・Bun・mise の設定に書かれた最小公開期間も適用されます。`--age` やグローバル設定との優先順位は「[適用される age の優先順位](usage.ja.md#適用される-age-の優先順位)」を参照してください。
+共通の設定を `~/.config/depup/config.toml` に、例外の絞り込みと mise の更新幅を `.depup.toml` に、モノレポで処理するディレクトリを `.depup` に書きます。プロジェクト設定と `--age` の関係は「[適用される age の優先順位](usage.ja.md#適用される-age-の優先順位)」を参照してください。
 
 ## グローバル設定ファイル
 
@@ -45,6 +45,7 @@ osv_risk_tradeoff = true
 # 自己申告の repository URL は根拠にしません。詳細は docs/configuration.ja.md を参照してください。
 # [age_exempt]
 # github = ["example-dev"]
+# packages = [{ source = "mise", package = "pnpm", version = "10.30.1" }]
 ```
 
 ファイルにないキーには、組み込みデフォルト（`age = "1w"`、`osv = true`、`osv_risk_tradeoff = true`、`max_change` の制限なし）が使われます。ファイルを作成・読み込み・解析できない場合は、警告を表示して組み込みデフォルトを使います。ファイルは UTF-8 のテキストで書いてください。UTF-8 でないファイル（Windows PowerShell 5.1 の `>` が書く UTF-16 など）も同じく警告します。値が不正なキー（`age = "abc"` など）は、警告を表示したうえで、そのキーだけを組み込みデフォルトに戻します。
@@ -66,13 +67,63 @@ github = ["example-dev", "example-org"]
 
 既定では例外は空です。ログイン名を完全一致で照合し、大文字・小文字は区別しません。不正な名前は警告して除外します。`age_exempt` テーブルの形式やキーが不正な場合も、例外だけを無効にし、他の設定は維持します。
 
-対応する根拠は、crates.io の版ごとの公開者情報（GitHub ログイン名の一致が確認された `published_by`、または GitHub Trusted Publishing）と、Go・Swift の GitHub 取得元です。パッケージ名、別レジストリの同名アカウント、現在のクレート所有者一覧、自己申告の repository URL からは GitHub の身元を判断しません。他のレジストリには通常の age 制限を適用し、対象に含まれる場合は通知します。
+対応する根拠は、crates.io の版ごとの公開者情報（GitHub ログイン名の一致が確認された `published_by`、または GitHub Trusted Publishing）と、Go・Swift の GitHub 取得元です。パッケージ名、別レジストリの同名アカウント、現在のクレート所有者一覧、自己申告の repository URL からは GitHub の身元を判断しません。PyPI では、後述のとおりプロジェクトで指定したパッケージについて公開者を確認できます。
 
 例外にした owner の Swift の依存では、タグの公開日を取得しません。
 
 例外が外すのは公開期間の制限だけです。ピン留め、バージョン範囲、プレリリースの扱い、`--max-change`、OSV チェックは引き続き適用します。プロジェクトに明示された `minimumReleaseAge` は優先され、グローバルの例外を無効にします。Git 依存は従来から公開期間の制限対象外です。
 
 候補選択、Tauri の同期、`--install` 後の Rust lockfile 監査で同じ設定を使い、推移依存のクレートにも適用します。例外で更新する場合はテキスト出力に根拠を表示し、JSON 出力には `identity` と `evidence` を持つ `age_exemption` オブジェクトを追加します。
+
+## 配布元とパッケージ名による age の例外
+
+`~/.config/depup/config.toml` で、信頼する配布元とパッケージ名を組にして指定します。`version` を省略すると、将来の管理者が公開する版も含め、ほかの更新条件を満たす全版に適用します。`github` の設定とは独立した許可です。対象を限定したい場合は版を明記してください。
+
+```toml
+[age_exempt]
+packages = [
+  { source = "mise", package = "pnpm", version = "10.30.1" },
+  { source = "npm", package = "@team/widget" },
+  { source = "pypi", package = "miwake", version = "26.12.114" },
+  { source = "github-actions", package = "actions/checkout", version = "v5.0.0" },
+]
+```
+
+| 配布元 | パッケージの指定 |
+|---|---|
+| `npm` | スコープを含む公開 npm 名。pnpm・Bun で入れるパッケージも対象 |
+| `pypi` | extras を除いた配布名。`A_B`、`a.b`、`a-b` は同じ名前として照合 |
+| `crates-io` | 別名で参照する場合も公開時のクレート名 |
+| `go` | `/v2` などを含むモジュールパス。版の先頭の `v` は保持 |
+| `rubygems` | gem 名 |
+| `packagist` | `vendor/package`。版の先頭の `v` は除く |
+| `maven-central`、`google-maven`、`gradle-plugins` | 設定順でその版を最初に掲載したリポジトリの `group:artifact` |
+| `gradle` | `gradle:wrapper` |
+| `swift` | GitHub の `owner/repo`。版は `1.2.0` のように正規化した値 |
+| `mise` | バックエンドやオプションを含むツールのキー。`pnpm` と `npm:pnpm` は別扱い |
+| `github-actions` | アクションや再利用ワークフローの `owner/repo`。版は先頭の `v` も含む実際のタグ名 |
+
+プロジェクトで範囲を絞る場合は `.depup.toml` の `[age_exempt]` に `packages` を書きます。パッケージ指定と公開者指定の両方に適用され、空配列で全例外を無効にできます。親と子に指定があれば両方が許可した版だけが対象です。プロジェクト側から信頼するパッケージやアカウントを追加することはできません。名前と版は完全一致で、ワイルドカードや範囲は使えません。明示された待機期間が優先されます。
+
+### PyPI の公開者を確認する場合
+
+グローバル設定に GitHub の所有者を、プロジェクト設定に配布名を書きます。公開者の確認を必須にする場合は、同じパッケージをグローバルの `packages` に書かないでください。そちらに書くと、公開者にかかわらず許可されます。
+
+```toml
+# ~/.config/depup/config.toml
+[age_exempt]
+github = ["pypa"]
+```
+
+```toml
+# .depup.toml
+[age_exempt]
+packages = [{ source = "pypi", package = "sampleproject", version = "4.0.0" }]
+```
+
+[PyPI の Integrity API](https://docs.pypi.org/api/integrity/) が返す検証済みの証明について、公開元リポジトリと各ファイルの名前・SHA-256 を照合します。署名の検証は PyPI に委ねます。撤回されていない全ファイルで同じリポジトリを確認できなければ、通常の待機期間を適用します。uv の一時的な期限は最後のファイルの公開時刻から決めるので、後から公開された Windows 用 wheel も対象です。同期前にロックされたファイルの URL とハッシュを確認します。
+
+テキストには例外の根拠を、JSON には更新やワークフロー参照ごとの `age_exemption` と、監査したロックで例外を適用した `lock_age_exemptions` を出します。パッケージマネージャーごとの範囲は[推移的依存と age フィルター](usage.ja.md#推移的依存と-age-フィルター)を参照してください。
 
 ## mise のツールごとに更新幅を設定する
 
