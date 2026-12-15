@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "depup"
-version = "26.12.107"
+version = "26.12.108"
 dependencies = [
  "anyhow",
  "assert_cmd",
