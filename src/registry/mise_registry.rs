@@ -225,11 +225,15 @@ impl RegistryAdapter for MiseAdapter {
         let mut versions = self.list(package, self.cutoff).await?;
         // 既定の結果を残し、明示的に許可した版だけを追加する。日付のない backend も対象。
         if self.cutoff.is_some()
-            && self
+            && (self
                 .exemptions
-                .packages
-                .iter()
-                .any(|p| p.source == crate::update::Source::Mise && p.package == package)
+                .owner_evidence(crate::update::Source::Mise, package)
+                .is_some()
+                || self
+                    .exemptions
+                    .packages
+                    .iter()
+                    .any(|p| p.source == crate::update::Source::Mise && p.package == package))
         {
             for version in self.list(package, None).await? {
                 if self
@@ -452,10 +456,9 @@ fi
 "#,
             0o700,
         );
-        let config: crate::global_config::GlobalConfig = toml::from_str(
-            "[age_exempt]\npackages=[{source='mise',package='npm:tool',version='1.0.1'}]",
-        )
-        .unwrap();
+        let config: crate::global_config::GlobalConfig =
+            toml::from_str("[age_exempt.mise]\npackages=[{name='npm:tool',version='1.0.1'}]")
+                .unwrap();
         let adapter = MiseAdapter {
             program: script.to_string_lossy().into(),
             ..MiseAdapter::for_project(dir.path(), Some(Utc::now()))

@@ -41,11 +41,14 @@ osv_risk_tradeoff = true
 # 実行ごとに --max-change <LEVEL> で上書きできます。
 # max_change = "minor"
 
-# 確認済みの GitHub の身元で公開された版を、公開期間の制限から除外します。
-# 自己申告の repository URL は根拠にしません。詳細は docs/configuration.ja.md を参照してください。
-# [age_exempt]
-# github = ["example-dev"]
-# packages = [{ source = "mise", package = "pnpm", version = "10.30.1" }]
+# 配布元ごとの待機期間の例外。どちらか一方だけでも指定できます。
+# owners では現在の所有者全員を照合します。詳細は docs/configuration.ja.md を参照してください。
+# [age_exempt.pypi]
+# owners = ["example-dev"]
+# packages = ["example-package", { name = "another", version = "1.2.3" }]
+#
+# [age_exempt.mise]
+# packages = ["pnpm"]
 ```
 
 ファイルにないキーには、組み込みデフォルト（`age = "1w"`、`osv = true`、`osv_risk_tradeoff = true`、`max_change` の制限なし）が使われます。ファイルを作成・読み込み・解析できない場合は、警告を表示して組み込みデフォルトを使います。ファイルは UTF-8 のテキストで書いてください。UTF-8 でないファイル（Windows PowerShell 5.1 の `>` が書く UTF-16 など）も同じく警告します。値が不正なキー（`age = "abc"` など）は、警告を表示したうえで、そのキーだけを組み込みデフォルトに戻します。
@@ -75,19 +78,51 @@ github = ["example-dev", "example-org"]
 
 候補選択、Tauri の同期、`--install` 後の Rust lockfile 監査で同じ設定を使い、推移依存のクレートにも適用します。例外で更新する場合はテキスト出力に根拠を表示し、JSON 出力には `identity` と `evidence` を持つ `age_exemption` オブジェクトを追加します。
 
-## 配布元とパッケージ名による age の例外
+## 配布元ごとにオーナーやパッケージを信頼する
 
-`~/.config/depup/config.toml` で、信頼する配布元とパッケージ名を組にして指定します。`version` を省略すると、将来の管理者が公開する版も含め、ほかの更新条件を満たす全版に適用します。`github` の設定とは独立した許可です。対象を限定したい場合は版を明記してください。
+`~/.config/depup/config.toml` に、待機期間を免除したい配布元だけを書きます。たとえば、PyPI と crates.io の両方で `owayo` が単独所有するパッケージを信頼する設定です。新しいパッケージも自動で対象になります。
 
 ```toml
-[age_exempt]
-packages = [
-  { source = "mise", package = "pnpm", version = "10.30.1" },
-  { source = "npm", package = "@team/widget" },
-  { source = "pypi", package = "miwake", version = "26.12.114" },
-  { source = "github-actions", package = "actions/checkout", version = "v5.0.0" },
-]
+[age_exempt.pypi]
+owners = ["owayo"]
+
+[age_exempt.crates-io]
+owners = ["owayo"]
 ```
+
+特定のパッケージだけなら `packages` を使います。同じ配布元で両方を使う場合は、次のように一つの表にまとめます。
+
+```toml
+[age_exempt.pypi]
+owners = ["owayo"]
+packages = ["foo", { name = "bar", version = "1.2.3" }]
+
+[age_exempt.mise]
+packages = ["pnpm"]
+
+[age_exempt.npm]
+packages = ["@team/widget"]
+```
+
+- `owners` は現在のオーナーが1人以上いて、**全員**がその配布元のリストに入っている場合だけ許可します。共同所有者が増えた場合は次回の確認で判定が変わります。所有者が不明、一覧が空、応答が不完全な場合は通常の待機期間を守ります。
+- `packages` は独立した許可です。例ではオーナーにかかわらず `foo` の全版と `bar` の `1.2.3` を許可します。将来の所有者の版も含みます。`owners` による許可を特定の版に絞る場合は、後述のプロジェクト設定を使います。
+- 現在の所有者と過去の版を公開した人は異なることがあります。公開者の確認が必要なら、該当パッケージには[公開者の設定](#確認済みの公開者による-age-の例外)だけを使います。すべての例外は age だけに作用し、OSV、ピン留め、版の制約、プロジェクトで明示した待機期間は維持します。
+
+### オーナーの確認方法
+
+| 配布元 | `owners` に指定する名前 |
+|---|---|
+| `pypi` | [PyPI](https://docs.pypi.org/api/json/#ownership) の `Owner` のユーザー名。所有組織は `org:pypa` の形式で別に指定。`Maintainer` は対象外 |
+| `crates-io` | [所有者一覧](https://doc.rust-lang.org/cargo/reference/registry-web-api.html#owners-list)のログイン名。チームは `github:org:team` の完全な名前 |
+| `npm` | [npm owner](https://docs.npmjs.com/cli/commands/npm-owner/) のアカウント名。レジストリが返すパッケージ全体の `maintainers` を使用 |
+| `rubygems` | [RubyGems](https://guides.rubygems.org/rubygems-org-api/) の `owner` 権限を持つアカウントの `handle` |
+| `packagist` | [Packagist](https://packagist.org/apidoc) のパッケージの全 `maintainers` のユーザー名 |
+| `go`、`swift`、`github-actions` | [GitHub API](https://docs.github.com/en/rest/repos/repos#get-a-repository) で取得元と一致した現在の所有者。Go は `github.com/owner/repo` 配下のモジュールが対象 |
+| `mise` | `github:owner/repo` と `ubi:owner/repo` の GitHub 所有者。`npm:`、`cargo:`、`pipx:`、`gem:`、`go:` は対応する配布元の `owners` を使用 |
+
+npm、RubyGems、Packagist は名前の大文字・小文字を区別します。ほかは区別しません。作者欄やリポジトリ欄、スコープの名前だけから所有者を推測しません。Maven、Gradle、GitHub 以外の Go、mise の短縮名や取得元が不明なオプション付きツールでは `packages` を使います。
+
+### パッケージの指定
 
 | 配布元 | パッケージの指定 |
 |---|---|
@@ -103,11 +138,13 @@ packages = [
 | `mise` | バックエンドやオプションを含むツールのキー。`pnpm` と `npm:pnpm` は別扱い |
 | `github-actions` | アクションや再利用ワークフローの `owner/repo`。版は先頭の `v` も含む実際のタグ名 |
 
-プロジェクトで範囲を絞る場合は `.depup.toml` の `[age_exempt]` に `packages` を書きます。パッケージ指定と公開者指定の両方に適用され、空配列で全例外を無効にできます。親と子に指定があれば両方が許可した版だけが対象です。プロジェクト側から信頼するパッケージやアカウントを追加することはできません。名前と版は完全一致で、ワイルドカードや範囲は使えません。明示された待機期間が優先されます。
+### プロジェクトで範囲を絞る
+
+`.depup.toml` に同じ形式で `packages` だけを書きます。指定すると、そのプロジェクトでは列挙した配布元・パッケージ・版だけが、利用者の許可の範囲内で対象になります。親と子の両方に指定があれば共通の範囲に絞ります。空の `[age_exempt]` で全例外を無効にできます。プロジェクトから信頼を追加することはできません。名前と版は完全一致で、ワイルドカードや範囲は使えません。
 
 ### PyPI の公開者を確認する場合
 
-グローバル設定に GitHub の所有者を、プロジェクト設定に配布名を書きます。公開者の確認を必須にする場合は、同じパッケージをグローバルの `packages` に書かないでください。そちらに書くと、公開者にかかわらず許可されます。
+グローバル設定に GitHub の所有者を、プロジェクト設定に配布名を書きます。公開者の確認を必須にする場合は、同じパッケージをグローバルの `packages` や `owners` の対象に含めないでください。含めると、公開者にかかわらず許可されます。
 
 ```toml
 # ~/.config/depup/config.toml
@@ -117,8 +154,8 @@ github = ["pypa"]
 
 ```toml
 # .depup.toml
-[age_exempt]
-packages = [{ source = "pypi", package = "sampleproject", version = "4.0.0" }]
+[age_exempt.pypi]
+packages = [{ name = "sampleproject", version = "4.0.0" }]
 ```
 
 [PyPI の Integrity API](https://docs.pypi.org/api/integrity/) が返す検証済みの証明について、公開元リポジトリと各ファイルの名前・SHA-256 を照合します。署名の検証は PyPI に委ねます。撤回されていない全ファイルで同じリポジトリを確認できなければ、通常の待機期間を適用します。uv の一時的な期限は最後のファイルの公開時刻から決めるので、後から公開された Windows 用 wheel も対象です。同期前にロックされたファイルの URL とハッシュを確認します。

@@ -19,13 +19,16 @@ pub(crate) fn read_mise_change_limits(
 pub(crate) fn age_limits(
     project: &Path,
 ) -> Result<Option<Vec<crate::update::TrustedPackage>>, String> {
-    let mut rules = read_project_config(project)?
-        .age_exempt
-        .map(|table| table.packages);
+    let mut rules = read_project_config(project)?.age_exempt.map(|tables| {
+        tables
+            .into_iter()
+            .flat_map(|(source, table)| table.packages.into_iter().map(move |p| p.resolve(source)))
+            .collect::<Vec<_>>()
+    });
     if let Some(packages) = &mut rules
         && !packages.iter_mut().all(|p| p.validate())
     {
-        return Err("invalid age_exempt.packages in .depup.toml".into());
+        return Err("invalid package under age_exempt in .depup.toml".into());
     }
     Ok(rules)
 }
@@ -33,13 +36,13 @@ pub(crate) fn age_limits(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgeLimits {
-    packages: Vec<crate::update::TrustedPackage>,
+    packages: Vec<crate::update::trusted::PackageSpec>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProjectConfig {
-    age_exempt: Option<AgeLimits>,
+    age_exempt: Option<BTreeMap<crate::update::Source, AgeLimits>>,
     mise: MiseConfig,
 }
 

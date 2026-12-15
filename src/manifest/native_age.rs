@@ -68,16 +68,16 @@ pub(crate) fn native_min_age(
 /// 別のインデックスやパス依存に PyPI 用の例外を注入しない。
 pub(crate) fn restrict_pypi(dir: &Path, rules: &mut crate::update::AgeExemptions) {
     use crate::update::Source;
-    let mut names = rules
-        .packages
-        .iter()
-        .chain(rules.limits.iter().flatten())
-        .filter(|p| p.source == Source::Pypi)
-        .map(|p| p.package.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    if names.is_empty() {
+    if !rules.owners.contains_key(&Source::Pypi)
+        && !rules
+            .packages
+            .iter()
+            .chain(rules.limits.iter().flatten())
+            .any(|p| p.source == Source::Pypi)
+    {
         return;
     }
+    let mut public = true;
     let pypi = |url: &str| url.trim_end_matches('/') == "https://pypi.org/simple";
     if [
         "UV_INDEX",
@@ -92,7 +92,7 @@ pub(crate) fn restrict_pypi(dir: &Path, rules: &mut crate::update::AgeExemptions
             .iter()
             .any(|key| std::env::var(key).is_ok_and(|url| !pypi(&url)))
     {
-        names.clear();
+        public = false;
     }
     let mut paths: Vec<_> = dir
         .ancestors()
@@ -105,19 +105,19 @@ pub(crate) fn restrict_pypi(dir: &Path, rules: &mut crate::update::AgeExemptions
         .unwrap_or_else(|| vec![PathBuf::from("/etc")]);
     paths.extend(system.iter().map(|dir| dir.join("uv/uv.toml")));
     for path in paths {
-        if names.is_empty() {
+        if !public {
             break;
         }
         let text = match std::fs::read_to_string(&path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                names.clear();
+                public = false;
                 break;
             }
         };
         let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
-            names.clear();
+            public = false;
             break;
         };
         let table = if path.ends_with("pyproject.toml") {
@@ -147,19 +147,25 @@ pub(crate) fn restrict_pypi(dir: &Path, rules: &mut crate::update::AgeExemptions
                 })
             })
         {
-            names.clear();
+            public = false;
             break;
         }
         for key in ["sources", "exclude-newer-package"] {
             if let Some(table) = table.get(key).and_then(toml::Value::as_table) {
                 for name in table.keys() {
-                    names.remove(&super::normalize_python_package_name(name));
+                    rules
+                        .excluded_pypi
+                        .insert(super::normalize_python_package_name(name));
                 }
             }
         }
     }
-    let permitted =
-        |p: &crate::update::TrustedPackage| p.source != Source::Pypi || names.contains(&p.package);
+    if !public {
+        rules.owners.remove(&Source::Pypi);
+    }
+    let permitted = |p: &crate::update::TrustedPackage| {
+        p.source != Source::Pypi || (public && !rules.excluded_pypi.contains(&p.package))
+    };
     rules.packages.retain(permitted);
     if let Some(limits) = &mut rules.limits {
         limits.retain(permitted);

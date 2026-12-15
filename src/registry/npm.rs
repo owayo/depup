@@ -19,11 +19,16 @@ const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org";
 /// npm レジストリアダプタ
 pub struct NpmAdapter {
     client: HttpClient,
+    owners: Option<crate::update::owners::OwnerCache>,
 }
 
 /// npm パッケージメタデータレスポンス
 #[derive(Debug, Deserialize)]
 struct NpmPackageResponse {
+    #[serde(default)]
+    name: Value,
+    #[serde(default)]
+    maintainers: Value,
     /// ディストリビューションタグ (latest, next 等)
     #[serde(rename = "dist-tags")]
     dist_tags: HashMap<String, String>,
@@ -38,6 +43,10 @@ struct NpmPackageResponse {
 /// lock の監査では latest や deprecated に関わらず、固定された版の公開日を読む。
 #[derive(Debug, Deserialize)]
 struct NpmPublicationResponse {
+    #[serde(default)]
+    name: Value,
+    #[serde(default)]
+    maintainers: Value,
     #[serde(default)]
     time: HashMap<String, Value>,
 }
@@ -115,7 +124,49 @@ impl NpmPackageResponse {
 impl NpmAdapter {
     /// 新しい npm アダプタを作成
     pub fn new(client: HttpClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            owners: None,
+        }
+    }
+
+    pub(crate) fn with_owners(mut self, rules: &crate::update::AgeExemptions) -> Self {
+        if rules.owners.contains_key(&crate::update::Source::Npm) {
+            self.owners = Some(rules.verified.clone());
+        }
+        self
+    }
+
+    async fn metadata<T: serde::de::DeserializeOwned>(
+        &self,
+        package: &str,
+    ) -> Result<(T, bool), RegistryError> {
+        self.validate_package_name(package)?;
+        let url = self.build_url(package);
+        let response = self
+            .client
+            .get_with_context(&url, package, self.registry_name())
+            .await?;
+        let original = response.url().as_str() == url;
+        let data = response
+            .json()
+            .await
+            .map_err(|error| RegistryError::InvalidResponse {
+                package: package.into(),
+                registry: self.registry_name().into(),
+                message: error.to_string(),
+            })?;
+        Ok((data, original))
+    }
+
+    fn record_owners(&self, package: &str, name: &Value, maintainers: &Value) {
+        if let Some(cache) = &self.owners {
+            cache.record(
+                crate::update::Source::Npm,
+                package,
+                super::owners::npm(package, name, maintainers),
+            );
+        }
     }
 
     /// 更新候補の除外規則を通さず、インストール済みの版を照合する公開日を取得する。
@@ -123,11 +174,10 @@ impl NpmAdapter {
         &self,
         package: &str,
     ) -> Result<HashMap<String, DateTime<Utc>>, RegistryError> {
-        self.validate_package_name(package)?;
-        let response: NpmPublicationResponse = self
-            .client
-            .get_json(&self.build_url(package), package, self.registry_name())
-            .await?;
+        let (response, original) = self.metadata::<NpmPublicationResponse>(package).await?;
+        if original {
+            self.record_owners(package, &response.name, &response.maintainers);
+        }
         Ok(response.into_publication_dates())
     }
 
@@ -209,14 +259,10 @@ impl RegistryAdapter for NpmAdapter {
     }
 
     async fn fetch_versions(&self, package: &str) -> Result<Vec<VersionInfo>, RegistryError> {
-        self.validate_package_name(package)?;
-
-        let url = self.build_url(package);
-        let response: NpmPackageResponse = self
-            .client
-            .get_json(&url, package, self.registry_name())
-            .await?;
-
+        let (response, original) = self.metadata::<NpmPackageResponse>(package).await?;
+        if original {
+            self.record_owners(package, &response.name, &response.maintainers);
+        }
         Ok(response.into_versions())
     }
 }

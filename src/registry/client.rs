@@ -214,7 +214,7 @@ impl HttpClient {
     }
 
     /// `get_with_context` と同じだが、再試行を含む各送信の前に `before_send` を待つ
-    async fn get_with_context_paced<F, Fut>(
+    pub(super) async fn get_with_context_paced<F, Fut>(
         &self,
         url: &str,
         package: &str,

@@ -1,8 +1,10 @@
 //! 設定された身元と、レジストリが確認した公開者・取得元を照合する age ポリシー。
 
+use super::owners::OwnerCache;
 use crate::domain::Language;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::{Source, TrustedPackage, VersionInfo};
@@ -41,6 +43,19 @@ impl AgePolicy {
         if let Some(limits) = &other.exemptions.limits {
             self.exemptions.restrict(limits);
         }
+        self.exemptions.owners.retain(|source, owners| {
+            let Some(allowed) = other.exemptions.owners.get(source) else {
+                return false;
+            };
+            owners.retain(|o| allowed.contains(o));
+            !owners.is_empty()
+        });
+        self.exemptions
+            .npm_sources
+            .extend(other.exemptions.npm_sources.iter().cloned());
+        self.exemptions
+            .excluded_pypi
+            .extend(other.exemptions.excluded_pypi.iter().cloned());
         self.exemptions.github.retain(|login| {
             other
                 .exemptions
@@ -69,28 +84,67 @@ impl PublisherEvidence {
     }
 }
 
-/// age だけを免除する身元。アカウントは利用者の設定に閉じる。
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RegistryRules {
+    owners: Vec<String>,
+    packages: Vec<super::trusted::PackageSpec>,
+}
+
+#[derive(Deserialize)]
+struct Settings {
+    #[serde(default)]
+    github: Vec<String>,
+    #[serde(flatten)]
+    registries: BTreeMap<Source, RegistryRules>,
+}
+
+/// 設定は配布元ごとにまとめ、判定時には名前指定と Owner 指定を独立に照合する。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "Settings")]
 pub struct AgeExemptions {
-    #[serde(default)]
     pub github: Vec<String>,
-    #[serde(default)]
     pub packages: Vec<TrustedPackage>,
+    pub owners: BTreeMap<Source, BTreeSet<String>>,
+    pub(crate) verified: OwnerCache,
+    pub(crate) npm_sources: Vec<std::sync::Arc<crate::registry_sources::NodeSources>>,
+    pub(crate) excluded_pypi: BTreeSet<String>,
+    pub(crate) excluded_owner_keys: BTreeSet<String>,
     /// プロジェクトが絞り込んだ範囲。None は制限なし、空は全面禁止。
-    #[serde(skip)]
     pub(crate) limits: Option<Vec<TrustedPackage>>,
-    #[serde(skip)]
-    pub(crate) pypi:
-        std::collections::BTreeMap<String, std::sync::Arc<crate::registry::PypiReleases>>,
+    pub(crate) pypi: BTreeMap<String, std::sync::Arc<crate::registry::PypiReleases>>,
+}
+
+impl From<Settings> for AgeExemptions {
+    fn from(settings: Settings) -> Self {
+        let mut rules = Self {
+            github: settings.github,
+            ..Default::default()
+        };
+        for (source, table) in settings.registries {
+            rules
+                .packages
+                .extend(table.packages.into_iter().map(|p| p.resolve(source)));
+            if !table.owners.is_empty() {
+                rules
+                    .owners
+                    .insert(source, table.owners.into_iter().collect());
+            }
+        }
+        rules
+    }
 }
 
 impl AgeExemptions {
     pub fn is_empty(&self) -> bool {
-        self.github.is_empty() && self.packages.is_empty()
+        self.github.is_empty() && self.packages.is_empty() && self.owners.is_empty()
     }
 
     pub(crate) fn restrict(&mut self, limits: &[TrustedPackage]) {
+        if limits.is_empty() {
+            self.owners.clear();
+            self.github.clear();
+        }
         self.packages = TrustedPackage::intersection(&self.packages, limits);
         self.limits = Some(match &self.limits {
             None => limits.to_vec(),
@@ -117,13 +171,11 @@ impl AgeExemptions {
     }
 
     pub(crate) fn validate(&mut self) {
+        self.validate_owners();
         self.packages.retain_mut(|p| {
             let valid = p.validate();
             if !valid {
-                eprintln!(
-                    "Warning: invalid package in age_exempt.packages: {:?}",
-                    p.package
-                );
+                eprintln!("Warning: invalid package under age_exempt: {:?}", p.package);
             }
             valid
         });
@@ -163,7 +215,9 @@ impl AgeExemptions {
             return None;
         }
         let source = Source::for_version(language, package, version)?;
-        if !self.in_scope(source, package, &version.version) {
+        if !self.in_scope(source, package, &version.version)
+            || (source == Source::Rubygems && self.excluded_owner_keys.contains(package))
+        {
             return None;
         }
         if source == Source::Pypi {
@@ -173,7 +227,7 @@ impl AgeExemptions {
                 .get(&name)?
                 .exemption(self, &name, &version.version);
         }
-        if let Some(reason) = self.explicit(source, package, &version.version) {
+        if let Some(reason) = self.package_or_owner(source, package, &version.version) {
             return Some(reason);
         }
         let (owner, evidence) = match language {

@@ -42,11 +42,14 @@ osv_risk_tradeoff = true
 # Override per-run with --max-change <LEVEL>.
 # max_change = "minor"
 
-# Exempt releases published by verified GitHub identities from age filtering.
-# Self-declared repository URLs do not qualify. See docs/configuration.md.
-# [age_exempt]
-# github = ["example-dev"]
-# packages = [{ source = "mise", package = "pnpm", version = "10.30.1" }]
+# Optional age exceptions by registry. Either rule can be used on its own.
+# All current owners must be listed. See docs/configuration.md.
+# [age_exempt.pypi]
+# owners = ["example-dev"]
+# packages = ["example-package", { name = "another", version = "1.2.3" }]
+#
+# [age_exempt.mise]
+# packages = ["pnpm"]
 ```
 
 A key that is missing from the file falls back to the built-in default (`age = "1w"`, `osv = true`, `osv_risk_tradeoff = true`, no `max_change` limit). If the file cannot be created, read, or parsed, depup prints a warning and uses the built-in defaults. Write the file as UTF-8 text; a file that is not UTF-8 (such as the UTF-16 that `>` writes in Windows PowerShell 5.1) is reported the same way. If a single value is invalid (such as `age = "abc"`), depup prints a warning and uses the built-in default for that setting only.
@@ -76,19 +79,51 @@ Exemptions affect only release age. Pinned dependencies, version ranges, prerele
 
 The same policy applies to candidate selection, Tauri synchronization, and the Rust lockfile audit after `--install`, including transitive crates. Text output identifies an exempt update; JSON adds an `age_exemption` object with `identity` and `evidence` only when an update uses the exemption.
 
-## Age exemptions by source and package
+## Trust owners and packages by source
 
-In `~/.config/depup/config.toml`, explicitly allow a package on a particular source. Omitting `version` allows every eligible version, including releases by future maintainers. These entries work independently of `github`. Use an exact version to limit that trust.
+In `~/.config/depup/config.toml`, add a table for each source you trust. This example exempts packages solely owned by `owayo` on PyPI and crates.io from the waiting period. New packages qualify automatically.
 
 ```toml
-[age_exempt]
-packages = [
-  { source = "mise", package = "pnpm", version = "10.30.1" },
-  { source = "npm", package = "@team/widget" },
-  { source = "pypi", package = "miwake", version = "26.12.114" },
-  { source = "github-actions", package = "actions/checkout", version = "v5.0.0" },
-]
+[age_exempt.pypi]
+owners = ["owayo"]
+
+[age_exempt.crates-io]
+owners = ["owayo"]
 ```
+
+For individual packages, use `packages` alone. To use both rules on one source, put them in the same table.
+
+```toml
+[age_exempt.pypi]
+owners = ["owayo"]
+packages = ["foo", { name = "bar", version = "1.2.3" }]
+
+[age_exempt.mise]
+packages = ["pnpm"]
+
+[age_exempt.npm]
+packages = ["@team/widget"]
+```
+
+- `owners` requires a nonempty list of current owners. **Every owner** must be trusted on that source. depup checks again on the next run. An unknown, empty or incomplete response leaves the normal waiting period in place.
+- `packages` grants an independent exception. The example permits all versions of `foo` and version `1.2.3` of `bar` regardless of who owns them, including future owners. Use the project settings below to limit an owner grant to particular versions.
+- Current owners can differ from the publisher of a release. To require publisher verification, use only the [publisher rule](#age-exemptions-by-verified-publisher) for that package. Exemptions affect age alone. OSV, pins, version constraints and explicit project cooldowns still apply.
+
+### How depup checks ownership
+
+| Source | Names to list in `owners` |
+|---|---|
+| `pypi` | [PyPI](https://docs.pypi.org/api/json/#ownership) usernames with the `Owner` role. Include an owning organization separately as `org:pypa`. The `Maintainer` role is excluded. |
+| `crates-io` | Logins from the [owners list](https://doc.rust-lang.org/cargo/reference/registry-web-api.html#owners-list). Use the full `github:org:team` name for teams. |
+| `npm` | [npm owner](https://docs.npmjs.com/cli/commands/npm-owner/) accounts from the registry's top-level `maintainers` list. |
+| `rubygems` | [RubyGems](https://guides.rubygems.org/rubygems-org-api/) handles with the `owner` role. |
+| `packagist` | All package `maintainers` reported by [Packagist](https://packagist.org/apidoc). |
+| `go`, `swift`, `github-actions` | Current owner of the matching repository from the [GitHub API](https://docs.github.com/en/rest/repos/repos#get-a-repository). Go covers modules under `github.com/owner/repo`. |
+| `mise` | GitHub owners for `github:owner/repo` and `ubi:owner/repo`. Explicit `npm:`, `cargo:`, `pipx:`, `gem:` and `go:` keys use `owners` from the corresponding source. |
+
+Names are case-sensitive for npm, RubyGems and Packagist and case-insensitive elsewhere. depup ignores author fields, self-reported repository links and scope names as proof of ownership. Use `packages` for Maven, Gradle, Go outside GitHub, mise shorthand and tools with ambiguous source options.
+
+### Package identifiers
 
 | Source | Package identifier |
 |---|---|
@@ -104,11 +139,13 @@ packages = [
 | `mise` | Exact tool key including any backend and options. `pnpm` and `npm:pnpm` are separate. |
 | `github-actions` | GitHub `owner/repo` for actions and reusable workflows. Use the actual tag including `v` when present. |
 
-To narrow these rules in a project, put an `[age_exempt]` table with `packages` in `.depup.toml`. Each list limits both package and publisher exemptions. An empty list disables them. Parent and child lists must both allow the release. A checkout cannot add a trusted package or account. Names and versions are exact, with no globs or ranges. Project cooldowns still take priority.
+### Narrow the scope in a project
+
+Use the same tables with only `packages` in `.depup.toml`. Once present, this list restricts every global grant to the specified sources, names and versions. Parent and child lists must both allow a release. An empty `[age_exempt]` disables all exceptions. A checkout cannot add trusted accounts or packages. Names and versions are exact, with no globs or ranges.
 
 ### Require a verified PyPI publisher
 
-For publisher verification, list a GitHub owner globally and the distribution in the project. Leave that package out of the global `packages` list, since an explicit package rule grants an independent exception.
+For publisher verification, list a GitHub owner globally and the distribution in the project. Ensure that no global `packages` or `owners` rule grants an independent exception for that package.
 
 ```toml
 # ~/.config/depup/config.toml
@@ -118,8 +155,8 @@ github = ["pypa"]
 
 ```toml
 # .depup.toml
-[age_exempt]
-packages = [{ source = "pypi", package = "sampleproject", version = "4.0.0" }]
+[age_exempt.pypi]
+packages = [{ name = "sampleproject", version = "4.0.0" }]
 ```
 
 depup relies on [PyPI's Integrity API](https://docs.pypi.org/api/integrity/) for verified attestations. It checks the publishing repository, filename and SHA-256 in each publication statement. All non-yanked files must agree on one repository. Missing or inconsistent evidence keeps the normal cutoff. depup relies on PyPI for signature verification. For uv, the last file upload determines the temporary deadline, so a later Windows wheel can be included. The locked URLs and hashes are checked before sync.

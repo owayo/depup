@@ -167,6 +167,29 @@ fn read_python_requirement(path: &Path) -> Result<Option<pep440_rs::VersionSpeci
 pub struct MiseParser;
 
 impl MiseParser {
+    /// 同じ backend 名でも配布元・API を差し替えるオプションがある場合は所有者を推定しない。
+    pub(crate) fn custom_backends(content: &str) -> BTreeSet<String> {
+        if looks_like_tool_versions(content) {
+            return BTreeSet::new();
+        }
+        let Ok(doc) = toml::from_str::<toml::Table>(content) else {
+            return BTreeSet::new();
+        };
+        doc.get("tools")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, tool)| {
+                let custom = tool.as_table().is_some_and(|opts| {
+                    opts.keys().any(|key| {
+                        !matches!(key.as_str(), "version" | "prefix" | "os" | "exe" | "bin")
+                    })
+                });
+                custom.then(|| name.trim().to_owned())
+            })
+            .collect()
+    }
+
     /// 内容に応じた実体パーサを返す
     fn delegate(content: &str) -> Box<dyn ManifestParser> {
         if looks_like_tool_versions(content) {
@@ -287,6 +310,15 @@ mod tests {
             read_mise_requires_python(&config, &python, &detected).unwrap(),
             Some(spec)
         );
+    }
+
+    #[test]
+    fn owner_check_excludes_alternate_mise_backends() {
+        let keys = MiseParser::custom_backends(
+            "[tools]\n'github:o/r'={ version='1.0',api_url='https://example.invalid/' }\n'npm:abc'='1.2.3'",
+        );
+        assert!(keys.contains("github:o/r"));
+        assert!(!keys.contains("npm:abc"));
     }
 
     #[test]

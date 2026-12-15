@@ -17,6 +17,7 @@ mod gradle_versions;
 mod maven_central;
 mod mise_registry;
 mod npm;
+pub(crate) mod owners;
 mod packagist;
 mod pypi;
 mod pypi_provenance;

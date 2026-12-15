@@ -60,11 +60,14 @@ osv_risk_tradeoff = true
 # Override per-run with --max-change <LEVEL>.
 # max_change = "minor"
 
-# Exempt releases published by verified GitHub identities from age filtering.
-# Self-declared repository URLs do not qualify. See docs/configuration.md.
-# [age_exempt]
-# github = ["example-dev"]
-# packages = [{ source = "mise", package = "pnpm", version = "10.30.1" }]
+# Optional age exceptions by registry. Either rule can be used on its own.
+# All current owners must be listed. See docs/configuration.md.
+# [age_exempt.pypi]
+# owners = ["example-dev"]
+# packages = ["example-package", { name = "another", version = "1.2.3" }]
+#
+# [age_exempt.mise]
+# packages = ["pnpm"]
 "#;
 
 /// `~/.config/depup/config.toml` の内容。

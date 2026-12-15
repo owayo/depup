@@ -1073,6 +1073,26 @@ priority = "primary"
 #[tokio::test]
 #[ignore = "requires uv, Python and network access to PyPI"]
 async fn uv_trusted_transitive_release_leaves_a_native_lock() {
+    uv_transitive_exception(
+        "[age_exempt]\ngithub=['pypa']",
+        "github:pypa/sampleproject",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires uv, Python and network access to PyPI"]
+async fn uv_discovers_owner_without_a_package_list() {
+    uv_transitive_exception(
+        "[age_exempt.pypi]\nowners=['org:pypa']",
+        "pypi:org:pypa",
+        false,
+    )
+    .await;
+}
+
+async fn uv_transitive_exception(settings: &str, identity: &str, publisher: bool) {
     use clap::Parser;
     use depup::{
         cli::CliArgs,
@@ -1104,11 +1124,13 @@ dependencies=["sampleproject>=4.0.0"]
 "#,
     )
     .unwrap();
-    fs::write(
-        root.join(".depup.toml"),
-        "[age_exempt]\npackages=[{source='pypi',package='SampleProject',version='4.0.0'}]\n",
-    )
-    .unwrap();
+    if publisher {
+        fs::write(
+            root.join(".depup.toml"),
+            "[age_exempt.pypi]\npackages=[{name='SampleProject',version='4.0.0'}]\n",
+        )
+        .unwrap();
+    }
     let uv = |args: &[&str]| {
         let result = Command::new("uv")
             .current_dir(root)
@@ -1129,7 +1151,7 @@ dependencies=["sampleproject>=4.0.0"]
         .to_std()
         .unwrap(),
     );
-    let config = toml::from_str("[age_exempt]\ngithub=['pypa']").unwrap();
+    let config = toml::from_str(settings).unwrap();
     let orchestrator = Orchestrator::new(args.clone())
         .unwrap()
         .with_global_config(Some(config));
@@ -1149,10 +1171,7 @@ dependencies=["sampleproject>=4.0.0"]
     );
     let entries = &result.summary.lock_age_exemptions;
     assert_eq!(entries.len(), 1);
-    assert_eq!(
-        entries[0].age_exemption.identity,
-        "github:pypa/sampleproject"
-    );
+    assert_eq!(entries[0].age_exemption.identity, identity);
     assert_eq!(entries[0].version, "4.0.0");
     assert!(
         !fs::read_to_string(root.join("uv.lock"))

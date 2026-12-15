@@ -238,10 +238,10 @@ mod tests {
         let mut args = CliArgs::parse_from(["depup"]);
         args.path = root.into();
         let config: GlobalConfig = toml::from_str(
-            "[age_exempt]\npackages=[{source='mise',package='pnpm'},{source='npm',package='pnpm'}]",
+            "[age_exempt.mise]\npackages=['pnpm']\n[age_exempt.npm]\npackages=['pnpm']",
         )
         .unwrap();
-        let local = "[age_exempt]\npackages=[{source='mise',package='pnpm',version='10.0.0'},{source='npm',package='other'}]";
+        let local = "[age_exempt.mise]\npackages=[{name='pnpm',version='10.0.0'}]\n[age_exempt.npm]\npackages=['other']";
         std::fs::write(member.join(".depup.toml"), local).unwrap();
         let now = Utc::now();
         let mut shared = resolve(&args, Some(&config), root, now).policy;
@@ -273,8 +273,9 @@ mod tests {
         );
         for local in [
             "[age_exempt]\ngithub=['other']",
-            "[age_exempt]\npackages=[]",
-            "[age_exempt]\npackages=[{source='npm',package='*'}]",
+            "[age_exempt.npm]\nowners=['other']\npackages=['pnpm']",
+            "[age_exempt.npm]\npackages=[]",
+            "[age_exempt.npm]\npackages=['*']",
         ] {
             std::fs::write(member.join(".depup.toml"), local).unwrap();
             assert!(

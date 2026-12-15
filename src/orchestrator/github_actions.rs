@@ -116,10 +116,21 @@ impl Resolver<'_> {
     fn exemption(&self, repo: &str, tag: &str) -> Option<crate::update::AgeExemption> {
         self.cutoff?;
         self.exemptions
-            .explicit(crate::update::Source::GithubActions, repo, tag)
+            .package_or_owner(crate::update::Source::GithubActions, repo, tag)
     }
 
     async fn resolve(&mut self, site: &Site<'_>) -> Result<ReferenceOutcome, String> {
+        let source = crate::update::Source::GithubActions;
+        if self.cutoff.is_some() && self.exemptions.wants_owners(source, site.repo) {
+            crate::registry::owners::github(
+                self.exemptions,
+                self.github,
+                source,
+                site.repo,
+                site.repo,
+            )
+            .await;
+        }
         let repo = site.repo.to_ascii_lowercase();
         let tags = match self.repos.entry(repo) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -179,7 +190,7 @@ impl Resolver<'_> {
             }
             let cutoff = self.cutoff.filter(|_| {
                 self.exemptions
-                    .explicit(crate::update::Source::GithubActions, site.repo, &tag.name)
+                    .package_or_owner(crate::update::Source::GithubActions, site.repo, &tag.name)
                     .is_none()
             });
             if tag.is_eligible(self.github, site.repo, cutoff).await? {

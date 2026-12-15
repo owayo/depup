@@ -50,6 +50,97 @@ impl Normalization {
         })
     }
 
+    /// 既存の公開 lock と uv が今回解決する推移依存から名前を集める。
+    /// dry-run は候補の発見だけに使う。実際の許可には PyPI の照合と lock の再検証が必要。
+    async fn discover(&self, cutoff: DateTime<Utc>) -> BTreeSet<String> {
+        use crate::manifest::ManifestParser;
+        let mut names = BTreeSet::new();
+        for member in &self.members {
+            if let Ok(content) = std::fs::read_to_string(member.join("pyproject.toml"))
+                && let Ok(deps) = crate::manifest::PyprojectTomlParser.parse(&content)
+            {
+                names.extend(
+                    deps.into_iter()
+                        .map(|dep| crate::manifest::normalize_python_package_name(&dep.name)),
+                );
+            }
+        }
+        if let Some(lock) = std::fs::read_to_string(&self.lock)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+            && let Some(packages) = lock.get("package").and_then(toml::Value::as_array)
+        {
+            for package in packages {
+                if package
+                    .get("source")
+                    .and_then(|s| s.get("registry"))
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|url| url.trim_end_matches('/') == "https://pypi.org/simple")
+                    && let Some(name) = package.get("name").and_then(toml::Value::as_str)
+                {
+                    // 古い lock の配布物がすべて期限内なら再照会しない。新しい版は dry-run から拾う。
+                    let mut files = package
+                        .get("sdist")
+                        .into_iter()
+                        .chain(
+                            package
+                                .get("wheels")
+                                .and_then(toml::Value::as_array)
+                                .into_iter()
+                                .flatten(),
+                        )
+                        .peekable();
+                    if files.peek().is_none()
+                        || files.any(|f| {
+                            f.get("upload-time")
+                                .and_then(toml::Value::as_str)
+                                .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+                                .is_none_or(|t| t > cutoff)
+                        })
+                    {
+                        names.insert(crate::manifest::normalize_python_package_name(name));
+                    }
+                }
+            }
+        }
+        let mut command = tokio::process::Command::new(&self.resolve.program);
+        command
+            .current_dir(&self.resolve.directory)
+            .args([
+                "sync",
+                "--dry-run",
+                "--no-build",
+                "--no-install-local",
+                "--no-python-downloads",
+                "--no-progress",
+                "--output-format",
+                "json",
+            ])
+            .kill_on_drop(true);
+        for (key, value) in &self.resolve.env {
+            command.env(key, value);
+        }
+        if let Ok(Ok(output)) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), command.output()).await
+            && output.status.success()
+            && let Ok(plan) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            && plan["dry_run"] == true
+            && let Some(changes) = plan["sync"]["changes"].as_array()
+        {
+            for change in changes {
+                if matches!(
+                    change["action"].as_str(),
+                    Some("installed" | "updated" | "upgraded" | "downgraded" | "reinstalled")
+                ) && let Some(name) = change["name"].as_str()
+                    && crate::registry::is_valid_pypi_package_name(name)
+                {
+                    names.insert(crate::manifest::normalize_python_package_name(name));
+                }
+            }
+        }
+        names
+    }
+
     /// uv のパッケージ別期限は名前にしか掛からない。許可外の若い版を除き、解決後も配布物を照合する。
     pub async fn configure(&mut self, orchestrator: &Orchestrator) -> Result<(), String> {
         let mut policy = self.policy.take();
@@ -73,8 +164,18 @@ impl Normalization {
                 .map_err(|_| "Invalid uv age cutoff")?,
         );
         self.resolve.argv[3] = cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let names = if policy
+            .exemptions
+            .owners
+            .contains_key(&crate::update::Source::Pypi)
+            && policy.exemptions.limits.is_none()
+        {
+            self.discover(cutoff).await
+        } else {
+            BTreeSet::new()
+        };
         orchestrator
-            .prepare_pypi(&mut policy.exemptions, cutoff, None)
+            .prepare_pypi(&mut policy.exemptions, cutoff, names, true)
             .await;
         for (name, releases) in &policy.exemptions.pypi {
             let mut allowed = BTreeMap::new();
