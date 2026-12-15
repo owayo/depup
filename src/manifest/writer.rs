@@ -12,14 +12,15 @@ use crate::domain::{
 use crate::error::ManifestError;
 use crate::file_snapshot::{FileGuard, FileState, save_recovery_copy, write_checked};
 use crate::manifest::{ManifestInfo, ManifestParser};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 mod package_manager;
 use package_manager::SyncContext;
 pub(crate) use package_manager::{
-    PackageManagerSync, capture_package_manager_pins, mise_package_manager, mise_pin_target,
+    PackageManagerPins, PackageManagerSync, capture_package_manager_pins, mise_package_manager,
+    mise_pin_target,
 };
 
 /// マニフェストの書き込み成功時、install 開始前の正確なファイル状態。
@@ -30,6 +31,33 @@ pub struct ManifestJournal {
     pub written: Vec<u8>,
     pub permissions: fs::Permissions,
     pub(crate) guard: FileGuard,
+}
+
+impl ManifestJournal {
+    fn restore(self) -> Result<(), String> {
+        let expected = FileState {
+            bytes: Some(self.written),
+            permissions: Some(self.permissions.clone()),
+        };
+        if let Err(error) = write_checked(
+            &self.guard,
+            &expected,
+            &self.before,
+            Some(&self.permissions),
+        ) {
+            let before = FileState {
+                bytes: Some(self.before),
+                permissions: Some(self.permissions),
+            };
+            let recovery = match save_recovery_copy(&before) {
+                Ok(copy) => format!("original saved to {}", crate::user_path::display(&copy)),
+                Err(error) => error,
+            };
+            let path = crate::user_path::display(&self.guard.alias);
+            return Err(format!("Could not restore {path}: {error} ({recovery})"));
+        }
+        Ok(())
+    }
 }
 
 /// マニフェストへの更新を書き戻すライター
@@ -53,8 +81,8 @@ pub struct WriteResult {
     /// 更新中に発生したエラー
     pub errors: Vec<String>,
     pub journal: Option<ManifestJournal>,
-    pub(crate) package_manager_sync: Option<PackageManagerSync>,
-    pub(crate) package_manager_warning: Option<(std::path::PathBuf, String)>,
+    pub(crate) package_manager_syncs: Vec<PackageManagerSync>,
+    pub(crate) package_manager_warnings: Vec<(std::path::PathBuf, String)>,
 }
 
 /// 書き込めなかった更新 1 件
@@ -76,8 +104,8 @@ impl WriteResult {
             file_modified: false,
             errors: Vec::new(),
             journal: None,
-            package_manager_sync: None,
-            package_manager_warning: None,
+            package_manager_syncs: Vec::new(),
+            package_manager_warnings: Vec::new(),
         }
     }
 
@@ -353,43 +381,45 @@ impl ManifestWriter {
             }
         }
 
-        let mut companion = sync.and_then(|sync| {
-            let project = sync.project_for(path)?;
-            match sync.prepare(project, manifest_result, &applied, &parsed_dependencies) {
-                Ok(companion) => companion,
-                Err(reason) => {
-                    result.package_manager_warning = Some((project.join("package.json"), reason));
-                    None
+        let mut companions = Vec::new();
+        if let Some(sync) = sync
+            && let Some(source) = sync.project_for(path)
+        {
+            for project in sync.pins.projects_for(path, source) {
+                match sync.prepare(
+                    source,
+                    project,
+                    manifest_result,
+                    &applied,
+                    &parsed_dependencies,
+                ) {
+                    Ok(Some(companion)) => {
+                        if sync.blocked.contains(&companion.report.path) {
+                            result.record_manifest_failure(
+                                manifest_result,
+                                "The synchronized Node scope did not pass preflight".into(),
+                            );
+                            return Ok(result);
+                        }
+                        companions.push(companion);
+                    }
+                    Ok(None) => {}
+                    Err(reason) => result
+                        .package_manager_warnings
+                        .push((project.join("package.json"), reason)),
                 }
             }
-        });
-        if let (Some(companion), Some(sync)) = (&companion, sync)
-            && sync.blocked.contains(&companion.report.path)
-        {
-            result.record_manifest_failure(
-                manifest_result,
-                "The synchronized Node scope did not pass preflight".into(),
-            );
-            return Ok(result);
         }
         // 同期だけなら mise 設定を上書きせず、読み取った固定版が今も有効か確認する。
         if result.updates_applied == 0
             && !self.dry_run
-            && let Some(companion) = &mut companion
+            && !companions.is_empty()
+            && !guard.read().is_ok_and(|current| current.matches(&before))
         {
-            if !guard.read().is_ok_and(|current| current.matches(&before)) {
-                result
-                    .errors
-                    .push("mise config changed before synchronizing packageManager".into());
-                return Ok(result);
-            }
-            if let Err(error) = companion.commit() {
-                let package = crate::user_path::display(&companion.report.path);
-                result
-                    .errors
-                    .push(format!("Cannot write {package}: {error}"));
-                return Ok(result);
-            }
+            result
+                .errors
+                .push("mise config changed before synchronizing packageManager".into());
+            return Ok(result);
         }
         // dry-run でなく、実際に変更がある場合のみ書き戻す
         if result.updates_applied > 0 && !self.dry_run {
@@ -410,39 +440,6 @@ impl ManifestWriter {
                 );
                 return Ok(result);
             }
-            // mise を先に書く。同時に走る depup は mise の書き込みが競合した時点で止まるため、
-            // 別の実行が適用した packageManager を後から戻さない。
-            if let Some(companion) = &mut companion
-                && let Err(error) = companion.commit()
-            {
-                let package = crate::user_path::display(&companion.report.path);
-                result.record_manifest_failure(
-                    manifest_result,
-                    format!("Cannot write {package}: {error}"),
-                );
-                let expected = FileState {
-                    bytes: Some(written.into_bytes()),
-                    permissions: before.permissions.clone(),
-                };
-                if let Err(error) = write_checked(
-                    &guard,
-                    &expected,
-                    content.as_bytes(),
-                    before.permissions.as_ref(),
-                ) {
-                    let recovery = match save_recovery_copy(&before) {
-                        Ok(copy) => {
-                            format!("original saved to {}", crate::user_path::display(&copy))
-                        }
-                        Err(error) => error,
-                    };
-                    let path = crate::user_path::display(path);
-                    result
-                        .errors
-                        .push(format!("Could not restore {path}: {error} ({recovery})"));
-                }
-                return Ok(result);
-            }
             result.file_modified = true;
             result.journal = Some(ManifestJournal {
                 target: guard.target.clone(),
@@ -452,7 +449,31 @@ impl ManifestWriter {
                 guard,
             });
         }
-        result.package_manager_sync = companion.map(|companion| companion.report);
+        // mise を先に書き、競合したら子には触れない。途中で失敗したら書いた順の逆に戻す。
+        for mut companion in companions {
+            if !self.dry_run
+                && let Err(error) = companion.commit()
+            {
+                let package = crate::user_path::display(&companion.report.path);
+                result.record_manifest_failure(
+                    manifest_result,
+                    format!("Cannot write {package}: {error}"),
+                );
+                let journals = result
+                    .package_manager_syncs
+                    .drain(..)
+                    .rev()
+                    .filter_map(|sync| sync.journal)
+                    .chain(result.journal.take());
+                for journal in journals {
+                    if let Err(reason) = journal.restore() {
+                        result.errors.push(reason);
+                    }
+                }
+                return Ok(result);
+            }
+            result.package_manager_syncs.push(companion.report);
+        }
 
         Ok(result)
     }
@@ -468,7 +489,7 @@ impl ManifestWriter {
             get_parser,
             &BTreeSet::new(),
             &[],
-            &BTreeMap::new(),
+            &PackageManagerPins::default(),
             None,
         )
     }
@@ -479,13 +500,13 @@ impl ManifestWriter {
         get_parser: impl Fn(&Path, Language) -> Box<dyn ManifestParser>,
         blocked: &BTreeSet<std::path::PathBuf>,
         detected: &[ManifestInfo],
-        initial_pins: &BTreeMap<std::path::PathBuf, String>,
+        pins: &PackageManagerPins,
         max_change: Option<ChangeLevel>,
     ) -> Vec<WriteResult> {
         let sync = SyncContext {
             blocked,
             detected,
-            initial_pins,
+            pins,
             max_change,
         };
         manifests
@@ -494,9 +515,10 @@ impl ManifestWriter {
                 !blocked.contains(&manifest.path)
                     && (manifest.has_judged_updates()
                         || (manifest.language == Language::Mise
-                            && sync
-                                .project_for(&manifest.path)
-                                .is_some_and(|project| initial_pins.contains_key(project))
+                            && sync.project_for(&manifest.path).is_some_and(|project| {
+                                pins.projects_for(&manifest.path, project)
+                                    .any(|dir| pins.initial.contains_key(dir))
+                            })
                             && manifest
                                 .results
                                 .iter()
@@ -559,6 +581,51 @@ mod tests {
     use crate::manifest::ManifestParser;
     use std::io::Write;
     use tempfile::TempDir;
+
+    #[test]
+    fn child_write_conflict_restores_prior_pins_and_mise() {
+        use crate::manifest::{detect_manifests, parser_for};
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let child = root.join("app");
+        fs::create_dir(&child).unwrap();
+        let path = root.join("mise.toml");
+        let config = "[tools]\nbun = '1.4.3'\n";
+        let package = r#"{"packageManager":"bun@1.4.3"}"#;
+        fs::write(&path, config).unwrap();
+        for project in [root, &child] {
+            fs::write(project.join("package.json"), package).unwrap();
+        }
+        let mut pins = capture_package_manager_pins([root, &child].into_iter());
+        // 同じ子を二度準備し、二度目には準備時の内容と異なる競合を再現する。
+        pins.inherited
+            .insert(path.clone(), vec![child.clone(), child.clone()]);
+        let dep = parser_for(&path, Language::Mise)
+            .parse(config)
+            .unwrap()
+            .remove(0);
+        let mut manifest = ManifestUpdateResult::new(&path, Language::Mise);
+        manifest.add_result(UpdateResult::update(dep, "1.4.5"));
+        let writes = ManifestWriter::new(false).apply_scoped_updates(
+            &[manifest],
+            parser_for,
+            &BTreeSet::new(),
+            &detect_manifests(root),
+            &pins,
+            None,
+        );
+        assert_eq!(writes[0].updates_failed(), 1);
+        assert!(writes[0].errors[0].contains("Cannot write"));
+        assert!(writes[0].journal.is_none());
+        assert!(writes[0].package_manager_syncs.is_empty());
+        assert_eq!(fs::read_to_string(path).unwrap(), config);
+        for project in [root, &child] {
+            assert_eq!(
+                fs::read_to_string(project.join("package.json")).unwrap(),
+                package
+            );
+        }
+    }
 
     #[test]
     fn test_write_manifest_is_atomic_and_cleans_tmp() {

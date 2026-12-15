@@ -328,7 +328,11 @@ depup は mise の確認を自動では承認しません（`MISE_YES` を渡し
 
 #### Node のパッケージマネージャーの版
 
-mise 設定で npm・pnpm・Yarn・Bun の固定版を更新すると、同じプロジェクトの `package.json` にある同名の `packageManager` も更新します。mise の `bun` と `core:bun` はどちらも `bun@…` に対応します。`--mise` でも適用します。更新内容は `--dry-run --diff` や JSON の `package_manager_syncs` 配列で確認できます。`--install` で復元が必要になった場合は、両方の変更を同じ単位として戻します。
+mise 設定で npm・pnpm・Yarn・Bun の固定版を更新すると、プロジェクトの `package.json` の最上位にある同名の `packageManager` も更新します。mise の `bun` と `core:bun` はどちらも `bun@…` に対応します。
+
+`.depup` に列挙したディレクトリなど、今回検出した子プロジェクトも対象です。同期の候補がある子では、書き込み前にそのディレクトリで `mise ls --current --json` を実行します。該当するパッケージマネージャーの設定元が親の設定ファイルだと確認できた場合だけ同期します。より近い設定や環境変数による上書きがあれば、そちらを優先します。コマンドが失敗した場合や出力が不正な JSON の場合は警告を表示し、その子の固定版を維持します。
+
+`--mise` でも同期します。更新内容は `--dry-run --diff` や JSON の `package_manager_syncs` 配列で確認できます。`--install` で復元が必要になった場合は、mise 設定とそれに合わせて同期したすべての固定版をまとめて戻します。
 
 pnpm 本体の更新では、固定版の書き換え前に Node の監査対象の依存グラフを読み取ります。監査対象に既存の pnpm ロックがあり、Node 依存の更新がない場合は、`pnpm --version` で新しい pnpm の版をロックに反映します。
 

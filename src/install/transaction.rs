@@ -241,7 +241,7 @@ impl InstallTransactions {
         let journals = result.write_results.iter().flat_map(|write| {
             write.journal.iter().chain(
                 write
-                    .package_manager_sync
+                    .package_manager_syncs
                     .iter()
                     .filter_map(|sync| sync.journal.as_ref()),
             )
@@ -374,21 +374,24 @@ impl InstallTransactions {
                 task.summaries.insert(index);
                 self.add_path(&mut task, &manifest.path, false);
                 if manifest.language == Language::Mise
-                    && let Some(sync) = result
+                    && let Some(write) = result
                         .write_results
                         .iter()
                         .find(|write| write.path == manifest.path)
-                        .and_then(|write| write.package_manager_sync.as_ref())
-                    && let Some(journal) = &sync.journal
                 {
-                    // 別名のリンクが差し替わっても復元対象を見失わないよう、元のファイルの識別情報を使う。
-                    task.claimed.insert(journal.guard.alias.clone());
-                    task.files.insert(journal.target.clone());
-                    task.package_manager_pins.push(PackageManagerPin {
-                        alias: journal.guard.alias.clone(),
-                        target: journal.target.clone(),
-                        expected: sync.to.clone(),
-                    });
+                    for sync in &write.package_manager_syncs {
+                        let Some(journal) = &sync.journal else {
+                            continue;
+                        };
+                        // 別名のリンクが差し替わっても復元対象を見失わないよう、元のファイルの識別情報を使う。
+                        task.claimed.insert(journal.guard.alias.clone());
+                        task.files.insert(journal.target.clone());
+                        task.package_manager_pins.push(PackageManagerPin {
+                            alias: journal.guard.alias.clone(),
+                            target: journal.target.clone(),
+                            expected: sync.to.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -1640,13 +1643,9 @@ impl RollbackReport {
         self.mark_summary(&mut result.summary);
         // 固定版だけを同期した場合、mise 側は Skip のため取り消しを記録する Update がない。
         for write in &mut result.write_results {
-            if write
-                .package_manager_sync
-                .as_ref()
-                .is_some_and(|sync| self.holds(&sync.path))
-            {
-                write.package_manager_sync = None;
-            }
+            write
+                .package_manager_syncs
+                .retain(|sync| !self.holds(&sync.path));
         }
     }
 
@@ -1876,6 +1875,7 @@ fn print_backup(
 
 mod line_endings;
 mod managers;
+pub(crate) use managers::inherited_config;
 mod mise;
 mod mise_lock;
 mod scope;

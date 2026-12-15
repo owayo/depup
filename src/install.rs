@@ -566,7 +566,7 @@ fn build_install_map(
             && !result
                 .write_results
                 .iter()
-                .any(|write| write.path == manifest.path && write.package_manager_sync.is_some())
+                .any(|write| write.path == manifest.path && !write.package_manager_syncs.is_empty())
         {
             continue;
         }

@@ -332,7 +332,11 @@ Tool declarations inside multiline task strings are ignored. Triple-quote marker
 
 #### Node package manager versions
 
-When depup updates an exact npm, pnpm, Yarn, or Bun version in a mise config, it also updates the matching top-level `packageManager` field in the same project's `package.json`. Both `bun` and `core:bun` in mise match `bun@…`. This applies with `--mise` and appears in `--dry-run --diff` and in the JSON `package_manager_syncs` array. With `--install`, the two changes are part of the same recovery unit.
+When depup updates an exact npm, pnpm, Yarn, or Bun version in a mise config, it also updates the matching top-level `packageManager` field in the project's `package.json`. Both `bun` and `core:bun` in mise match `bun@…`.
+
+This also covers detected child projects, such as directories listed in `.depup`. Before writing, depup runs `mise ls --current --json` in each child with a potentially outdated pin. It updates the pin only if mise identifies the parent config as the source for that manager. A nearer config or an environment override takes precedence. If the command fails or returns invalid JSON, depup warns and leaves that child's pin alone.
+
+Synchronization applies with `--mise` and appears in `--dry-run --diff` and in the JSON `package_manager_syncs` array. With `--install`, the mise change and all pins synchronized from it share one recovery unit.
 
 When a pnpm pin changes, depup reads the original dependency graph before updating the pin. If the project already has a pnpm lockfile and its Node dependencies need no updates, depup runs `pnpm --version` to record the new package manager in the lockfile.
 

@@ -3,7 +3,8 @@
 use super::{OrchestratorError, tauri_project_directory};
 use crate::cargo_scope::{CargoMembership, CargoRoot};
 use crate::domain::{Language, ManifestUpdateResult, UpdateSummary};
-use crate::manifest::ManifestInfo;
+use crate::file_snapshot::resolved_path;
+use crate::manifest::{ManifestInfo, PackageManagerPins, mise_pin_target, mise_project_directory};
 use crate::node_lock::NodeLockAuditResult;
 use crate::node_scope::{node_resolution_directory, node_scopes};
 use crate::package_manager::{
@@ -16,12 +17,91 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// 更新前の設定で、どの宣言が子の packageManager に対応するかを一度だけ確かめる。
+/// 探す範囲は今回検出したプロジェクトに限り、子を再帰的には探索しない。
+pub(super) async fn resolve_inherited_pins(
+    summary: &UpdateSummary,
+    pins: &mut PackageManagerPins,
+    skip: &BTreeSet<PathBuf>,
+    errors: &mut Vec<OrchestratorError>,
+) {
+    struct Candidate<'a> {
+        project: PathBuf,
+        config: PathBuf,
+        path: &'a Path,
+        target: &'a str,
+    }
+    if pins.initial.is_empty() {
+        return;
+    }
+    let mut sources = BTreeMap::new();
+    for manifest in summary.by_language(Language::Mise) {
+        if skip.contains(&manifest.path) {
+            continue;
+        }
+        let Ok(project) = resolved_path(mise_project_directory(&manifest.path)) else {
+            continue;
+        };
+        let Ok(config) = resolved_path(&manifest.path) else {
+            continue;
+        };
+        for (manager, target) in manifest.results.iter().filter_map(mise_pin_target) {
+            sources
+                .entry(manager)
+                .or_insert_with(Vec::new)
+                .push(Candidate {
+                    project: project.clone(),
+                    config: config.clone(),
+                    path: &manifest.path,
+                    target,
+                });
+        }
+    }
+    for (child, pin) in &pins.initial {
+        let Some((manager, version)) = pin.split_once('@') else {
+            continue;
+        };
+        let Some(candidates) = sources.get(manager) else {
+            continue;
+        };
+        let Ok(directory) = resolved_path(child) else {
+            continue;
+        };
+        if candidates
+            .iter()
+            .any(|candidate| directory == candidate.project)
+            || !candidates.iter().any(|candidate| {
+                directory.starts_with(&candidate.project) && candidate.target != version
+            })
+        {
+            continue;
+        }
+        match crate::install::transaction::inherited_config(child, manager).await {
+            Ok(Some(source)) => {
+                if let Some(candidate) = candidates.iter().find(|candidate| {
+                    directory.starts_with(&candidate.project) && candidate.config == source
+                }) {
+                    pins.inherited
+                        .entry(candidate.path.to_owned())
+                        .or_default()
+                        .push(child.clone());
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => errors.push(OrchestratorError::PackageManagerSyncWarning {
+                path: child.join("package.json"),
+                reason,
+            }),
+        }
+    }
+}
+
 /// pnpm 12 は固定版を変えた直後の list でも lock を書き換える。
 /// 同じ lock を使う Node の監査対象がある場合に、固定版を書き換える前のグラフを取っておく。
 pub(super) async fn pin_baselines(
     summary: &UpdateSummary,
     manifests: &[ManifestInfo],
-    pins: &BTreeMap<PathBuf, String>,
+    pins: &PackageManagerPins,
     skip: &BTreeSet<PathBuf>,
 ) -> BTreeMap<PathBuf, crate::node_lock::PinBaseline> {
     let mut baselines = BTreeMap::new();
@@ -36,21 +116,31 @@ pub(super) async fn pin_baselines(
         else {
             continue;
         };
-        let Some(current) = pins.get(project).and_then(|pin| pin.strip_prefix("pnpm@")) else {
-            continue;
-        };
-        if !manifest.results.iter().any(|item| {
-            matches!(crate::manifest::mise_pin_target(item), Some(("pnpm", target)) if target != current)
-        }) {
-            continue;
-        }
-        let directory = node_resolution_directory(&project.join("package.json"));
-        if summary
-            .by_language(Language::Node)
-            .any(|node| node_resolution_directory(&node.path) == directory)
-        {
-            let baseline = crate::node_lock::PinBaseline::read(directory).await;
-            baselines.insert(manifest.path.clone(), baseline);
+        for project in pins.projects_for(&manifest.path, project) {
+            let Some(current) = pins
+                .initial
+                .get(project)
+                .and_then(|pin| pin.strip_prefix("pnpm@"))
+            else {
+                continue;
+            };
+            if !manifest
+                .results
+                .iter()
+                .filter_map(mise_pin_target)
+                .any(|(name, target)| name == "pnpm" && target != current)
+            {
+                continue;
+            }
+            let directory = node_resolution_directory(&project.join("package.json"));
+            if !baselines.contains_key(&directory)
+                && summary
+                    .by_language(Language::Node)
+                    .any(|node| node_resolution_directory(&node.path) == directory)
+            {
+                let baseline = crate::node_lock::PinBaseline::read(directory.clone()).await;
+                baselines.insert(directory, baseline);
+            }
         }
     }
     baselines

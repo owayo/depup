@@ -96,9 +96,12 @@ case "$1" in
         fi
         printf '%s\n' '[{"version":"12.15.0"},{"version":"12.18.0"}]'
         ;;
-    install) cp package.json during-install.json && [ "${FAIL_INSTALL:-}" != 1 ] ;;
+    install)
+        if [ -f package.json ]; then cp package.json during-install.json || exit 1; fi
+        [ "${FAIL_INSTALL:-}" != 1 ]
+        ;;
     ls)
-        printf '{"pnpm":[{"version":"12.18.0","source":{"type":"mise.toml","path":"%s/mise.toml"},"installed":true}]}\n' "$PWD"
+        printf '{"pnpm":[{"version":"12.18.0","source":{"type":"mise.toml","path":"%s/mise.toml"},"installed":true}]}\n' "${MISE_STUB_PROJECT:-$PWD}"
         ;;
     which)
         if [ -n "${MISE_STUB_PNPM:-}" ]; then
@@ -326,21 +329,138 @@ fn assert_package_manager_sync(manager: &str) {
 }
 
 #[test]
+fn inherited_package_manager_follows_the_config_reported_in_each_child() {
+    let project = MiseProject::new();
+    let root = &project.project;
+    let config = "[tools]\nbun = '12.15.0'\n";
+    let package = r#"{"packageManager":"bun@12.15.0"}"#;
+    let children = ["app", "web", "local", "env", "broken", "checksum"];
+    fs::write(root.join("mise.toml"), config).unwrap();
+    fs::write(root.join(".depup"), children.join("\n")).unwrap();
+    for child in children.into_iter().chain(["unlisted"]) {
+        fs::create_dir(root.join(child)).unwrap();
+        fs::write(root.join(child).join("package.json"), package).unwrap();
+    }
+    let checksum = package.replace("12.15.0", "12.15.0+sha512.abc");
+    fs::write(root.join("checksum/package.json"), &checksum).unwrap();
+    support::write_script(
+        &project.bin.join("mise"),
+        r#"#!/bin/sh
+case "$1" in
+    ls-remote) printf '%s\n' '[{"version":"12.15.0"},{"version":"12.18.0"}]' ;;
+    ls)
+        [ "$2 $3" = "--current --json" ] || exit 1
+        case "$PWD" in
+            */local) source="$PWD/mise.local.toml" ;;
+            */env) printf '%s\n' '{"bun":[{"source":{"type":"env"}}]}'; exit 0 ;;
+            */broken) printf 'invalid'; exit 0 ;;
+            *) source="$(cd .. && pwd -P)/mise.toml" ;;
+        esac
+        printf '{"core:bun":[{"installed":false,"source":{"path":"%s"}}]}\n' "$source"
+        ;;
+    install) cp app/package.json during-install.json; exit 1 ;;
+    *) exit 1 ;;
+esac
+"#,
+        0o700,
+    );
+    let current = package.replace("12.15.0", "12.18.0");
+    let run = || {
+        let mut command = project.command_for("bun");
+        command.args(["--no-age", "--json"]);
+        command
+    };
+    let preview = project.run(run().arg("--dry-run"));
+    assert_eq!(
+        preview["package_manager_syncs"].as_array().unwrap().len(),
+        2,
+        "{preview}"
+    );
+    assert!(
+        preview["errors"].to_string().contains("checksum"),
+        "{preview}"
+    );
+    assert!(
+        preview["errors"].to_string().contains("invalid JSON"),
+        "{preview}"
+    );
+    for child in ["app", "web"] {
+        assert_eq!(
+            fs::read_to_string(root.join(child).join("package.json")).unwrap(),
+            package
+        );
+    }
+    let failed = run().arg("--install").output().unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert!(report.get("package_manager_syncs").is_none(), "{report}");
+    assert_eq!(
+        fs::read_to_string(root.join("during-install.json")).unwrap(),
+        current
+    );
+    assert_eq!(fs::read_to_string(root.join("mise.toml")).unwrap(), config);
+    for child in ["app", "web"] {
+        assert_eq!(
+            fs::read_to_string(root.join(child).join("package.json")).unwrap(),
+            package
+        );
+    }
+    let applied = project.run(&mut run());
+    assert_eq!(
+        applied["package_manager_syncs"],
+        preview["package_manager_syncs"]
+    );
+    for child in ["app", "web"] {
+        assert_eq!(
+            fs::read_to_string(root.join(child).join("package.json")).unwrap(),
+            current
+        );
+    }
+    for child in ["local", "env", "broken", "unlisted"] {
+        assert_eq!(
+            fs::read_to_string(root.join(child).join("package.json")).unwrap(),
+            package
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("checksum/package.json")).unwrap(),
+        checksum
+    );
+    // 親が最新になった後に追加した古い固定版もそろう。
+    fs::write(root.join("app/package.json"), package).unwrap();
+    let repair = project.run(&mut run());
+    assert_eq!(repair["summary"]["updates"], 0);
+    assert_eq!(repair["package_manager_syncs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fs::read_to_string(root.join("app/package.json")).unwrap(),
+        current
+    );
+}
+
+#[test]
 fn pnpm_boot_lock_updates_inside_the_install_transaction() {
-    for refresh in [false, true] {
+    for (refresh, inherited) in [(false, false), (true, false), (false, true), (true, true)] {
         let project = MiseProject::new();
         project.stub_package_manager_versions();
+        let directory = if inherited {
+            fs::write(project.project.join(".depup"), "app\n").unwrap();
+            let child = project.project.join("app");
+            fs::create_dir(&child).unwrap();
+            child
+        } else {
+            project.project.clone()
+        };
         fs::write(
             project.project.join("mise.toml"),
             "[tools]\npnpm = '12.15.0'\n",
         )
         .unwrap();
         fs::write(
-            project.project.join("package.json"),
+            directory.join("package.json"),
             r#"{"name":"demo","packageManager":"pnpm@12.15.0","dependencies":{}}"#,
         )
         .unwrap();
-        let lock = project.project.join("pnpm-lock.yaml");
+        let lock = directory.join("pnpm-lock.yaml");
         fs::write(&lock, "old pin").unwrap();
         support::write_script(
             &project.bin.join("pnpm"),
@@ -360,6 +480,7 @@ esac
             0o700,
         );
         let mut command = project.mise_command();
+        command.env("MISE_STUB_PROJECT", &project.project);
         command.args([
             "--node",
             "--install",
@@ -372,7 +493,7 @@ esac
         }
         project.run(&mut command);
         assert_eq!(fs::read_to_string(&lock).unwrap(), "new pin");
-        let first = fs::read_to_string(project.project.join("first-command")).unwrap();
+        let first = fs::read_to_string(directory.join("first-command")).unwrap();
         assert_eq!(first, if refresh { "update" } else { "--version" });
     }
 }

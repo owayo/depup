@@ -225,21 +225,22 @@ impl OrchestratorResult {
     pub(crate) fn package_manager_syncs(
         &self,
     ) -> impl Iterator<Item = &crate::manifest::PackageManagerSync> {
-        self.write_results.iter().filter_map(|write| {
-            let sync = write.package_manager_sync.as_ref()?;
-            let source = self
-                .summary
-                .manifests
-                .iter()
-                .find(|manifest| manifest.path == write.path)?;
-            // install 失敗時は元の更新が取り消されるため、同期も適用済みとして報告しない。
-            source
-                .results
-                .get(sync.source_index)?
-                .write_error()
-                .is_none()
-                .then_some(sync)
-        })
+        self.write_results
+            .iter()
+            .filter(|write| !write.package_manager_syncs.is_empty())
+            .flat_map(|write| {
+                let source = self
+                    .summary
+                    .manifests
+                    .iter()
+                    .find(|manifest| manifest.path == write.path);
+                // install 失敗時は元の更新が取り消されるため、同期も適用済みとして報告しない。
+                write.package_manager_syncs.iter().filter(move |sync| {
+                    source
+                        .and_then(|manifest| manifest.results.get(sync.source_index))
+                        .is_some_and(|item| item.write_error().is_none())
+                })
+            })
     }
 }
 
@@ -870,15 +871,30 @@ impl Orchestrator {
         let manifests = manifests.as_slice();
 
         let parsed = self.parse_phase(manifests, progress, &mut errors);
-        let initial_pins =
-            crate::manifest::capture_package_manager_pins(parsed.iter().filter_map(|manifest| {
+        let mut mise_projects = parsed
+            .iter()
+            .filter_map(|manifest| {
                 let project = manifest.info.mise_project.as_deref()?;
                 manifest
                     .dependencies
                     .iter()
                     .any(|dep| crate::manifest::mise_package_manager(&dep.name).is_some())
                     .then_some(project)
-            }));
+            })
+            .peekable();
+        // --mise でも、検出した子の package.json は同期対象になり得る。
+        let mut pins = if mise_projects.peek().is_some() {
+            crate::manifest::capture_package_manager_pins(
+                mise_projects.chain(
+                    manifests
+                        .iter()
+                        .filter(|info| info.language == Language::Node)
+                        .filter_map(|info| info.path.parent()),
+                ),
+            )
+        } else {
+            Default::default()
+        };
         self.check_phase(
             parsed,
             manifests,
@@ -938,22 +954,20 @@ impl Orchestrator {
         } else {
             BTreeSet::new()
         };
+        node_preflight::resolve_inherited_pins(&summary, &mut pins, &skip, &mut errors).await;
         let mut pnpm_baselines = if self.args.install && !self.args.dry_run {
-            node_preflight::pin_baselines(&summary, manifests, &initial_pins, &skip).await
+            node_preflight::pin_baselines(&summary, manifests, &pins, &skip).await
         } else {
             BTreeMap::new()
         };
-        let mut write_results = self.write_phase(
-            &mut summary,
-            progress,
-            &mut errors,
-            &skip,
-            manifests,
-            &initial_pins,
-        );
+        let mut write_results =
+            self.write_phase(&mut summary, progress, &mut errors, &skip, manifests, &pins);
         for write in &mut write_results {
-            if let Some(sync) = &mut write.package_manager_sync {
-                sync.pnpm_baseline = pnpm_baselines.remove(&write.path);
+            for sync in &mut write.package_manager_syncs {
+                if sync.to.starts_with("pnpm@") {
+                    sync.pnpm_baseline = pnpm_baselines
+                        .remove(&crate::node_scope::node_resolution_directory(&sync.path));
+                }
             }
         }
 
@@ -1319,7 +1333,7 @@ impl Orchestrator {
         errors: &mut Vec<OrchestratorError>,
         skip: &BTreeSet<PathBuf>,
         manifests: &[ManifestInfo],
-        initial_pins: &BTreeMap<PathBuf, String>,
+        pins: &crate::manifest::PackageManagerPins,
     ) -> Vec<WriteResult> {
         if !self.args.dry_run {
             progress.spinner("Writing updates...");
@@ -1330,13 +1344,13 @@ impl Orchestrator {
             parser_for,
             skip,
             manifests,
-            initial_pins,
+            pins,
             self.resolved_max_change(),
         );
         progress.finish_and_clear();
 
         for result in &write_results {
-            if let Some((path, reason)) = &result.package_manager_warning {
+            for (path, reason) in &result.package_manager_warnings {
                 errors.push(OrchestratorError::PackageManagerSyncWarning {
                     path: path.clone(),
                     reason: reason.clone(),
