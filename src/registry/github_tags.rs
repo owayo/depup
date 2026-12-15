@@ -529,6 +529,63 @@ impl GitHubTagsAdapter {
             .map_err(|e| self.invalid_response(package, format!("failed to parse JSON: {e}")))
     }
 
+    /// Cargo Git では軽量タグと Release のないタグも扱う。注釈と Release が
+    /// 両方存在すれば、コミットを含む 3 つの日時のうち最も新しいものを使う。
+    pub(super) async fn git_date(
+        &self,
+        repo: &str,
+        sha: &str,
+        tag: Option<(&str, &str)>,
+    ) -> Option<DateTime<Utc>> {
+        #[derive(Deserialize)]
+        struct Commit {
+            sha: String,
+            commit: Details,
+        }
+        #[derive(Deserialize)]
+        struct Details {
+            committer: GitHubTagger,
+        }
+        self.validate_package_name(repo).ok()?;
+        let commit = self
+            .get_json::<Commit>(&self.repo_url(repo, &format!("commits/{sha}")), repo)
+            .await
+            .ok()??;
+        if commit.sha.len() != 40
+            || !commit.sha.starts_with(sha)
+            || !commit.sha.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let mut latest = self.parse_date(repo, &commit.commit.committer.date).ok()?;
+        if let Some((name, object)) = tag {
+            if object != commit.sha {
+                let annotation = self
+                    .get_json::<GitHubTagObject>(
+                        &self.repo_url(repo, &format!("git/tags/{object}")),
+                        repo,
+                    )
+                    .await
+                    .ok()??;
+                let target = annotation.object?;
+                if target.kind != "commit" || target.sha != commit.sha {
+                    return None;
+                }
+                latest = latest.max(self.parse_date(repo, &annotation.tagger?.date).ok()?);
+            }
+            let mut url = reqwest::Url::parse(&self.repo_url(repo, "releases/tags")).ok()?;
+            url.path_segments_mut().ok()?.push(name);
+            if let Some(release) = self
+                .get_json::<GitHubRelease>(url.as_str(), repo)
+                .await
+                .ok()?
+            {
+                latest = latest.max(self.parse_date(repo, &release.published_at?).ok()?);
+            }
+        }
+        Some(latest)
+    }
+
     /// 移転したリポジトリに旧所有者の許可を引き継がない。
     pub(crate) async fn current_owner(&self, repo: &str) -> Option<Vec<String>> {
         self.validate_package_name(repo).ok()?;

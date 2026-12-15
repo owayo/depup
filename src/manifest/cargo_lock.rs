@@ -15,7 +15,8 @@
 //!
 //! git 依存については `name` -> `(url, sha)` のマップを返す。
 
-use std::collections::HashMap;
+use crate::domain::GitReference;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use toml::Value;
 
@@ -26,6 +27,7 @@ pub struct GitLockEntry {
     pub url: String,
     /// 現在のコミットハッシュ (40 文字)
     pub commit: String,
+    pub reference: GitReference,
 }
 
 /// 指定された `Cargo.lock` パスから git 依存をすべて読み込む。
@@ -169,18 +171,50 @@ pub fn parse_git_entries(content: &str) -> HashMap<String, Vec<GitLockEntry>> {
 }
 
 /// `git+<url>?<ref>=<name>#<sha>` 形式の source 文字列をパースする
-fn parse_git_source(source: &str) -> Option<GitLockEntry> {
+pub(crate) fn parse_git_source(source: &str) -> Option<GitLockEntry> {
     let rest = source.strip_prefix("git+")?;
     let (before_hash, hash) = rest.rsplit_once('#')?;
     if hash.len() < 7 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    // `?<ref>=<name>` のクエリ部分は URL から除外する
-    let url = before_hash.split('?').next().unwrap_or(before_hash);
+    let (url, reference) = if let Some((url, query)) = before_hash.split_once('?') {
+        let parsed = reqwest::Url::parse(before_hash).ok()?;
+        if parsed.query()? != query {
+            return None;
+        }
+        let mut pairs = parsed.query_pairs();
+        let (key, value) = pairs.next()?;
+        if pairs.next().is_some() || value.is_empty() {
+            return None;
+        }
+        let reference = match key.as_ref() {
+            "branch" | "ref" => GitReference::Branch(value.into_owned()),
+            "tag" => GitReference::Tag(value.into_owned()),
+            "rev" => GitReference::Rev(value.into_owned()),
+            _ => return None,
+        };
+        (url, reference)
+    } else {
+        (before_hash, GitReference::DefaultBranch)
+    };
     Some(GitLockEntry {
         url: url.to_string(),
-        commit: hash.to_string(),
+        commit: hash.to_ascii_lowercase(),
+        reference,
     })
+}
+
+/// URL、参照、解決された SHA を含む source 全体を比較する。壊れた SHA も監査対象に残す。
+pub(crate) type GitBaseline = BTreeSet<(String, String, String)>;
+
+pub(crate) fn git_baseline(content: &str) -> GitBaseline {
+    parse_lock_packages(content)
+        .into_iter()
+        .filter_map(|pkg| {
+            let source = pkg.source.filter(|s| s.starts_with("git+"))?;
+            Some((pkg.name, pkg.version, source))
+        })
+        .collect()
 }
 
 /// Cargo.lock の `[[package]]` 1 件 (依存グラフの構築用)
@@ -293,6 +327,16 @@ mod tests {
         let entry = parse_git_source(src).unwrap();
         assert_eq!(entry.url, "https://github.com/owayo/tree-sitter-xojo.git");
         assert_eq!(entry.commit, "045c52a6db5390da14d96c0e4804a6208552dc8f");
+    }
+
+    #[test]
+    fn git_lock_reference_matches_encoded_tag_and_rejects_conflicting_references() {
+        let source = "git+https://example.com/project.git?tag=tool%2Fv1.0.0%2Bbuild#1234567";
+        assert_eq!(
+            parse_git_source(source).unwrap().reference,
+            GitReference::Tag("tool/v1.0.0+build".into())
+        );
+        assert!(parse_git_source(&source.replace("?tag=", "?branch=other&tag=")).is_none());
     }
 
     #[test]

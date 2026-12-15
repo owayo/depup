@@ -175,6 +175,8 @@ depup --json
 
 `summary.updates` and each manifest's `updates` cover only the updates that were written (with `--dry-run`, the updates that would be written). Updates that could not be written are counted in `summary.failed` and listed in the manifest's `failed` array, with the reason in `error`. Git dependencies use `"kind": "git"` and add `source` (the repository URL with any credentials masked) and `reference`. With `--verbose`, each manifest also lists its `skips`, and the summary adds `by_language`.
 
+For Cargo Git dependencies, `skips` includes recent pinned hashes, unverifiable dates and exempted references even without `--verbose`. Exemptions include `age_exemption`. Lock audits identify the commit as `git#<SHA>` in `version`.
+
 Verbose skip entries use `reason: "current_version_too_recent"` when the confirmed current release is younger than the effective age policy and no update is selected. Other filters and errors keep their own reasons. This replaces `already_latest` for those age cases and also applies to the default and configured age values. Skip `released_at` belongs to the current release, rather than the latest eligible candidate; it is omitted when unknown or when the specification does not identify one release. For example:
 
 ```json

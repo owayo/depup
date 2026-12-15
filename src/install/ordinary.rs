@@ -98,6 +98,7 @@ impl Checks for SystemChecks<'_> {
                 &lock.directory,
                 &lock.policy,
                 &lock.baseline,
+                &lock.git_baseline,
                 &lock.preferred,
                 bar,
             )
@@ -401,7 +402,7 @@ async fn audit_rust_locks(
     }
     if args.verbose {
         eprintln!();
-        eprintln!("Enforcing --age on registry crates in Cargo.lock...");
+        eprintln!("Enforcing --age on registry and Git dependencies in Cargo.lock...");
     }
     let mut progress = Progress::new(!args.quiet);
     progress.start(0, "Auditing Cargo.lock against --age");

@@ -735,6 +735,10 @@ impl UpdateJudge {
             .and_then(|age| crate::domain::cutoff_from(self.now, age))
     }
 
+    pub(crate) fn age_exemptions(&self) -> &AgeExemptions {
+        &self.filter.age_exempt
+    }
+
     pub(crate) fn exempts_age(&self, dependency: &Dependency, version: &VersionInfo) -> bool {
         self.age_cutoff().is_some()
             && self

@@ -8,6 +8,8 @@
 //! 認証が必要な場合は即エラーになる。ssh はホスト鍵の確認やパスフレーズを端末から
 //! 直接読むので、利用者が ssh の起動方法を決めていなければ `BATCH_SSH_COMMAND` を使う。
 
+mod age;
+pub(crate) use age::{GitAge, valid_trusted_git_url};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::Arc;
@@ -101,6 +103,7 @@ pub enum GitRemoteError {
 #[derive(Clone, Default)]
 pub struct GitRemote {
     cache: Arc<Mutex<HashMap<String, Result<GitRemoteRefs, GitRemoteError>>>>,
+    dates: age::Dates,
     fetch_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 

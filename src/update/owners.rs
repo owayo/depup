@@ -73,7 +73,7 @@ fn canonical_owner(source: Source, owner: &str) -> Option<String> {
     use super::age_policy::valid_github_login;
     use crate::registry::is_valid_registry_id_segment as segment;
     let valid = match source {
-        Source::Go | Source::Swift | Source::GithubActions | Source::Mise => {
+        Source::Go | Source::Swift | Source::Github | Source::GithubActions | Source::Mise => {
             valid_github_login(owner)
         }
         Source::Pypi => segment(owner.strip_prefix("org:").unwrap_or(owner)),

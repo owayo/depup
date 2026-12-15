@@ -157,6 +157,7 @@ trait Verification: Sync {
         &self,
         job: &InstallJob,
         baseline: &RegistryLockEntries,
+        git_baseline: &GitBaseline,
         preferred: &PreferredVersions,
         progress: &Progress,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>);
@@ -210,6 +211,7 @@ impl Verification for SystemVerification<'_> {
         &self,
         job: &InstallJob,
         baseline: &RegistryLockEntries,
+        git_baseline: &GitBaseline,
         preferred: &PreferredVersions,
         progress: &Progress,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
@@ -218,6 +220,7 @@ impl Verification for SystemVerification<'_> {
                 &job.directory,
                 job.policy.as_ref().expect("prepared policy"),
                 baseline,
+                git_baseline,
                 preferred,
                 progress.bar().as_ref(),
             )
@@ -595,9 +598,15 @@ impl<V: Verification> RefreshAgeCheck<'_, V> {
             .iter()
             .find(|lock| lock.directory == job.directory)
             .map_or(&empty, |lock| &lock.preferred);
+        let git_baseline = before
+            .cargo_external
+            .iter()
+            .filter(|(_, _, source)| source.starts_with("git+"))
+            .cloned()
+            .collect();
         let (audit, receipt) = self
             .verifier
-            .cargo_age(job, &baseline, preferred, progress)
+            .cargo_age(job, &baseline, &git_baseline, preferred, progress)
             .await;
         tx.record_exemptions(&lock_path(job), audit.exemptions.clone());
         rollback_osv.record(&job.directory, &audit);

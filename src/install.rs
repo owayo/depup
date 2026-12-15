@@ -6,7 +6,8 @@ use crate::cargo_rollback::audit::{PreferredVersions, read_audit_lock};
 use crate::cargo_rollback::report::{DisplayedUpdate, LockedVersionMismatch, lock_mismatches};
 use crate::domain::{Language, UpdateResult};
 use crate::manifest::{
-    RegistryLockEntries, detect_manifests, find_cargo_lock_upward, read_registry_entries,
+    GitBaseline, RegistryLockEntries, detect_manifests, find_cargo_lock_upward, git_baseline,
+    read_registry_entries,
 };
 use crate::node_scope::{node_resolution_directory, node_scopes};
 use crate::orchestrator::{Orchestrator, OrchestratorResult};
@@ -66,7 +67,7 @@ pub struct InstallPlan {
     pub wrapper_updates: Vec<(PathBuf, String)>,
     /// Node lock の監査は、マニフェストの更新がない実行でも計画する。
     pub node_audits: Vec<InstallJob>,
-    baselines: BTreeMap<PathBuf, Result<RegistryLockEntries, String>>,
+    baselines: BTreeMap<PathBuf, Result<(RegistryLockEntries, GitBaseline), String>>,
 }
 
 impl InstallPlan {
@@ -184,8 +185,8 @@ impl InstallPlan {
             .locks
             .into_keys()
             .map(|directory| {
-                let entries =
-                    read_audit_lock(&directory.join("Cargo.lock")).map(|(_, entries)| entries);
+                let entries = read_audit_lock(&directory.join("Cargo.lock"))
+                    .map(|(content, entries)| (entries, git_baseline(&content)));
                 (directory, entries)
             })
             .collect();
@@ -212,7 +213,13 @@ impl InstallPlan {
                     .baselines
                     .get(&directory)
                     .and_then(|result| result.as_ref().ok())
-                    .cloned()
+                    .map(|(entries, _)| entries.clone())
+                    .unwrap_or_default(),
+                git_baseline: self
+                    .baselines
+                    .get(&directory)
+                    .and_then(|result| result.as_ref().ok())
+                    .map(|(_, git)| git.clone())
                     .unwrap_or_default(),
                 baseline_problem: self
                     .baselines
@@ -256,6 +263,7 @@ pub struct RustLockPlan {
     pub directory: PathBuf,
     pub policy: AgePolicy,
     pub baseline: RegistryLockEntries,
+    git_baseline: GitBaseline,
     /// 既存 lock を読めなかった場合、空の下限で自動差し戻ししない。
     pub baseline_problem: Option<String>,
     pub preferred: PreferredVersions,

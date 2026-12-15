@@ -32,13 +32,13 @@ mod tool_versions;
 mod writer;
 
 pub use bun_settings::{BunSettings, has_bunfig};
-pub(crate) use cargo_lock::parse_dependency_ref;
 pub use cargo_lock::{
     CRATES_IO_LOCK_SOURCE, CRATES_IO_SPARSE_SOURCE, GitLockEntry, LockDependencyRef, LockPackage,
     RegistryLockEntries, find_cargo_lock_upward, is_crates_io_source, parse_git_entries,
     parse_lock_packages, parse_registry_entries, read_git_entries, read_lock_packages,
     read_registry_entries,
 };
+pub(crate) use cargo_lock::{GitBaseline, git_baseline, parse_dependency_ref, parse_git_source};
 pub use cargo_toml::{CargoResolutionKeys, CargoTomlParser, cargo_resolution_keys};
 pub use composer_json::ComposerJsonParser;
 pub(crate) use detector::strip_gradle_comments;

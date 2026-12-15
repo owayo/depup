@@ -20,6 +20,7 @@ use crate::global_config::GlobalConfig;
 
 mod age;
 mod cargo_requirements;
+mod git;
 mod github_actions;
 mod node_preflight;
 mod osv_policy;
@@ -481,6 +482,7 @@ impl Orchestrator {
         project_dir: &Path,
         policy: &AgePolicy,
         baseline: &RegistryLockEntries,
+        git_baseline: &crate::manifest::GitBaseline,
         preferred: &PreferredVersions,
         bar: Option<&ProgressBar>,
     ) -> (
@@ -502,9 +504,27 @@ impl Orchestrator {
             budget: LOCK_AGE_AUDIT_BUDGET,
         };
         let mut receipt = None;
-        let result = LockAgeAuditor::new(&audit, &self.versions, self.args.verbose)
+        let mut result = LockAgeAuditor::new(&audit, &self.versions, self.args.verbose)
             .run_tracked(bar, &mut receipt)
             .await;
+        if let Some(receipt) = &receipt {
+            // crates.io の差し戻しが lock を変えることもある。監査済みの最終バイト列で照合する。
+            let content = std::str::from_utf8(&receipt.after).expect("validated UTF-8 Cargo.lock");
+            let pending =
+                self.audit_git_changes(content, git_baseline, policy, cutoff, &mut result);
+            if tokio::time::timeout(LOCK_AGE_AUDIT_BUDGET, pending)
+                .await
+                .is_err()
+            {
+                result
+                    .problems
+                    .push("Git dependency age verification timed out".into());
+            }
+        } else if result.problems.is_empty() {
+            result
+                .problems
+                .push("cannot verify final Cargo.lock for Git dependencies".into());
+        }
         (result, receipt)
     }
 
@@ -556,14 +576,18 @@ impl Orchestrator {
         detected: &[ManifestInfo],
     ) -> Prepared<FetchedVersions, OnePassResult> {
         // 早期スキップ判定
-        if let Some(reason) = judge.should_skip(&dep) {
+        if let Some(reason) = judge.should_skip(&dep)
+            && !(dep.is_git() && reason == SkipReason::Pinned && judge.age_cutoff().is_some())
+        {
             return Prepared::Done(OnePassResult::new(UpdateResult::skip(dep, reason)));
         }
 
         // git 依存は専用ロジック。`git ls-remote` の失敗も FetchFailed の Skip になるが、
         // レジストリの取得の失敗ではないので `fetch_error` は持たない
         if dep.is_git() {
-            return Prepared::Done(OnePassResult::new(self.judge_git_dependency(&dep).await));
+            return Prepared::Done(OnePassResult::new(
+                self.judge_git_dependency(&dep, judge).await,
+            ));
         }
 
         let requires_python =
@@ -699,74 +723,6 @@ impl Orchestrator {
             other => other,
         };
         OnePassResult::new(result).with_osv_warnings(osv_warnings)
-    }
-
-    /// git 依存の判定を実行する
-    ///
-    /// - branch / DefaultBranch: リモート HEAD/ブランチ commit と現在 commit を比較し、新しければ更新
-    /// - tag: リモートの全タグから最新 semver を選び、現在の tag より新しければ更新
-    /// - rev: 常にスキップ (pinned 扱い。`--include-pinned` でも更新しない)
-    async fn judge_git_dependency(&self, dep: &Dependency) -> UpdateResult {
-        let Some(git) = dep.git_source.as_ref() else {
-            return UpdateResult::skip(
-                dep.clone(),
-                SkipReason::ParseError("missing git source".to_string()),
-            );
-        };
-
-        let refs = match self.git_remote.fetch(&git.url).await {
-            Ok(refs) => refs,
-            Err(e) => {
-                return UpdateResult::skip_fetch_failed(dep.clone(), e.to_string());
-            }
-        };
-
-        match &git.reference {
-            GitReference::Branch(branch) => {
-                let Some(latest) = refs.branch_commit(branch) else {
-                    return UpdateResult::skip(
-                        dep.clone(),
-                        SkipReason::FetchFailed(format!("branch '{}' not found on remote", branch)),
-                    );
-                };
-                compare_and_update_commit(dep, latest, git.current_commit.as_deref())
-            }
-            GitReference::DefaultBranch => {
-                let Some(latest) = refs.head_commit() else {
-                    return UpdateResult::skip(
-                        dep.clone(),
-                        SkipReason::FetchFailed("remote HEAD not found".to_string()),
-                    );
-                };
-                compare_and_update_commit(dep, latest, git.current_commit.as_deref())
-            }
-            GitReference::Rev(_) => {
-                // rev 固定は Cargo.toml の rev 書き換えが必要なため現時点では常にスキップ。
-                // --include-pinned 指定時もサポート対象外 (情報提供のみ別経路で検討)。
-                UpdateResult::skip_pinned(dep.clone())
-            }
-            GitReference::Tag(current_tag) => {
-                let tags = refs.all_tag_names();
-                let Some(latest_tag) = latest_semver_tag(&tags) else {
-                    return UpdateResult::skip(dep.clone(), SkipReason::NoSuitableVersion);
-                };
-                if compare_versions(&latest_tag, current_tag) != std::cmp::Ordering::Greater {
-                    return UpdateResult::skip_already_latest(dep.clone());
-                }
-                // git tag 依存はマニフェストの tag 文字列を実際に書き換えるため、
-                // レジストリ依存と同じく `--max-change` を尊重する。git 依存は
-                // `UpdateJudge::judge` を通らないので、ここで明示的に適用しないと
-                // `--max-change patch` でも major タグへ更新されてしまう。
-                // 判定不能なタグは `apply_max_change_filter` と同じく通す。
-                if let Some(max) = self.resolved_max_change()
-                    && crate::domain::ChangeLevel::from_versions(current_tag, &latest_tag)
-                        .is_some_and(|level| level > max)
-                {
-                    return UpdateResult::skip(dep.clone(), SkipReason::ChangeLevelLimited(max));
-                }
-                UpdateResult::update(dep.clone(), latest_tag)
-            }
-        }
     }
 
     /// 更新ワークフローを実行する
@@ -2853,15 +2809,13 @@ fn enrich_with_cargo_lock(
         if let Some(git) = dep.git_source.as_mut()
             && let Some(entries) = git_entries.get(&dep.name)
         {
-            // 同名エントリが複数ある場合 (fork と upstream の併用等) は URL で
-            // 対応付ける。一致が無く候補が 1 件だけなら従来どおりそれを使う。
-            let url_matched = entries.iter().find(|e| git_urls_match(&e.url, &git.url));
-            let matched = match (url_matched, entries.as_slice()) {
-                (Some(entry), _) => Some(entry),
-                (None, [only]) => Some(only),
-                (None, _) => None,
-            };
-            if let Some(entry) = matched {
+            // 同じ crate、同じ URL でも branch / tag / rev ごとに別の SHA がありうる。
+            let mut matching = entries
+                .iter()
+                .filter(|e| git_urls_match(&e.url, &git.url) && e.reference == git.reference);
+            if let Some(entry) = matching.next()
+                && matching.next().is_none()
+            {
                 git.current_commit = Some(entry.commit.clone());
             }
         }
@@ -3086,24 +3040,16 @@ fn looks_like_semver_tag(tag: &str) -> bool {
         .all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// 指定されたタグ群から最新の semver 互換タグを選ぶ。
+/// 指定されたタグ群から semver 互換タグを新しい順に返す。
 /// プレリリースと semver 形状でないタグ (日付タグ等) は除外する。
-fn latest_semver_tag(tags: &[String]) -> Option<String> {
-    let stable: Vec<&String> = tags
+fn stable_tags(tags: &[String]) -> Vec<&String> {
+    let mut stable: Vec<_> = tags
         .iter()
         .filter(|t| !crate::update::is_prerelease_version(t))
         .filter(|t| looks_like_semver_tag(t))
         .collect();
-    if stable.is_empty() {
-        return None;
-    }
-    let mut latest: &String = stable[0];
-    for tag in stable.iter().skip(1) {
-        if compare_versions(tag, latest) == std::cmp::Ordering::Greater {
-            latest = tag;
-        }
-    }
-    Some(latest.clone())
+    stable.sort_by(|a, b| compare_versions(b, a));
+    stable
 }
 
 #[cfg(test)]
@@ -3124,7 +3070,10 @@ mod git_helper_tests {
             "v1.2.3".to_string(),
             "v1.2.4".to_string(),
         ];
-        assert_eq!(latest_semver_tag(&tags), Some("v1.2.4".to_string()));
+        assert_eq!(
+            stable_tags(&tags).first().map(|s| s.to_string()),
+            Some("v1.2.4".to_string())
+        );
     }
 
     #[test]
@@ -3135,18 +3084,21 @@ mod git_helper_tests {
             "v1.0.5".to_string(),
         ];
         // プレリリースは除外、v1.0.5 が最新
-        assert_eq!(latest_semver_tag(&tags), Some("v1.0.5".to_string()));
+        assert_eq!(
+            stable_tags(&tags).first().map(|s| s.to_string()),
+            Some("v1.0.5".to_string())
+        );
     }
 
     #[test]
     fn test_latest_semver_tag_empty() {
-        assert_eq!(latest_semver_tag(&[]), None);
+        assert!(stable_tags(&[]).is_empty());
     }
 
     #[test]
     fn test_latest_semver_tag_all_prereleases() {
         let tags = vec!["v1.0.0-alpha".to_string(), "v1.0.0-beta".to_string()];
-        assert_eq!(latest_semver_tag(&tags), None);
+        assert_eq!(stable_tags(&tags).first().map(|s| s.to_string()), None);
     }
 
     #[test]
@@ -3159,7 +3111,10 @@ mod git_helper_tests {
             "release-2025".to_string(),
             "nightly".to_string(),
         ];
-        assert_eq!(latest_semver_tag(&tags), Some("v1.2.3".to_string()));
+        assert_eq!(
+            stable_tags(&tags).first().map(|s| s.to_string()),
+            Some("v1.2.3".to_string())
+        );
     }
 
     #[test]

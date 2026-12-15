@@ -74,7 +74,7 @@ github = ["example-dev", "example-org"]
 
 例外にした owner の Swift の依存では、タグの公開日を取得しません。
 
-例外が外すのは公開期間の制限だけです。ピン留め、バージョン範囲、プレリリースの扱い、`--max-change`、OSV チェックは引き続き適用します。プロジェクトに明示された `minimumReleaseAge` は優先され、グローバルの例外を無効にします。Git 依存は従来から公開期間の制限対象外です。
+例外が外すのは公開期間の制限だけです。ピン留め、バージョン範囲、プレリリースの扱い、`--max-change`、OSV チェックは引き続き適用します。プロジェクトに明示された `minimumReleaseAge` は優先され、グローバルの例外を無効にします。
 
 候補選択、Tauri の同期、`--install` 後の Rust lockfile 監査で同じ設定を使い、推移依存のクレートにも適用します。例外で更新する場合はテキスト出力に根拠を表示し、JSON 出力には `identity` と `evidence` を持つ `age_exemption` オブジェクトを追加します。
 
@@ -108,6 +108,23 @@ packages = ["@team/widget"]
 - `packages` は独立した許可です。例ではオーナーにかかわらず `foo` の全版と `bar` の `1.2.3` を許可します。将来の所有者の版も含みます。`owners` による許可を特定の版に絞る場合は、後述のプロジェクト設定を使います。
 - 現在の所有者と過去の版を公開した人は異なることがあります。公開者の確認が必要なら、該当パッケージには[公開者の設定](#確認済みの公開者による-age-の例外)だけを使います。すべての例外は age だけに作用し、OSV、ピン留め、版の制約、プロジェクトで明示した待機期間は維持します。
 
+### Cargo の Git 依存
+
+GitHub 上の `owayo` の全リポジトリと、個別に指定した `rust-lang/cargo` を信頼する例です。GitHub 以外は `git` に URL を指定します。
+
+```toml
+[age_exempt.github]
+owners = ["owayo"]
+packages = ["rust-lang/cargo"]
+
+[age_exempt.git]
+packages = ["https://git.example.org/team/lib.git"]
+```
+
+`owners` は GitHub API で現在の所有者とリポジトリ名を確認してから適用します。`packages` はリポジトリ単位なので、そこに含まれるすべてのクレートが対象です。タグだけを許可する場合は `packages = [{ name = "rust-lang/cargo", version = "v1.2.3" }]` と書きます。ハッシュ指定やブランチでは `version` に解決後の完全な SHA を指定します。
+
+従来の `[age_exempt]` の `github = ["example-dev"]` は公開者などの許可として引き続き使えます。上の表と併用する場合はその行を削除し、`[age_exempt.github]` に `publishers = ["example-dev"]` を加えてください。公開者の許可だけで Cargo の Git 依存に例外が広がることはありません。
+
 ### オーナーの確認方法
 
 | 配布元 | `owners` に指定する名前 |
@@ -117,7 +134,7 @@ packages = ["@team/widget"]
 | `npm` | [npm owner](https://docs.npmjs.com/cli/commands/npm-owner/) のアカウント名。レジストリが返すパッケージ全体の `maintainers` を使用 |
 | `rubygems` | [RubyGems](https://guides.rubygems.org/rubygems-org-api/) の `owner` 権限を持つアカウントの `handle` |
 | `packagist` | [Packagist](https://packagist.org/apidoc) のパッケージの全 `maintainers` のユーザー名 |
-| `go`、`swift`、`github-actions` | [GitHub API](https://docs.github.com/en/rest/repos/repos#get-a-repository) で取得元と一致した現在の所有者。Go は `github.com/owner/repo` 配下のモジュールが対象 |
+| `go`、`swift`、`github-actions`、`github` | [GitHub API](https://docs.github.com/en/rest/repos/repos#get-a-repository) で取得元と一致した現在の所有者。Go は `github.com/owner/repo` 配下のモジュールが対象 |
 | `mise` | `github:owner/repo` と `ubi:owner/repo` の GitHub 所有者。`npm:`、`cargo:`、`pipx:`、`gem:`、`go:` は対応する配布元の `owners` を使用 |
 
 npm、RubyGems、Packagist は名前の大文字・小文字を区別します。ほかは区別しません。作者欄やリポジトリ欄、スコープの名前だけから所有者を推測しません。Maven、Gradle、GitHub 以外の Go、mise の短縮名や取得元が不明なオプション付きツールでは `packages` を使います。
@@ -136,6 +153,8 @@ npm、RubyGems、Packagist は名前の大文字・小文字を区別します�
 | `gradle` | `gradle:wrapper` |
 | `swift` | GitHub の `owner/repo`。版は `1.2.0` のように正規化した値 |
 | `mise` | バックエンドやオプションを含むツールのキー。`pnpm` と `npm:pnpm` は別扱い |
+| `github` | Cargo の Git 依存の `owner/repo`。大文字・小文字を区別しない |
+| `git` | GitHub 以外のリポジトリ URL と完全一致。認証情報やクエリは含めない |
 | `github-actions` | アクションや再利用ワークフローの `owner/repo`。版は先頭の `v` も含む実際のタグ名 |
 
 ### プロジェクトで範囲を絞る

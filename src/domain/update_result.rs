@@ -191,6 +191,9 @@ pub enum UpdateResult {
         dependency: Dependency,
         /// スキップの理由
         reason: SkipReason,
+        /// 固定した Git 参照の age を免除した根拠。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        age_exemption: Option<crate::update::AgeExemption>,
         /// 現在版自身の公開日時 (AlreadyLatest / CurrentVersionTooRecent)。不明なら省略
         #[serde(skip_serializing_if = "Option::is_none")]
         released_at: Option<DateTime<Utc>>,
@@ -198,9 +201,18 @@ pub enum UpdateResult {
 }
 
 impl UpdateResult {
+    pub(crate) fn git_age_notice(&self) -> bool {
+        matches!(self, Self::Skip { dependency, reason, age_exemption, .. }
+            if dependency.is_git() && (age_exemption.is_some() || matches!(reason,
+                SkipReason::CurrentVersionTooRecent | SkipReason::ReleaseDateUnknown(_)
+                | SkipReason::ReleaseDateUnchecked(_))))
+    }
+
     pub fn with_age_exemption(mut self, exemption: Option<crate::update::AgeExemption>) -> Self {
-        if let Self::Update { age_exemption, .. } = &mut self {
-            *age_exemption = exemption;
+        match &mut self {
+            Self::Update { age_exemption, .. } | Self::Skip { age_exemption, .. } => {
+                *age_exemption = exemption
+            }
         }
         self
     }
@@ -304,6 +316,7 @@ impl UpdateResult {
     pub fn skip(dependency: Dependency, reason: SkipReason) -> Self {
         UpdateResult::Skip {
             dependency,
+            age_exemption: None,
             reason,
             released_at: None,
         }
@@ -343,6 +356,7 @@ impl UpdateResult {
     ) -> Self {
         UpdateResult::Skip {
             dependency,
+            age_exemption: None,
             reason,
             released_at,
         }
@@ -612,6 +626,7 @@ mod tests {
             dependency,
             reason,
             released_at,
+            ..
         } = result
         {
             assert_eq!(dependency, dep);
@@ -664,6 +679,7 @@ mod tests {
             dependency,
             reason,
             released_at,
+            ..
         } = result
         {
             assert_eq!(dependency, dep);
