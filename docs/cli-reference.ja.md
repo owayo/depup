@@ -20,6 +20,7 @@ depup [OPTIONS] [PATH]
 | `--quiet` | `-q` | 最小限の出力 |
 | `--node` | | Node.js の依存関係のみ更新 |
 | `--python` | | Python の依存関係のみ更新 |
+| `--python-group <PATH>` | | Python を選択し、更新範囲を[依存グループまたはセクション 1 つ](ecosystems.ja.md#python)に絞る（例 `dependency-groups.dev`） |
 | `--rust` | | Rust の依存関係のみ更新 |
 | `--go` | | Go の依存関係のみ更新 |
 | `--ruby` | | Ruby の依存関係のみ更新 |
@@ -34,7 +35,7 @@ depup [OPTIONS] [PATH]
 | `--only <PKG>` | | 指定したパッケージのみ更新（複数指定可） |
 | `--include-pinned` | | 固定指定も更新対象に含める |
 | `--age <DURATION>` | | 公開からの最小経過期間（例: `2w`、`10d`、`1m`）。グローバル設定を上書き |
-| `--no-age` | | この実行に限り age フィルターを無効化（グローバル設定とデフォルトを上書き。プロジェクトの `minimumReleaseAge` は上書きしない） |
+| `--no-age` | | この実行に限り depup の既定とグローバル設定の待機期間を無効化。[プロジェクトの設定と uv・mise の一部の制約](usage.ja.md#age-フィルター)は引き続き適用 |
 | `--osv` | | OSV.dev で照会し、既知の脆弱性がない版を優先。既存の脆弱性を修正できる更新は、脆弱性が残る場合も条件付きで許可（デフォルトで有効） |
 | `--no-osv` | | この実行に限り OSV の脆弱性チェックを無効化（グローバル設定とデフォルトを上書き） |
 | `--no-osv-risk-tradeoff` | | この実行では、既存の脆弱性を修正できる場合でも、既知の脆弱性が残る候補をすべて除外 |
@@ -72,6 +73,9 @@ depup --age 2w
 
 # Python と Rust のみ更新
 depup --python --rust
+
+# client のオプション依存にある httpx のパッチ更新をプレビュー
+depup --python-group project.optional-dependencies.client --only httpx --max-change patch -n
 
 # Java（Gradle）の依存関係のみ更新
 depup --java

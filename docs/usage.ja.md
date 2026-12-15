@@ -91,7 +91,7 @@ Swift パッケージの版は GitHub Tags API から取得しますが、タグ
 **pnpm**（`.npmrc` → `pnpm-workspace.yaml` → `package.json` の順に探し、最初に見つかった値を使用）
 - `.npmrc`（`minimum-release-age=10d`）
 - `pnpm-workspace.yaml`（`minimumReleaseAge: 14400`、分単位）
-- `package.json`（`pnpm.settings.minimumReleaseAge`）
+- `package.json`（`pnpm.minimumReleaseAge` または `pnpm.settings.minimumReleaseAge`）
 
 `.npmrc` は npm・pnpm と同じ ini の規則で読みます。引用符で囲んでいない値の `;` / `#` から後ろはコメント、同じキーは後の行が勝ち、`[section]` の見出しの後ろのキーはトップレベルの設定ではありません。読めない・解釈できない値は、それを受け継ぐマニフェストを言語に関係なく、更新先を選ぶ前に止めます（終了コード 2）。順位の低いファイルの値や、より弱い age へは切り替えません。
 
@@ -115,7 +115,7 @@ pnpm・Bun・mise のうち複数に値がある場合は、より厳しい（�
 
 Python と mise では、PM 自身の厳しい設定も維持します。uv は `uv.toml`、`[tool.uv]`、ユーザー設定、`UV_EXCLUDE_NEWER` の `exclude-newer`、`UV_CONFIG_FILE` で指定したファイルとシステム設定、mise はグローバル・ローカル・ツール単位の `minimum_release_age` 、`MISE_CONFIG_FILE` で指定したファイル、有効な `MISE_ENV` の上書き設定と `MISE_MINIMUM_RELEASE_AGE` が対象です。PM が実行ルートより上のディレクトリから継承するプロジェクト設定も維持します。mise では `--no-age` が利用者のグローバル設定と `MISE_MINIMUM_RELEASE_AGE` を上書きします。プロジェクト・ローカル・ツール単位の設定、`MISE_CONFIG_FILE`、有効な環境別設定の明示制約は引き続き適用します。uv の native 制約は `--no-age` の指定時も維持します。mise のツール単位の値と uv のパッケージ・index 単位の厳しい cutoff は、そのスコープ全体で最も厳しい値にまとめます。こうした明示制約があるスコープでは公開者の例外を無効にします。日付、日時、単一単位の期間、固定長の ISO 8601 期間に対応し、読み込み・解釈できない設定があれば、そのマニフェストの更新を止めます。
 
-cutoff の基準時刻は実行開始時に固定し、候補選択・Tauri 同期・Cargo 監査で共有します。install 時も uv と mise には絶対日時を渡します。pnpm に渡す分数は切り上げ、秒単位の制約を弱めません。
+基準時刻は実行開始時に固定し、候補選択・Tauri 同期・Cargo 監査で共有します。インストール時には uv と mise に公開日時の上限を渡します。待機期間は pnpm には分単位、Bun には秒単位で切り上げて渡します。
 
 ### 脆弱性チェック（OSV.dev）
 
@@ -383,7 +383,9 @@ npm には `!=` という比較演算子がないため、npm の制約に `!=` 
 
 depup が書き換えるのは、解析した依存宣言だけです。依存宣言以外の場所は、パッケージ名やバージョンが書かれていても変更しません。たとえば `package.json` の `overrides`、`composer.json` の `replace` / `provide` / `conflict`、`Cargo.toml` や `pyproject.toml` のメタデータのテーブルがこれにあたります（対象のセクションは[エコシステム別の詳細](ecosystems.ja.md#エコシステム別の詳細)を参照）。値を書き換えるときは、周囲の書き方も保ちます。TOML マニフェストでは、基本文字列（`"..."`）とリテラル文字列（`'...'`）のどちらも、引用符の種類を変えません。
 
-書き込み先が曖昧なとき、depup は書き込みを拒否し、エラーとして報告します（終了コードは 2）。同じ依存キーがマニフェスト内で複数回宣言されている場合と、複数の Gradle 依存が 1 つのバージョン変数や version catalog の `version.ref` を共有している場合がこれにあたります。固定指定の宣言のように変えてはいけない宣言を、巻き添えで書き換えないためです。複数の宣言がそれぞれ更新になっても、エラーは依存ごとに 1 行だけ出します。`Cargo.toml` では、同じ取得元を指し、バージョンを同じ表記で書いた宣言は 1 つの依存として扱い、まとめて書き換えるので拒否しません（[Rust](ecosystems.ja.md#rust) を参照）。Python でも、グループ間で指定と付帯属性が一致する宣言はまとめて更新します（[Python](ecosystems.ja.md#python) を参照）。ブランチを追う Cargo の git 依存のように、マニフェストを書き換えない更新は拒否しません。
+書き込み先が曖昧なとき、depup は書き込みを拒否し、エラーとして報告します（終了コードは 2）。同じ依存キーがマニフェスト内で複数回宣言されている場合と、複数の Gradle 依存が 1 つのバージョン変数や version catalog の `version.ref` を共有している場合がこれにあたります。固定指定の宣言のように変えてはいけない宣言を、巻き添えで書き換えないためです。複数の宣言がそれぞれ更新になっても、エラーは依存ごとに 1 行だけ出します。`Cargo.toml` では、同じ取得元を指し、バージョンを同じ表記で書いた宣言は 1 つの依存として扱い、まとめて書き換えるので拒否しません（[Rust](ecosystems.ja.md#rust) を参照）。ブランチを追う Cargo の git 依存のように、マニフェストを書き換えない更新は拒否しません。
+
+Python では、グループ間で指定と付帯属性が一致する宣言を既定でまとめて更新します。重複の確認と書き換えを 1 グループに絞るには、`depup --python-group dependency-groups.dev --only httpx` のように [`--python-group`](ecosystems.ja.md#python) を指定します。
 
 ## ロックファイルの再解決（`--install --refresh-lock`）
 
@@ -491,7 +493,7 @@ pnpm の更新先の不一致 (override や解決の結果、直接依存が別�
 
 Node の lockfile は、`packageManager` や設定ファイルと食い違っていても優先します。lockfile がない場合の上記の判定は、通常の install・`--only`・`--refresh-lock` で共通です。`packageManager` が未対応または不正な場合は、設定ファイルの判定へ進みます。`mise.toml` のツール一覧は Node のパッケージマネージャーの判定には使いません。`--verbose` では、install の開始前に判定に使ったファイルやフィールドを表示します（例: `pnpm (detected from pnpm-workspace.yaml)`）。
 
-表のファイルがどれもなければ、その言語の install は実行せず、何も表示しません。age フィルターが有効なときは、pnpm・uv・mise に age の値も渡します（[推移的依存と age フィルター](#推移的依存と-age-フィルター)）。`uv sync` には常に `UV_MALWARE_CHECK=1` を付けます（[uv のマルウェアチェック](#uv-のマルウェアチェックpreview)）。
+表のファイルがどれもなければ、その言語の install は実行せず、何も表示しません。age フィルターが有効なときは、pnpm・Bun・uv・mise に[待機期間または公開日時の上限](#推移的依存と-age-フィルター)を渡します。`uv sync` には常に `UV_MALWARE_CHECK=1` を付けます（[uv のマルウェアチェック](#uv-のマルウェアチェックpreview)）。
 
 pnpm と Yarn 2 以降は、CI の環境（`CI=true`）では既定で lockfile を変えない install になります。depup は直前にマニフェストを書き換えているので、そのままでは install が必ず失敗します。そのため pnpm には `--no-frozen-lockfile` を、Yarn には `YARN_ENABLE_IMMUTABLE_INSTALLS=false` を渡し、書き換えた指定に合わせて lockfile を更新します（Yarn 1 はこの設定を読みません）。
 

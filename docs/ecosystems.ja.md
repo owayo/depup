@@ -128,7 +128,33 @@ Bun のワークスペースでは、ルートの `package.json` にあるトッ
 
 ### Python
 
-同じ `httpx>=0.27` が複数の依存グループにある場合、depup は更新を 1 件と数え、すべての宣言を書き換えます。パッケージ名は大文字小文字を区別せず、連続する `-`・`_`・`.` を同一視します。元の名前の綴りは各宣言に残ります。制約の表記、extras、環境マーカー、Poetry の付帯属性が異なる場合は、その依存の書き込みを拒否します。Poetry の `path`・`git`・`url` 指定がある名前は、別のグループでも PyPI への問い合わせから外します。
+ライブラリ利用者向けの下限を保ったまま開発用の依存だけを更新するには、`pyproject.toml` のセクション名を含むパスでグループを 1 つ指定します。
+
+```toml
+[project.optional-dependencies]
+client = ["httpx>=0.27.0"]
+
+[dependency-groups]
+dev = ["httpx>=0.28.0"]
+```
+
+```bash
+depup --python-group dependency-groups.dev --only httpx --max-change patch --dry-run
+depup --python-group dependency-groups.dev --only httpx --max-change patch
+```
+
+どちらのコマンドも `dev` の宣言だけを調べます。条件を満たす最新のパッチ版が `0.28.1` なら、2 番目のコマンドは `dev` を `httpx>=0.28.1` に更新し、`client` は `httpx>=0.27.0` のまま残します。`client` だけを更新する場合は `project.optional-dependencies.client` を指定します。
+
+`--python-group` は `--python` を兼ねます。次のパスから 1 つを指定してください。グループ名は大文字小文字やドットも含めてキーの綴りに合わせ、TOML の引用符は外します。各マニフェストでそのパスに直接書かれた宣言だけが対象です。該当するグループがないファイルは変更せず、`include-group` の参照先もたどりません。
+
+| 宣言 | パス |
+|---|---|
+| プロジェクトの依存とオプション依存 | `project.dependencies`、`project.optional-dependencies.<name>` |
+| 依存グループ | `dependency-groups.<name>` |
+| Poetry | `tool.poetry.dependencies`、`tool.poetry.dev-dependencies`、`tool.poetry.group.<name>.dependencies` |
+| PDM、Rye、uv | `tool.pdm.dev-dependencies.<name>`、`tool.rye.dev-dependencies`、`tool.uv.dev-dependencies` |
+
+既定ではグループをまたいで宣言を比較します。`--python-group` を指定すると、そのグループ内だけで比較します。対象範囲内で同じ指定が複数あれば、更新を 1 件と数え、該当する宣言をすべて書き換えます。パッケージ名は大文字小文字を区別せず、連続する `-`・`_`・`.` を同一視します。元の名前の綴りは各宣言に残ります。制約の表記、extras、環境マーカー、Poetry の付帯属性が異なる場合は、引き続きその依存の書き込みを拒否します。取得元は常にファイル全体で確認します。Poetry の `path`・`git`・`url` 指定がある名前は、別のグループでも PyPI への問い合わせから外します。
 
 PEP 621 / PEP 735 / Poetry に加えて、uv の旧形式 `[tool.uv] dev-dependencies` と PDM の `[tool.pdm.dev-dependencies]` も読み取ります。`[tool.uv.sources]` で PyPI 以外を指す依存（`workspace = true` / `git` / `path` / `url` / `pypi` 以外の `index`）は、ワークスペースのメンバーやカスタムインデックスの依存を PyPI の同名パッケージで上書きしないよう、対象外にします。Poetry の複数行の依存テーブル（`[tool.poetry.dependencies.<name>]` / `[tool.poetry.group.<g>.dependencies.<name>]`）と、TOML の引用符付きキー（`"zope.interface"` / `"ruamel.yaml"`。ドットを含む名前は、TOML では引用符で囲む必要があります）も解析・更新します。
 

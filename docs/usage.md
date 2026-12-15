@@ -91,7 +91,7 @@ An applicable `max-change` or `release date unavailable` reason is preserved. If
 **pnpm** (checked in this order; the first value found wins):
 - `.npmrc` (`minimum-release-age=10d`)
 - `pnpm-workspace.yaml` (`minimumReleaseAge: 14400` in minutes)
-- `package.json` (`pnpm.settings.minimumReleaseAge`)
+- `package.json` (`pnpm.minimumReleaseAge` or `pnpm.settings.minimumReleaseAge`)
 
 `.npmrc` is read with the same ini rules as npm and pnpm: text after an unquoted `;` or `#` is a comment, a later line for the same key wins, and keys under a `[section]` header are not top-level settings. A value that cannot be read or interpreted stops every manifest that inherits it, whatever its language, before an update is chosen (the run ends with exit code 2); it does not fall back to a lower-priority file or a weaker age.
 
@@ -115,7 +115,7 @@ Each manifest inherits explicit settings from its directory up to the run root a
 
 For Python and mise, depup also preserves stricter native settings: uv's `exclude-newer` in `uv.toml`, `[tool.uv]`, the user configuration, or `UV_EXCLUDE_NEWER`, including `UV_CONFIG_FILE` and system settings; and mise's global, local, and per-tool `minimum_release_age` or `MISE_MINIMUM_RELEASE_AGE`, including `MISE_CONFIG_FILE` and active `MISE_ENV` overlays. Native project settings inherited above the run root are preserved too. For mise, `--no-age` overrides the user/global minimum release age and `MISE_MINIMUM_RELEASE_AGE`; project, local, per-tool, `MISE_CONFIG_FILE`, and active environment overlay constraints still apply. uv native constraints continue to apply even with `--no-age`. Per-tool mise ages and stricter uv package/index cutoffs are combined into the strictest age for that scope. Such native constraints disable publisher exemptions in that scope. Dates, timestamps, single-unit durations, and fixed ISO 8601 durations are supported; a native setting that cannot be read or interpreted stops that manifest's update instead of being replaced with a weaker value.
 
-The cutoff is fixed when the run starts. Candidate selection, Tauri synchronization, and the Cargo audit use that same instant. uv and mise receive absolute cutoffs during install; pnpm receives minutes rounded up so seconds are never discarded.
+The cutoff is fixed when the run starts. Candidate selection, Tauri synchronization, and the Cargo audit use that same instant. During installation, uv and mise receive an absolute cutoff. depup rounds the required age up to whole minutes for pnpm and whole seconds for Bun.
 
 ### Vulnerability Check (OSV.dev)
 
@@ -382,7 +382,9 @@ Files are saved through atomic replacement using a separate temporary file for e
 
 depup only rewrites the dependency declarations it parsed. Other sections of a manifest are left untouched even when they contain package names and versions — for example `overrides` in `package.json`, `replace` / `provide` / `conflict` in `composer.json`, and metadata tables in `Cargo.toml` or `pyproject.toml` ([Ecosystem Details](ecosystems.md#ecosystem-details) lists the exact sections). When a value is rewritten, the surrounding syntax is kept; in TOML manifests, both basic strings (`"..."`) and literal strings (`'...'`) keep their quote style.
 
-If the same dependency key is declared more than once in a manifest, or several dependencies share one Gradle version variable or version-catalog `version.ref`, depup cannot tell which declaration to change. It refuses the write and reports an error (exit code 2) rather than silently changing a declaration that should stay as it is, such as a pinned one. The error is reported once per dependency, even when several of its declarations had an update. In `Cargo.toml`, declarations that point to the same source with an identically written version count as one dependency and are rewritten together, so they are not refused (see [Rust](ecosystems.md#rust)). Python requirements with identical constraints and options across groups are also updated together (see [Python](ecosystems.md#python)). Updates that leave the manifest as written, such as a Cargo git dependency that follows a branch, are never refused.
+If the same dependency key is declared more than once in a manifest, or several dependencies share one Gradle version variable or version-catalog `version.ref`, depup cannot tell which declaration to change. It refuses the write and reports an error (exit code 2) rather than silently changing a declaration that should stay as it is, such as a pinned one. The error is reported once per dependency, even when several of its declarations had an update. In `Cargo.toml`, declarations that point to the same source with an identically written version count as one dependency and are rewritten together, so they are not refused (see [Rust](ecosystems.md#rust)). Updates that leave the manifest as written, such as a Cargo git dependency that follows a branch, are never refused.
+
+Python requirements with identical constraints and options across groups are updated together by default. To check for duplicates and update declarations in a single group, use [`--python-group`](ecosystems.md#python), for example `depup --python-group dependency-groups.dev --only httpx`.
 
 ## Refreshing Lockfiles (`--install --refresh-lock`)
 
@@ -490,7 +492,7 @@ The package manager is detected from files in the directory where the install ru
 
 Node lockfiles take precedence over `packageManager` and configuration files, even when they disagree. Without a lockfile, the hints above apply to ordinary installs, `--only`, and `--refresh-lock` alike. Unsupported or malformed `packageManager` fields fall through to the configuration files. Tools listed in `mise.toml` do not select the Node package manager. `--verbose` reports the file or field used for the selection before install starts, for example `pnpm (detected from pnpm-workspace.yaml)`.
 
-If none of the listed files is present, no install runs for that language, and nothing is printed. When the age filter is active, pnpm, uv, and mise also receive the age setting ([below](#transitive-dependencies-and-the-age-filter)), and `uv sync` always runs with `UV_MALWARE_CHECK=1` ([uv Malware Check](#uv-malware-check-preview)).
+If none of the listed files is present, no install runs for that language, and nothing is printed. When the age filter is active, depup passes the [age setting](#transitive-dependencies-and-the-age-filter) to pnpm, Bun, uv, and mise. `uv sync` always runs with `UV_MALWARE_CHECK=1` ([uv Malware Check](#uv-malware-check-preview)).
 
 In CI (`CI=true`), pnpm and Yarn 2+ default to installs that do not change the lockfile. depup has just rewritten the manifest, so such an install would always fail. depup therefore passes `--no-frozen-lockfile` to pnpm and `YARN_ENABLE_IMMUTABLE_INSTALLS=false` to Yarn, so the lockfile follows the rewritten requirements (Yarn 1 ignores this setting).
 

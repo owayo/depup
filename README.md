@@ -41,10 +41,11 @@ Add `--install` to run each project's package manager and audit the resolved ver
 
 | Feature | What depup does |
 |---|---|
-| Release cooldown | Uses a one-week wait by default. Inherits project age settings and honors stricter native uv and mise cutoffs. |
+| Release cooldown | Defaults to one week. Project settings from pnpm, Bun, and mise apply across languages. depup also checks uv constraints for Python and mise constraints for tools. |
 | OSV advisories | Checks candidates for reported vulnerabilities and malware. Severity and count limits govern when an update may leave a known vulnerability. |
 | Registry sources | Checks supported Node.js and Composer project settings to avoid replacing private dependencies with same-named public packages. |
-| Lockfile audits | `--install` passes the age policy to pnpm, uv, and mise and checks direct and transitive versions in `Cargo.lock` and supported npm and pnpm lockfiles. If a newly added version still violates the age policy, depup restores the affected files and returns exit code `2`. |
+| Dependency resolution | `--install` passes a minimum age or cutoff date to pnpm, Bun, uv, and mise. Bun applies it to newly resolved transitive dependencies too. |
+| Lockfile audits | After installation, depup checks direct and transitive versions in `Cargo.lock` and supported npm and pnpm lockfiles. If a newly added version still violates the age policy, depup restores the affected files and returns exit code `2`. |
 | Multi-language updates | Rewrites declarations for eight languages and mise tools in one run, including Bun catalogs in `package.json`. |
 | GitHub Actions | [`--github-actions`](docs/ecosystems.md#github-actions) pins `uses` to the latest release in the same major that meets the cooldown. Run it again to refresh the full commit SHA and version comment. |
 | Git submodules | [`--submodules`](docs/ecosystems.md#git-submodules) follows the tracking branch by default. Add `--submodule-tags` to follow the latest numbered tag. |
@@ -153,13 +154,16 @@ depup -n
 # Update Node.js dependencies only
 depup --node
 
+# Update httpx only in the Python dev group
+depup --python-group dependency-groups.dev --only httpx
+
 # Update only lodash and typescript
 depup --only lodash --only typescript
 
 # Exclude react from updates
 depup --exclude react
 
-# Only update to versions at least 2 weeks old (the default is 1 week)
+# Request a two-week cooldown when the project sets none
 depup --age 2w
 
 # Preview and apply GitHub Actions pins
@@ -209,7 +213,7 @@ Review any OSV lookup warnings before applying updates. The [supply chain securi
 Unless a dependency is pinned, depup looks up its published versions, picks the newest one that passes the checks below, and rewrites the manifest in place. By default:
 
 - An exact version such as `"1.2.3"` in `package.json` is treated as an intentional pin and is not updated unless you pass `--include-pinned`. Go modules and mise tools are exceptions ([Pinned Versions and `--include-pinned`](docs/usage.md#pinned-versions-and---include-pinned)).
-- Only versions that have been public for at least one week are candidates ([Age Filter](docs/usage.md#age-filter)).
+- Candidates must meet the [release cooldown](docs/usage.md#age-filter), which defaults to one week.
 - Versions without known vulnerabilities are preferred. By default, updates that fix existing vulnerabilities may introduce new Medium/Low vulnerabilities within severity and count limits ([Vulnerability Check](docs/usage.md#vulnerability-check-osvdev)).
 - Prereleases are not proposed while the current version is stable ([Candidate Ordering and Prereleases](docs/usage.md#candidate-ordering-and-prereleases)).
 - Ranges keep their shape and upper bound; only the lower bound moves ([Upper and Lower Bounds of Ranges](docs/usage.md#upper-and-lower-bounds-of-ranges)).
@@ -246,18 +250,18 @@ Updates allowed under these conditions report fixed vulnerabilities, new vulnera
 
 ## Configuration
 
-depup reads its defaults, monorepo directories, and release-age policies from the sources below. A command-line flag overrides depup's global defaults for that run. Explicit project age policies take precedence over `--age`; stricter uv and mise native constraints are also preserved.
+Command-line flags override depup's global defaults for that run. Project cooldowns configured in pnpm, Bun, or mise take precedence over both `--age` and `--no-age`.
 
 | Setting | Location | Purpose |
 |---|---|---|
 | Global defaults | `~/.config/depup/config.toml`, created on the first run | Default `age`, `osv`, `osv_risk_tradeoff`, and `max_change`, plus verified publisher exceptions (`age_exempt`) |
 | Monorepo directories | `.depup` at the project root | Additional directories to process |
-| Project age policy | `minimumReleaseAge` in the pnpm or Bun settings, `minimum_release_age` in the mise settings | Minimum release age of that project |
-| Native age constraints | uv's `exclude-newer` and mise's global, local, and per-tool age settings | Preserve stricter cutoffs during candidate selection and install |
+| Cooldown for all languages | pnpm's `minimumReleaseAge` (`minimum-release-age` in `.npmrc`), Bun's `minimumReleaseAge`, and mise's `[settings].minimum_release_age` | Use the longest applicable project cooldown for each manifest, including inherited settings |
+| Additional Python and mise constraints | uv's `exclude-newer` and mise's global, local, and per-tool `minimum_release_age` | Apply stricter cutoffs to the relevant language or tool during candidate selection and installation |
 
-Each manifest inherits age settings from its ancestors. Shared installs and Cargo workspace locks use the strictest applicable member policy, including members with no updates. See [Age Filter](docs/usage.md#age-filter) for sources, precedence, and limits.
+Shared installs and Cargo workspace locks use the strictest applicable member policy, including members with no updates. See [Age Filter](docs/usage.md#age-filter) and [Transitive Dependencies](docs/usage.md#transitive-dependencies-and-the-age-filter) for details.
 
-For example, to wait two weeks instead of one and to rule out major bumps in every project:
+For example, set the default cooldown to two weeks and limit updates to minor and patch releases.
 
 ```toml
 # ~/.config/depup/config.toml
