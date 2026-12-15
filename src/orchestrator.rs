@@ -180,6 +180,7 @@ struct ParsedManifest<'a> {
     info: &'a ManifestInfo,
     dependencies: Vec<Dependency>,
     skip_reason: Option<SkipReason>,
+    excluded_owner_keys: BTreeSet<String>,
 }
 
 /// 更新ワークフローを調整するオーケストレータ
@@ -189,7 +190,7 @@ pub struct Orchestrator {
     evaluated_at: chrono::DateTime<chrono::Utc>,
     /// レジストリリクエスト用HTTPクライアント
     client: HttpClient,
-    pypi_releases: tokio::sync::Mutex<BTreeMap<String, Arc<crate::registry::PypiReleases>>>,
+    pypi_releases: tokio::sync::Mutex<BTreeMap<(String, bool), Arc<crate::registry::PypiReleases>>>,
     /// crates.io の 1 リクエスト/秒 間隔を実行全体で共有する状態。
     /// アダプタごとに持たせるとマニフェスト境界やフェーズ境界で間隔がリセットされる
     crates_io_rate_limit: Arc<CratesIoRateLimit>,
@@ -440,7 +441,10 @@ impl Orchestrator {
     }
 
     /// グローバル設定をセットする (CLI > プロジェクト設定 の解決に使う)
-    pub fn with_global_config(mut self, config: Option<GlobalConfig>) -> Self {
+    pub fn with_global_config(mut self, mut config: Option<GlobalConfig>) -> Self {
+        if let Some(config) = &mut config {
+            config.age_exempt.verified = Default::default();
+        }
         self.global_config = config;
         self
     }
@@ -1033,8 +1037,22 @@ impl Orchestrator {
                 && GradleFile::of(&info.path) == GradleFile::Wrapper
                 && has_gradle_wrapper_checksum(body))
             .then_some(SkipReason::GradleWrapperChecksum);
+            let excluded_owner_keys = if self
+                .global_config
+                .as_ref()
+                .is_some_and(|c| !c.age_exempt.owners.is_empty())
+            {
+                match info.language {
+                    Language::Ruby => crate::manifest::GemfileParser::other_sources(body),
+                    Language::Mise => crate::manifest::MiseParser::custom_backends(body),
+                    _ => BTreeSet::new(),
+                }
+            } else {
+                BTreeSet::new()
+            };
             parsed.push(ParsedManifest {
                 info,
+                excluded_owner_keys,
                 dependencies,
                 skip_reason,
             });
@@ -1208,6 +1226,7 @@ impl Orchestrator {
             info,
             dependencies,
             skip_reason,
+            excluded_owner_keys,
         } = manifest;
         let osv_baselines = self.osv_baselines(info, &dependencies).await;
         let dir = info.path.parent().unwrap_or(&self.args.path);
@@ -1217,6 +1236,7 @@ impl Orchestrator {
                     path: info.path.display().to_string(),
                     message,
                 })?;
+        filter.age_exempt.excluded_owner_keys = excluded_owner_keys;
         if info.language == Language::Python
             && !filter.age_exempt.is_empty()
             && skip_reason.is_none()
@@ -1227,7 +1247,7 @@ impl Orchestrator {
                 .filter(|dep| filter.package_filter_skip_reason(dep).is_none())
                 .map(|dep| crate::manifest::normalize_python_package_name(&dep.name))
                 .collect();
-            self.prepare_pypi(&mut filter.age_exempt, cutoff, Some(&names))
+            self.prepare_pypi(&mut filter.age_exempt, cutoff, names, false)
                 .await;
         }
         // 設定を確かめてから通知する。止めたマニフェストについて、採らなかった設定を
@@ -1267,13 +1287,12 @@ impl Orchestrator {
                 Language::Rust | Language::Go | Language::Swift | Language::Python
             )
         {
-            progress.suspend(|| eprintln!(
-                "Notice: age_exempt.github is unavailable for other registries; their dependencies retain the age filter"
-            ));
+            progress
+                .suspend(|| eprintln!("Notice: age_exempt.github does not cover this registry"));
         }
         // 私設のレジストリやリポジトリから取る依存は、公開レジストリの版で判定しない (#91)。
         let sources = RegistrySources::for_manifest(info, &self.args.path);
-        let dependencies = dependencies
+        let dependencies: Vec<_> = dependencies
             .into_iter()
             .map(|dependency| {
                 let skip = filter
@@ -1292,10 +1311,37 @@ impl Orchestrator {
                 }
             })
             .collect();
+        if policy.cutoff().is_some() && !filter.age_exempt.owners.is_empty() {
+            let source = match info.language {
+                Language::Go => Some(crate::update::Source::Go),
+                Language::Swift => Some(crate::update::Source::Swift),
+                Language::Ruby => Some(crate::update::Source::Rubygems),
+                Language::Php => Some(crate::update::Source::Packagist),
+                Language::Mise => Some(crate::update::Source::Mise),
+                _ => None,
+            };
+            if let Some(source) = source {
+                stream::iter(
+                    dependencies
+                        .iter()
+                        .filter(|dep| dep.skip.is_none() && dep.dependency.git_source.is_none()),
+                )
+                .for_each_concurrent(6, |dep| {
+                    crate::registry::owners::prepare(
+                        &filter.age_exempt,
+                        &self.client,
+                        &self.crates_io_rate_limit,
+                        source,
+                        &dep.dependency.name,
+                    )
+                })
+                .await;
+            }
+        }
         let adapter: Arc<dyn RegistryAdapter + Send + Sync> = if info.language == Language::Mise {
             Arc::new(
                 MiseAdapter::for_project(dir, policy.cutoff())
-                    .with_exemptions(policy.exemptions.clone()),
+                    .with_exemptions(filter.age_exempt.clone()),
             )
         } else if info.language == Language::Java {
             Arc::new(MavenCentralAdapter::for_manifest(
@@ -1512,21 +1558,32 @@ impl Orchestrator {
             policy.min_age = policy.min_age.max(Some(age));
             policy.exemptions = crate::update::AgeExemptions::default();
         }
-        if language == Language::Python && policy.min_age.is_some() {
+        if matches!(language, Language::Python | Language::Mise) && policy.min_age.is_some() {
             crate::manifest::native_age::restrict_pypi(&scope_dir, &mut policy.exemptions);
         }
-        if language == Language::Node
-            && policy
+        if matches!(language, Language::Node | Language::Mise)
+            && (policy
                 .exemptions
-                .packages
-                .iter()
-                .any(|p| p.source == crate::update::Source::Npm)
+                .owners
+                .contains_key(&crate::update::Source::Npm)
+                || policy
+                    .exemptions
+                    .packages
+                    .iter()
+                    .any(|p| p.source == crate::update::Source::Npm))
         {
             let sources = crate::registry_sources::NodeSources::for_exemptions(dir, &root);
             policy.exemptions.packages.retain(|p| {
                 p.source != crate::update::Source::Npm
                     || sources.verdict(&p.package) == crate::registry_sources::Verdict::Public
             });
+            if policy
+                .exemptions
+                .owners
+                .contains_key(&crate::update::Source::Npm)
+            {
+                policy.exemptions.npm_sources.push(Arc::new(sources));
+            }
         }
         Ok(policy)
     }
@@ -1536,10 +1593,12 @@ impl Orchestrator {
         &self,
         rules: &mut crate::update::AgeExemptions,
         cutoff: chrono::DateTime<chrono::Utc>,
-        direct: Option<&BTreeSet<String>>,
+        mut names: BTreeSet<String>,
+        install: bool,
     ) {
         use crate::update::Source;
-        let names: BTreeSet<_> = rules
+        let verify = !rules.github.is_empty() && rules.limits.is_some();
+        let configured = rules
             .packages
             .iter()
             .chain(
@@ -1547,33 +1606,64 @@ impl Orchestrator {
                     .limits
                     .iter()
                     .flatten()
-                    .filter(|_| !rules.github.is_empty()),
+                    .filter(|_| verify || rules.owners.contains_key(&Source::Pypi)),
             )
-            .filter(|p| {
-                p.source == Source::Pypi && direct.is_none_or(|names| names.contains(&p.package))
-            })
+            .filter(|p| p.source == Source::Pypi)
             .map(|p| p.package.clone())
-            .collect();
-        for name in names {
-            let mut cache = self.pypi_releases.lock().await;
-            if !cache.contains_key(&name) {
-                let releases = crate::registry::PypiReleases::fetch(
-                    &self.client,
-                    &name,
-                    cutoff,
-                    self.evaluated_at,
-                    !rules.github.is_empty(),
-                )
-                .await;
-                if releases.is_none() {
-                    eprintln!(
-                        "Warning: PyPI metadata unavailable for {name}. Keeping the normal age cutoff."
-                    );
-                }
-                cache.insert(name.clone(), Arc::new(releases.unwrap_or_default()));
-            }
-            rules.pypi.insert(name.clone(), cache[&name].clone());
+            .collect::<BTreeSet<_>>();
+        names.retain(|name| configured.contains(name) || rules.wants_owners(Source::Pypi, name));
+        if install {
+            names.extend(configured);
         }
+        let mut results = stream::iter(names)
+            .map(|name| self.pypi_metadata(name, cutoff, verify))
+            .buffer_unordered(6);
+        while let Some((name, releases)) = results.next().await {
+            rules.pypi.insert(name, releases);
+        }
+    }
+
+    async fn pypi_metadata(
+        &self,
+        name: String,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        verify: bool,
+    ) -> (String, Arc<crate::registry::PypiReleases>) {
+        let key = (name.clone(), verify);
+        if let Some(releases) = self.pypi_releases.lock().await.get(&key).cloned() {
+            return (name, releases);
+        }
+        let releases = crate::registry::PypiReleases::fetch(
+            &self.client,
+            &name,
+            cutoff,
+            self.evaluated_at,
+            verify,
+            self.global_config
+                .as_ref()
+                .map(|config| &config.age_exempt.verified),
+        )
+        .await;
+        let releases = if let Some((releases, versions)) = releases {
+            self.versions
+                .cache
+                .lock()
+                .await
+                .entry((Language::Python, name.clone()))
+                .or_insert(versions);
+            releases
+        } else {
+            eprintln!(
+                "Warning: PyPI metadata unavailable for {name}. Keeping the normal age cutoff."
+            );
+            Default::default()
+        };
+        let releases = Arc::new(releases);
+        self.pypi_releases
+            .lock()
+            .await
+            .insert(key, releases.clone());
+        (name, releases)
     }
 
     /// member 内で起動した場合も、cargo が実際に更新する workspace lock を監査する。
@@ -1634,7 +1724,7 @@ impl Orchestrator {
             return None;
         }
         let msg = format!(
-            "⚠ mise's minimum_release_age_excludes ({}) is not applied by depup: configure age_exempt.packages separately",
+            "⚠ mise's minimum_release_age_excludes ({}) is not applied by depup: configure age_exempt.mise separately",
             mise.minimum_release_age_excludes.join(", ")
         );
         Some(msg.yellow().to_string())
@@ -1658,14 +1748,40 @@ impl Orchestrator {
             .global_config
             .as_ref()
             .is_some_and(|config| !config.age_exempt.github.is_empty());
-        CratesIoAdapter::with_rate_limit(self.client.clone(), self.crates_io_rate_limit.clone())
-            .requiring_publishers(publishers_required)
+        let adapter = CratesIoAdapter::with_rate_limit(
+            self.client.clone(),
+            self.crates_io_rate_limit.clone(),
+        )
+        .requiring_publishers(publishers_required);
+        if let Some(config) = &self.global_config
+            && !self.args.no_age
+            && config
+                .age_exempt
+                .owners
+                .contains_key(&crate::update::Source::CratesIo)
+            && let Some(cutoff) = crate::domain::cutoff_from(
+                self.evaluated_at,
+                self.args
+                    .age
+                    .or_else(|| config.age_duration())
+                    .unwrap_or(crate::global_config::DEFAULT_AGE),
+            )
+        {
+            return adapter.with_owners(config.age_exempt.verified.clone(), cutoff);
+        }
+        adapter
     }
 
     /// 言語に対応するレジストリアダプタを取得する
     fn get_adapter(&self, language: Language) -> Box<dyn RegistryAdapter + Send + Sync> {
         match language {
-            Language::Node => Box::new(NpmAdapter::new(self.client.clone())),
+            Language::Node => {
+                let mut adapter = NpmAdapter::new(self.client.clone());
+                if let Some(config) = &self.global_config {
+                    adapter = adapter.with_owners(&config.age_exempt);
+                }
+                Box::new(adapter)
+            }
             Language::Python => Box::new(PyPIAdapter::new(self.client.clone())),
             Language::Rust => Box::new(self.crates_io_adapter()),
             Language::Go => Box::new(GoProxyAdapter::new(self.client.clone())),
@@ -2110,10 +2226,11 @@ impl Orchestrator {
             };
             let mut exemption = None;
             if let Some(cutoff) = cutoff
-                && let Some(reason) =
-                    policy
-                        .exemptions
-                        .explicit(crate::update::Source::Npm, pkg_name, &pkg_target)
+                && let Some(reason) = policy.exemptions.package_or_owner(
+                    crate::update::Source::Npm,
+                    pkg_name,
+                    &pkg_target,
+                )
                 && let Ok(versions) = self.fetch_versions(&*npm_adapter, pkg_name).await
                 && versions.iter().any(|info| {
                     info.version == pkg_target && info.released_at.is_none_or(|date| date > cutoff)
@@ -3772,7 +3889,7 @@ mod tests {
         let root = temp.path();
         let mut args = CliArgs::parse_from(["depup"]);
         args.path = root.into();
-        let config=toml::from_str("[age_exempt]\npackages=[{source='npm',package='@team/pkg'},{source='pypi',package='sample'},{source='mise',package='pnpm'}]").unwrap();
+        let config=toml::from_str("[age_exempt.npm]\npackages=['@team/pkg']\n[age_exempt.pypi]\npackages=['sample']\n[age_exempt.mise]\npackages=['pnpm']").unwrap();
         let runner = Orchestrator::new(args)
             .unwrap()
             .with_global_config(Some(config));

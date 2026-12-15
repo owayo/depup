@@ -54,13 +54,13 @@ impl CratesIoRateLimit {
 
     /// API へ問い合わせる順番を取る。呼び出し元は、再試行を含む問い合わせが終わるまで
     /// この許可を保持すること (並行する問い合わせの送信が間に挟まらないように)。
-    async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
+    pub(super) async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
         self.semaphore.acquire().await.unwrap()
     }
 
     /// 前の送信から `RATE_LIMIT_INTERVAL` たつまで待ち、この送信の時刻を記録する。
     /// 再試行を含む API への各送信の前に、`acquire` の許可を持ったまま呼ぶ (#100)。
-    async fn wait_for_interval(&self) {
+    pub(super) async fn wait_for_interval(&self) {
         let elapsed = self
             .last_request
             .lock()
@@ -87,6 +87,7 @@ pub struct CratesIoAdapter {
     rate_limit: Arc<CratesIoRateLimit>,
     /// 版の一覧に、API だけが返す公開者の情報が要るか (`requiring_publishers`)
     publishers_required: bool,
+    owners: Option<(crate::update::owners::OwnerCache, DateTime<Utc>)>,
     api_url: String,
     index_url: String,
 }
@@ -366,8 +367,41 @@ impl CratesIoAdapter {
             client,
             rate_limit,
             publishers_required: false,
+            owners: None,
             api_url: CRATES_IO_API_URL.to_string(),
             index_url: CRATES_IO_INDEX_URL.to_string(),
+        }
+    }
+
+    pub(crate) fn with_owners(
+        mut self,
+        cache: crate::update::owners::OwnerCache,
+        cutoff: DateTime<Utc>,
+    ) -> Self {
+        self.owners = Some((cache, cutoff));
+        self
+    }
+
+    /// 監査する版がすべて期限内なら所有者 API は不要。API の送信間隔は通常の版取得と共有する。
+    async fn check_owners(&self, name: &str, versions: &[VersionInfo], locked: &[String]) {
+        if let Some((cache, cutoff)) = &self.owners
+            && versions.iter().any(|v| {
+                v.released_at.is_none_or(|t| t > *cutoff)
+                    && (locked.is_empty() || locked.contains(&v.version))
+            })
+        {
+            cache
+                .lookup(
+                    crate::update::Source::CratesIo,
+                    name,
+                    super::owners::crate_owners(
+                        &self.client,
+                        &self.rate_limit,
+                        &self.build_url(name),
+                        name,
+                    ),
+                )
+                .await;
         }
     }
 
@@ -516,9 +550,12 @@ impl RegistryAdapter for CratesIoAdapter {
                 .iter()
                 .all(|required| versions.iter().any(|info| info.version == *required))
         {
+            self.check_owners(crate_name, &versions, &[]).await;
             return Ok(versions);
         }
-        self.api_versions(crate_name, false).await
+        let versions = self.api_versions(crate_name, false).await?;
+        self.check_owners(crate_name, &versions, &[]).await;
+        Ok(versions)
     }
 
     async fn fetch_yanked_versions(
@@ -553,10 +590,12 @@ impl RegistryAdapter for CratesIoAdapter {
                 })
             })
         {
+            self.check_owners(crate_name, &versions, locked).await;
             return Ok(versions);
         }
-        // 古い index や若い版の公開者免除では API を使う。yank 済みの lock 版も含む。
-        self.api_versions(crate_name, true).await
+        let versions = self.api_versions(crate_name, true).await?;
+        self.check_owners(crate_name, &versions, locked).await;
+        Ok(versions)
     }
 }
 
@@ -802,6 +841,33 @@ mod tests {
             ["1.0.0"]
         );
         handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_owners_are_shared_by_selection_and_lock_audit() {
+        let config: crate::global_config::GlobalConfig =
+            toml::from_str("[age_exempt.crates-io]\nowners=['alice']").unwrap();
+        let rules = config.age_exempt;
+        let cutoff = "2025-12-01T00:00:00Z".parse().unwrap();
+        let index = ("GET /li/br/library ", "200 OK\r\n", SERVED_INDEX);
+        let (base, server) = crate::test_support::http::serve_responses(vec![
+            index,
+            (
+                "GET /api/v1/crates/library/owners ",
+                "200 OK\r\n",
+                r#"{"users":[{"login":"alice","kind":"user"}]}"#,
+            ),
+            index,
+        ]);
+        let adapter = served_adapter(&base).with_owners(rules.verified.clone(), cutoff);
+        let versions = adapter.fetch_versions("library").await.unwrap();
+        assert!(rules.admits(Language::Rust, "library", &versions[0], cutoff));
+        let locked = adapter
+            .fetch_locked_versions("library", &["1.0.0".into()], None)
+            .await
+            .unwrap();
+        assert!(rules.admits(Language::Rust, "library", &locked[0], cutoff));
+        server.join().unwrap();
     }
 
     /// Issue #100: API への再試行も、前の送信から 1 秒の間隔を空けて送る。以前は間隔を

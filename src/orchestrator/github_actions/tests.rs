@@ -316,10 +316,9 @@ async fn only_the_configured_full_tag_bypasses_age_and_reports_why() {
     ]);
     let mut args = CliArgs::parse_from(["depup", "--github-actions"]);
     args.path = dir.path().into();
-    let config = toml::from_str(
-        "[age_exempt]\npackages=[{source='github-actions',package='O/R',version='v4.10.0'}]",
-    )
-    .unwrap();
+    let config =
+        toml::from_str("[age_exempt.github-actions]\npackages=[{name='O/R',version='v4.10.0'}]")
+            .unwrap();
     let runner = Orchestrator::new(args.clone())
         .unwrap()
         .with_global_config(Some(config));
@@ -341,5 +340,39 @@ async fn only_the_configured_full_tag_bypasses_age_and_reports_why() {
     assert_eq!(
         action.age_exemption.as_ref().unwrap().identity,
         "github-actions:o/r"
+    );
+}
+
+#[tokio::test]
+async fn verified_owner_applies_to_all_actions_in_that_repository() {
+    let (dir, _) = project("jobs:\n  build:\n    steps:\n      - uses: o/r@v4\n");
+    let (api, server) = serve_responses(vec![
+        (
+            "GET /repos/o/r ",
+            JSON,
+            r#"{"full_name":"o/r","owner":{"login":"O"}}"#,
+        ),
+        ("GET /repos/o/r/tags?per_page=100 ", JSON, TAGS),
+        ("GET /repos/o/r/releases/tags/v4.11.0 ", JSON, TOO_NEW),
+    ]);
+    let mut args = CliArgs::parse_from(["depup", "--github-actions"]);
+    args.path = dir.path().into();
+    let config = toml::from_str("[age_exempt.github-actions]\nowners=['o']").unwrap();
+    let runner = Orchestrator::new(args.clone())
+        .unwrap()
+        .with_global_config(Some(config));
+    let (filter, _) = runner.build_filter_for(&args.path);
+    let result = run(
+        &args,
+        &filter,
+        "2026-01-08T00:00:00Z".parse().unwrap(),
+        &GitHubTagsAdapter::for_test(api),
+    )
+    .await;
+    server.join().unwrap();
+    let action = &result.summary.github_actions.as_ref().unwrap()[0].actions[0];
+    assert_eq!(
+        action.age_exemption.as_ref().unwrap().identity,
+        "github-actions:o"
     );
 }

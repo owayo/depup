@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// レジストリの設定 1 件
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Setting {
     /// どのファイルのどの設定か (表示用。認証情報を含みうる URL は出さない)
     origin: String,
@@ -21,7 +21,7 @@ struct Setting {
 }
 
 /// Node のマニフェストに効くレジストリの設定
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct NodeSources {
     /// 既定のレジストリの設定
     default: Vec<Setting>,

@@ -211,6 +211,22 @@ fn collect_git_source_keys(content: &str) -> Vec<String> {
     keys
 }
 
+impl GemfileParser {
+    /// 版のある git/path 指定は gemspec の制約として更新するが、公開 gem の所有者は適用しない。
+    pub(crate) fn other_sources(content: &str) -> std::collections::BTreeSet<String> {
+        let keys = collect_git_source_keys(content);
+        content
+            .lines()
+            .filter_map(|line| {
+                let code = strip_line_comment(line.trim());
+                let name = GEM_RE.captures(code)?.get(1)?.as_str();
+                (code.trim_end().ends_with(',') || has_non_registry_source(code, &keys))
+                    .then(|| name.to_string())
+            })
+            .collect()
+    }
+}
+
 fn has_non_registry_source(line: &str, custom_git_sources: &[String]) -> bool {
     let lowered = line.to_lowercase();
     NON_REGISTRY_OPTION_KEYS
@@ -1223,6 +1239,8 @@ gem 'pg', '~> 1.1'
         let content = r#"gem 'rails', '~> 7.0', git: 'https://github.com/rails/rails'"#;
         let deps = parse(content).unwrap();
         assert_eq!(deps.len(), 1);
+        assert!(GemfileParser::other_sources(content).contains("rails"));
+        assert!(GemfileParser::other_sources("gem 'rack', '2.0'").is_empty());
     }
 
     #[test]

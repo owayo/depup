@@ -3,11 +3,12 @@ use super::{AgeExemption, VersionInfo};
 use crate::domain::Language;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Source {
     Npm,
     Pypi,
+    #[serde(alias = "crates.io")]
     CratesIo,
     Go,
     Rubygems,
@@ -41,7 +42,7 @@ impl Source {
         })
     }
 
-    fn canonical(self, name: &str) -> std::borrow::Cow<'_, str> {
+    pub(crate) fn canonical(self, name: &str) -> std::borrow::Cow<'_, str> {
         match self {
             Self::Pypi => crate::manifest::normalize_python_package_name(name).into(),
             Self::Swift | Self::GithubActions | Self::Packagist => name.to_ascii_lowercase().into(),
@@ -56,6 +57,28 @@ pub struct TrustedPackage {
     pub source: Source,
     pub package: String,
     pub version: Option<String>,
+}
+
+/// 利用者設定とプロジェクトの絞り込みで同じパッケージ記法を使う。
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum PackageSpec {
+    Name(String),
+    Version { name: String, version: String },
+}
+
+impl PackageSpec {
+    pub(crate) fn resolve(self, source: Source) -> TrustedPackage {
+        let (package, version) = match self {
+            Self::Name(name) => (name, None),
+            Self::Version { name, version } => (name, Some(version)),
+        };
+        TrustedPackage {
+            source,
+            package,
+            version,
+        }
+    }
 }
 
 impl TrustedPackage {
@@ -182,7 +205,7 @@ mod tests {
         ];
         for (language, source, package) in cases {
             let config: GlobalConfig = toml::from_str(&format!(
-                "[age_exempt]\npackages=[{{source='{source}',package='{package}',version='1.0.1'}}]"
+                "[age_exempt.{source}]\npackages=[{{name='{package}',version='1.0.1'}}]"
             ))
             .unwrap();
             let rules = config.age_exempt;
@@ -231,7 +254,10 @@ mod tests {
             ("pypi", "../pkg", "1.0"),
             ("github-actions", "owner", "v4"),
         ] {
-            let config:GlobalConfig=toml::from_str(&format!("[age_exempt]\npackages=[{{source='{source}',package='{name}',version='{version}'}}]")).unwrap();
+            let config: GlobalConfig = toml::from_str(&format!(
+                "[age_exempt.{source}]\npackages=[{{name='{name}',version='{version}'}}]"
+            ))
+            .unwrap();
             assert!(config.age_exempt.is_empty());
         }
     }

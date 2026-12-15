@@ -388,10 +388,7 @@ impl SystemPackageManager {
         }
         if policy.cutoff().is_some() && matches!(pm, "pnpm" | "bun") {
             let start = args.len();
-            for rule in &policy.exemptions.packages {
-                if rule.source != crate::update::Source::Npm {
-                    continue;
-                }
+            for rule in policy.exemptions.npm_packages() {
                 let selector = match &rule.version {
                     Some(version) => format!("{}@{version}", rule.package),
                     None => rule.package.clone(),
@@ -1387,7 +1384,7 @@ mod tests {
 
     #[test]
     fn scoped_registry_exemptions_reach_pnpm_install_refresh_and_bun() {
-        let config:crate::global_config::GlobalConfig=toml::from_str("[age_exempt]\npackages=[{source='npm',package='@team/abc',version='1.0.1'},{source='mise',package='pnpm'}]").unwrap();
+        let config:crate::global_config::GlobalConfig=toml::from_str("[age_exempt.npm]\npackages=[{name='@team/abc',version='1.0.1'}]\n[age_exempt.mise]\npackages=['pnpm']").unwrap();
         let mut policy = crate::update::AgePolicy {
             min_age: Some(std::time::Duration::from_secs(604800)),
             evaluated_at: chrono::Utc::now(),

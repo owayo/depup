@@ -249,7 +249,7 @@ pub async fn audit_node_lock(
         &policy.exemptions,
         snapshot,
         cutoff,
-        &NpmAdapter::new(client),
+        &NpmAdapter::new(client).with_owners(&policy.exemptions),
         deadline,
         bar,
     )
@@ -958,9 +958,11 @@ async fn audit_snapshot(
                     Some(&released_at) => {
                         result.checked += 1;
                         if released_at > cutoff {
-                            if let Some(age_exemption) =
-                                exemptions.explicit(crate::update::Source::Npm, &name, &version)
-                            {
+                            if let Some(age_exemption) = exemptions.package_or_owner(
+                                crate::update::Source::Npm,
+                                &name,
+                                &version,
+                            ) {
                                 result.exemptions.push(crate::domain::LockAgeExemption {
                                     name: name.clone(),
                                     version,

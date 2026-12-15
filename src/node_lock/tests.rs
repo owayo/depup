@@ -1075,8 +1075,7 @@ async fn pnpm_baseline_keeps_the_lockfile_graph_despite_warnings_and_stale_manif
 #[tokio::test]
 async fn lock_exempts_only_the_selected_public_version() {
     let config: crate::global_config::GlobalConfig =
-        toml::from_str("[age_exempt]\npackages=[{source='npm',package='tool',version='1.0.1'}]")
-            .unwrap();
+        toml::from_str("[age_exempt.npm]\npackages=[{name='tool',version='1.0.1'}]").unwrap();
     let mut provider = FakeDates::default();
     provider.dates.insert(
         "tool".into(),

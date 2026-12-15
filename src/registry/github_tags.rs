@@ -529,6 +529,24 @@ impl GitHubTagsAdapter {
             .map_err(|e| self.invalid_response(package, format!("failed to parse JSON: {e}")))
     }
 
+    /// 移転したリポジトリに旧所有者の許可を引き継がない。
+    pub(crate) async fn current_owner(&self, repo: &str) -> Option<Vec<String>> {
+        self.validate_package_name(repo).ok()?;
+        let url = format!("{}/repos/{repo}", self.api_url);
+        let response = self.send(&url, repo).await.ok()?;
+        if !response.status().is_success() || response.url().as_str() != url {
+            return None;
+        }
+        let data: serde_json::Value = response.json().await.ok()?;
+        let login = data["owner"]["login"].as_str()?;
+        if !data["full_name"].as_str()?.eq_ignore_ascii_case(repo)
+            || !repo.split_once('/')?.0.eq_ignore_ascii_case(login)
+        {
+            return None;
+        }
+        Some(vec![login.to_string()])
+    }
+
     fn invalid_response(&self, package: &str, message: String) -> RegistryError {
         RegistryError::InvalidResponse {
             package: package.to_string(),

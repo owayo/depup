@@ -8,7 +8,8 @@
 pub(crate) mod age_policy;
 mod filter;
 mod implicit_upper;
-mod trusted;
+pub(crate) mod owners;
+pub(crate) mod trusted;
 mod version_info;
 pub use trusted::{Source, TrustedPackage};
 

@@ -30,6 +30,8 @@ impl Release {
 
 #[derive(Deserialize)]
 struct Metadata {
+    #[serde(default)]
+    ownership: Value,
     info: Package,
     releases: BTreeMap<String, Vec<File>>,
 }
@@ -142,7 +144,8 @@ impl PypiReleases {
         cutoff: DateTime<Utc>,
         now: DateTime<Utc>,
         verify: bool,
-    ) -> Option<Self> {
+        cache: Option<&crate::update::owners::OwnerCache>,
+    ) -> Option<(Self, Vec<crate::update::VersionInfo>)> {
         if !super::is_valid_pypi_package_name(name) {
             return None;
         }
@@ -151,8 +154,19 @@ impl PypiReleases {
         if crate::manifest::normalize_python_package_name(&metadata.info.name) != name {
             return None;
         }
+        if let Some(cache) = cache {
+            cache.record(Source::Pypi, name, super::owners::pypi(&metadata.ownership));
+        }
         let mut releases = BTreeMap::new();
+        let mut versions = Vec::new();
         for (version, mut files) in metadata.releases {
+            // PyPIAdapter と同じく yank 済みしかない版を除き、最初の upload を版の日付に使う。
+            if files.iter().any(|file| !file.yanked) {
+                versions.push(crate::update::VersionInfo::with_released_at(
+                    &version,
+                    files.iter().map(|f| f.upload_time_iso_8601).min(),
+                ));
+            }
             files.retain(|file| !file.yanked);
             if files.is_empty()
                 || version.parse::<pep440_rs::Version>().is_err()
@@ -186,7 +200,8 @@ impl PypiReleases {
                 .collect();
             releases.insert(version, Release { files, publisher });
         }
-        Some(Self(releases))
+        versions.sort();
+        Some((Self(releases), versions))
     }
 
     pub fn exemption(
@@ -199,7 +214,7 @@ impl PypiReleases {
         if !rules.in_scope(Source::Pypi, name, version) {
             return None;
         }
-        if let Some(reason) = rules.explicit(Source::Pypi, name, version) {
+        if let Some(reason) = rules.package_or_owner(Source::Pypi, name, version) {
             return Some(reason);
         }
         // github だけの既存設定では PyPI の対象を増やさない。プロジェクトが挙げた名前に限る。
