@@ -16,6 +16,7 @@ use std::time::Duration;
 
 #[derive(Default)]
 struct FakeAuditor {
+    bun_age: bool,
     override_settings:
         Mutex<BTreeMap<PathBuf, Result<crate::pnpm_overrides::PnpmOverrides, String>>>,
     override_calls: Mutex<Vec<PathBuf>>,
@@ -25,6 +26,10 @@ struct FakeAuditor {
 
 #[async_trait]
 impl ExistingLockAuditor for FakeAuditor {
+    async fn supports_bun_age(&self, _: &Path) -> bool {
+        self.bun_age
+    }
+
     async fn overrides(
         &self,
         directory: &Path,
@@ -358,8 +363,17 @@ async fn unverified_or_failed_existing_lock_blocks_without_clean_guidance() {
     }
 }
 
+#[test]
+fn bun_age_support_requires_the_install_flag_itself() {
+    assert!(bun_age_in_help("  --minimum-release-age=<val>  seconds"));
+    assert!(bun_age_in_help("  --minimum-release-age NUMBER"));
+    assert!(!bun_age_in_help(
+        "  --minimum-release-age-excludes=<val>  Exempt from --minimum-release-age"
+    ));
+}
+
 #[tokio::test]
-async fn bun_age_stops_updates_before_writing_or_scheduling_install() {
+async fn bun_age_requires_flag_support_before_writing_or_scheduling_install() {
     for marker in ["bun.lock", "bun.lockb", "packageManager", "bunfig.toml"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -392,6 +406,25 @@ async fn bun_age_stops_updates_before_writing_or_scheduling_install() {
         )));
         let plan = InstallPlan::new(&orchestrator, &result, &None, &root);
         assert!(plan.jobs.is_empty() && plan.node_audits.is_empty());
+
+        let auditor = FakeAuditor {
+            bun_age: true,
+            ..Default::default()
+        };
+        let result = run(&orchestrator, &[&root], &auditor).await;
+        assert!(result.errors.is_empty(), "{marker}: {:?}", result.errors);
+        assert_ne!(std::fs::read(&manifest).unwrap(), before);
+        let plan = InstallPlan::new(&orchestrator, &result, &None, &root);
+        assert_eq!(plan.jobs.len(), 1);
+        let age = plan.jobs[0].policy.as_ref().unwrap().min_age.unwrap();
+        assert_eq!(
+            age.as_secs(),
+            if marker == "bunfig.toml" {
+                86400
+            } else {
+                1209600
+            }
+        );
     }
 }
 

@@ -1,4 +1,4 @@
-//! 書き込み前に Bun の age 監査の可否と、既存 pnpm lock の公開日を確認する。
+//! 書き込み前に Bun の age オプションの有無と、既存 pnpm lock の公開日を確認する。
 
 use super::{OrchestratorError, tauri_project_directory};
 use crate::cargo_scope::{CargoMembership, CargoRoot};
@@ -6,7 +6,9 @@ use crate::domain::{Language, ManifestUpdateResult, UpdateResult, UpdateSummary}
 use crate::manifest::ManifestInfo;
 use crate::node_lock::NodeLockAuditResult;
 use crate::node_scope::{node_resolution_directory, node_scopes};
-use crate::package_manager::{SystemPackageManager, pnpm_age_minutes};
+use crate::package_manager::{
+    SystemPackageManager, bun_age_arg, pnpm_age_minutes, resolve_program,
+};
 use crate::update::AgePolicy;
 use async_trait::async_trait;
 use indicatif::ProgressBar;
@@ -65,6 +67,7 @@ pub(super) struct ScopeContext<'a> {
 
 #[async_trait]
 pub(super) trait ExistingLockAuditor: Sync {
+    async fn supports_bun_age(&self, directory: &Path) -> bool;
     async fn overrides(
         &self,
         directory: &Path,
@@ -81,6 +84,23 @@ pub(super) struct PnpmLockAuditor;
 
 #[async_trait]
 impl ExistingLockAuditor for PnpmLockAuditor {
+    async fn supports_bun_age(&self, directory: &Path) -> bool {
+        // プロジェクトが宣言する版と PATH にある版は異なり得る。実際の CLI を確かめる。
+        let mut command = tokio::process::Command::new(resolve_program("bun", directory));
+        command
+            .current_dir(directory)
+            .args(["install", "--help"])
+            .kill_on_drop(true);
+        let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(10), command.output()).await
+        else {
+            return false;
+        };
+        output.status.success()
+            && [&output.stdout, &output.stderr]
+                .iter()
+                .any(|bytes| bun_age_in_help(&String::from_utf8_lossy(bytes)))
+    }
+
     async fn overrides(
         &self,
         directory: &Path,
@@ -97,12 +117,19 @@ impl ExistingLockAuditor for PnpmLockAuditor {
         crate::node_lock::audit_node_lock(
             directory,
             "pnpm",
-            &crate::package_manager::resolve_program("pnpm", directory),
+            &resolve_program("pnpm", directory),
             policy,
             bar,
         )
         .await
     }
+}
+
+fn bun_age_in_help(help: &str) -> bool {
+    // --minimum-release-age-excludes や説明文中の参照だけでは対応とみなさない。
+    help.lines().any(|line| {
+        line.trim_start().split(['=', ' ', '\t']).next() == Some("--minimum-release-age")
+    })
 }
 
 pub(super) struct BlockedScope {
@@ -113,7 +140,8 @@ pub(super) struct BlockedScope {
 }
 
 enum Failure {
-    UnsupportedBunLock,
+    UnsupportedBunAge,
+    BunPolicy(String),
     Audit(NodeLockAuditResult),
     Policy(String),
     Lock(String),
@@ -122,7 +150,10 @@ enum Failure {
 impl Failure {
     fn reason(&self) -> &'static str {
         match self {
-            Self::UnsupportedBunLock => "depup cannot verify Bun lockfiles against --age",
+            Self::UnsupportedBunAge => {
+                "could not confirm Bun supports --minimum-release-age for --age"
+            }
+            Self::BunPolicy(_) => "the Bun age policy could not be read or interpreted",
             Self::Audit(audit) if !audit.violations.is_empty() => {
                 "the existing pnpm-lock.yaml violates --age"
             }
@@ -196,7 +227,11 @@ pub(super) async fn preflight(
                         Some(("bun", _))
                     ) =>
             {
-                Failure::UnsupportedBunLock
+                match &scope.policy {
+                    Err(error) => Failure::BunPolicy(error.clone()),
+                    Ok(_) if auditor.supports_bun_age(&scope.directory).await => continue,
+                    Ok(_) => Failure::UnsupportedBunAge,
+                }
             }
             Ok(false) => continue,
             Err(error) => Failure::Lock(error),
@@ -634,9 +669,12 @@ fn report_lines(scope: &BlockedScope) -> Vec<String> {
         scope.failure.reason()
     )];
     match &scope.failure {
-        Failure::UnsupportedBunLock => lines.push(format!(
-            "  {directory} — omit --install to update direct dependencies under the age policy"
-        )),
+        Failure::UnsupportedBunAge => {
+            let flag = bun_age_arg(scope.policy.as_ref().unwrap().install_min_age().unwrap());
+            lines.push(format!(
+                "  {directory} — use a Bun version that supports --minimum-release-age and retry, or omit --install and then run `bun install {flag}` with a supported Bun to update the lockfile"
+            ));
+        }
         Failure::Audit(audit) => {
             lines.extend(
                 audit
@@ -651,7 +689,7 @@ fn report_lines(scope: &BlockedScope) -> Vec<String> {
                 lines.push(format!("  {directory} — to rebuild under the age policy, run `pnpm clean --lockfile`, then `{command}` in this directory. Age minutes are calculated from the fixed cutoff when this command is printed. If running it later, rerun depup to regenerate the instructions. pnpm 11 or later is required for clean --lockfile, which deletes node_modules and the lockfile. This re-resolves the whole lockfile, so unrelated dependency versions can change"));
             }
         }
-        Failure::Policy(error) | Failure::Lock(error) => {
+        Failure::BunPolicy(error) | Failure::Policy(error) | Failure::Lock(error) => {
             lines.push(format!("  {directory} — {error}"))
         }
     }

@@ -99,7 +99,7 @@ An applicable `max-change` or `release date unavailable` reason is preserved. If
 
 ```toml
 [install]
-minimumReleaseAge = 259200  # seconds (e.g. 3 days)
+minimumReleaseAge = 259200  # seconds, or "3d" with Bun 1.4.4 or later
 ```
 
 **mise** (`[settings]` in `mise.toml` or another mise config file; note that `m` means minutes, see [mise and the Age Filter](ecosystems.md#mise-and-the-age-filter)):
@@ -515,7 +515,7 @@ The age filter decides which versions depup writes into manifests. Whether it al
 | Cargo | Nothing; depup audits `Cargo.lock` after `cargo update` | crates.io crates that violate the age filter are rolled back ([below](#auditing-cargolock-rust)) |
 | mise | `--minimum-release-age <timestamp>` and `MISE_MINIMUM_RELEASE_AGE` | Fuzzy top-level versions are filtered when timestamps are available. Only the `npm:` and `pypi:` backends pass the cutoff to unpinned transitive dependencies; exact pins and locked top-level versions bypass native filtering |
 | npm | Nothing | Resolved versions are verified after install for package-lock v2/v3 |
-| Bun | Nothing | With an active age policy, ordinary `--install` stops before writing updates for the Bun project (exit 2) |
+| Bun | `--minimum-release-age=<seconds>` | Bun filters new resolutions, including transitive dependencies. depup rounds the time since the cutoff up to whole seconds |
 | Yarn | Nothing | Lock audit is currently unsupported; an active age policy produces exit 2 |
 | pip, Poetry, Rye, Pipenv, Go, Bundler, Composer, Gradle, SwiftPM | Nothing | Not filtered; only direct dependencies follow the age filter |
 
@@ -525,11 +525,12 @@ With `--verbose`, depup prints a note naming the package managers used in the ru
 
 #### Auditing Node Lockfiles
 
-With an active age policy, `--install` checks the actual resolved versions of direct and transitive dependencies, including dev dependencies. It also checks unchanged locks on subsequent runs and after another install fails, including an install of another language in the same directory (such as a Gemfile next to `Cargo.toml`). Only the locks of a failed unit, which depup restores, are skipped. If no lock exists and no install is needed, no lock audit runs.
+For pnpm and npm with an active age policy, `--install` checks the actual resolved versions of direct and transitive dependencies, including dev dependencies. It also checks unchanged locks on subsequent runs and after another install fails, including an install of another language in the same directory (such as a Gemfile next to `Cargo.toml`). Only the locks of a failed unit, which depup restores, are skipped. If no lock exists and no install is needed, no lock audit runs.
 
 - pnpm: reads the lock graph using `pnpm list --depth Infinity --lockfile-only --json`. Shared workspaces include all projects and the root, with the strictest member policy. Missing required dependencies or CLI warnings make the graph unverified.
 - npm: reads the `packages` table of `npm-shrinkwrap.json` (preferred) or `package-lock.json`, format 2 or 3, and verifies required dependencies across packages and workspaces.
-- Bun (`bun.lock` and `bun.lockb`) has no lockfile age audit. With an active age policy, ordinary `--install` reports the limitation before writing the affected manifests or running Bun, including when Bun would create the first lockfile. Independent projects continue. To update direct dependencies under the same age policy, omit `--install`.
+- Bun applies its [minimum release age](https://bun.com/docs/pm/cli/install#minimum-release-age) when resolving packages. depup does not audit `bun.lock` or `bun.lockb`. Previously locked versions stay in place. Packages without registry timestamps and entries in `minimumReleaseAgeExcludes` can pass Bun’s filter.
+- Before writing updates that require Bun with an active age policy, depup checks `bun install --help` for `--minimum-release-age`. If support cannot be confirmed, that project stops with exit code 2. Independent projects continue. Upgrade Bun and retry, or omit `--install` and use a supported Bun to run the `bun install --minimum-release-age=<seconds>` command shown in the diagnostic to update the lockfile.
 - Yarn and npm format 1 are reported as unsupported, with exit code 2 when age is active.
 
 Only packages whose registry source can be confirmed as public npm are queried. For pnpm, generated graph URLs alone are not source evidence; the effective registry configuration is checked too. Aliases use the real package name. Local, workspace, and Git dependencies are outside this release-date audit. Private or unknown registry sources are reported as unverified without querying public npm for their names. Missing publication dates, read or lookup failures, changed lock contents during the audit, and the 180-second time limit also produce exit code 2. Publication dates are checked independently of the update-candidate filters, so deprecated or non-latest locked versions can be verified.

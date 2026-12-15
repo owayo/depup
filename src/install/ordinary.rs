@@ -513,6 +513,10 @@ async fn audit_node_locks(
             ));
             continue;
         };
+        // Bun は新たな解決時に --minimum-release-age を適用する。既存の lock は監査しない。
+        if manager == "bun" {
+            continue;
+        }
         progress.start(0, "Auditing Node lockfile against --age");
         let bar = progress.bar();
         let program = pending.pnpm_program(&directory);

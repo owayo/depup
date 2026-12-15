@@ -363,10 +363,19 @@ mod final_output_tests {
     }
     #[tokio::test]
     async fn age_only_failure_keeps_the_resolved_files_and_does_not_become_install_failure() {
+        assert!(audit_unchanged_node_lock("yarn.lock").await);
+    }
+
+    #[tokio::test]
+    async fn bun_does_not_require_a_second_age_check_on_an_unchanged_lock() {
+        assert!(!audit_unchanged_node_lock("bun.lock").await);
+    }
+
+    async fn audit_unchanged_node_lock(name: &str) -> bool {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("package.json");
         std::fs::write(&path, "{}").unwrap();
-        let lock = temp.path().join("bun.lock");
+        let lock = temp.path().join(name);
         std::fs::write(&lock, "existing unsupported lock").unwrap();
         let mut summary = UpdateSummary::new(false);
         summary.add_manifest(ManifestUpdateResult::new(path, Language::Node));
@@ -383,23 +392,22 @@ mod final_output_tests {
         assert!(plan.jobs.is_empty());
         let formatter = create_formatter(OutputConfig::from_cli(true, false, false, true, false));
         let mut output = Output::default();
-        assert!(
-            finish_install(
-                &args,
-                &orchestrator,
-                &plan,
-                &mut result,
-                formatter.as_ref(),
-                &mut output,
-                true
-            )
-            .await
-            .unwrap()
-        );
+        let failed = finish_install(
+            &args,
+            &orchestrator,
+            &plan,
+            &mut result,
+            formatter.as_ref(),
+            &mut output,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(lock).unwrap(),
             "existing unsupported lock"
         );
         assert_eq!(output.flushes, 1);
+        failed
     }
 }

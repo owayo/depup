@@ -291,6 +291,7 @@ impl SystemPackageManager {
     ///
     /// `min_age` が指定されていれば CLI フラグでネイティブに受ける PM のみここで追加する:
     /// - uv: `--exclude-newer <RFC3339 datetime>` (公式 CLI フラグ)
+    /// - Bun: `--minimum-release-age=<秒>`
     /// - mise: `--minimum-release-age <期間>` (ツール単位の設定も上書きする)
     ///
     /// pnpm は `minimumReleaseAge` 用の公式 CLI フラグが無い (pnpm v10.33 時点で
@@ -318,7 +319,9 @@ impl SystemPackageManager {
             .into_iter()
             .map(String::from)
             .collect();
-        if let Some(cutoff) = policy.cutoff() {
+        if pm == "bun" {
+            out.extend(policy.install_min_age().map(bun_age_arg));
+        } else if let Some(cutoff) = policy.cutoff() {
             match pm {
                 "uv" => out.push("--exclude-newer".into()),
                 "mise" => out.push("--minimum-release-age".into()),
@@ -514,6 +517,14 @@ impl SystemPackageManager {
         }
         cmd.output()
     }
+}
+
+/// Bun は相対秒数を取るので、候補選択時の境界を緩めないよう端数を切り上げる。
+pub(crate) fn bun_age_arg(age: Duration) -> String {
+    let seconds = age
+        .as_secs()
+        .saturating_add(u64::from(age.subsec_nanos() != 0));
+    format!("--minimum-release-age={seconds}")
 }
 
 /// pnpm の分単位設定へ変換し、端数秒・ナノ秒も切り上げる。
@@ -1351,6 +1362,26 @@ mod tests {
                 "wrapper --gradle-version 9.8.0"
             ]
         );
+    }
+
+    #[test]
+    fn bun_install_uses_seconds_from_the_fixed_cutoff_only_with_age() {
+        let pm = SystemPackageManager::new();
+        assert_eq!(pm.get_install_command_args("bun", None), ["bun", "install"]);
+        let policy = crate::update::AgePolicy {
+            min_age: Some(Duration::from_secs(1209600)),
+            evaluated_at: chrono::Utc::now() - chrono::Duration::milliseconds(2200),
+            exemptions: Default::default(),
+        };
+        let command = pm.get_install_command_args_for_policy("bun", &policy);
+        assert_eq!(&command[..2], ["bun", "install"]);
+        let seconds: u64 = command[2]
+            .strip_prefix("--minimum-release-age=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(seconds >= 1209603);
+        assert!(seconds <= policy.install_min_age().unwrap().as_secs() + 1);
     }
 
     #[test]
