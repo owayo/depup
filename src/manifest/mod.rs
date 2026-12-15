@@ -63,7 +63,8 @@ pub use pyproject_toml::PyprojectTomlParser;
 pub use tool_versions::TOOL_VERSIONS_FILENAME;
 pub use writer::{ManifestWriter, WriteFailure, WriteResult, read_manifest, write_manifest};
 pub(crate) use writer::{
-    PackageManagerSync, capture_package_manager_pins, mise_package_manager, mise_pin_target,
+    PackageManagerPins, PackageManagerSync, capture_package_manager_pins, mise_package_manager,
+    mise_pin_target,
 };
 
 use crate::domain::{Dependency, Language};

@@ -19,10 +19,34 @@ pub(crate) struct PackageManagerSync {
     pub pnpm_baseline: Option<crate::node_lock::PinBaseline>,
 }
 
+#[derive(Default)]
+pub(crate) struct PackageManagerPins {
+    /// 調査開始時のプロジェクトごとの packageManager。
+    pub initial: BTreeMap<PathBuf, String>,
+    /// mise が設定元として返したファイルごとに、継承する子だけをまとめる。
+    pub inherited: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl PackageManagerPins {
+    pub fn projects_for<'a>(
+        &'a self,
+        config: &Path,
+        project: &'a Path,
+    ) -> impl Iterator<Item = &'a Path> {
+        std::iter::once(project).chain(
+            self.inherited
+                .get(config)
+                .into_iter()
+                .flatten()
+                .map(PathBuf::as_path),
+        )
+    }
+}
+
 pub(super) struct SyncContext<'a> {
     pub blocked: &'a BTreeSet<PathBuf>,
     pub detected: &'a [ManifestInfo],
-    pub initial_pins: &'a BTreeMap<PathBuf, String>,
+    pub pins: &'a PackageManagerPins,
     pub max_change: Option<ChangeLevel>,
 }
 
@@ -66,8 +90,8 @@ pub(crate) fn mise_pin_target(result: &UpdateResult) -> Option<(&'static str, &s
 
 pub(crate) fn capture_package_manager_pins<'a>(
     projects: impl Iterator<Item = &'a Path>,
-) -> BTreeMap<PathBuf, String> {
-    projects
+) -> PackageManagerPins {
+    let initial = projects
         .collect::<BTreeSet<_>>()
         .into_iter()
         .filter_map(|project| {
@@ -79,7 +103,11 @@ pub(crate) fn capture_package_manager_pins<'a>(
             let (_, value) = unique_top_level_string_property(body, "packageManager").ok()??;
             Some((project.to_path_buf(), value.into_owned()))
         })
-        .collect()
+        .collect();
+    PackageManagerPins {
+        initial,
+        ..Default::default()
+    }
 }
 
 fn read_package_manifest(project: &Path, path: &Path) -> Result<(FileGuard, FileState), String> {
@@ -103,6 +131,7 @@ impl SyncContext<'_> {
 
     pub fn prepare(
         &self,
+        source_project: &Path,
         project: &Path,
         manifest: &ManifestUpdateResult,
         applied: &[usize],
@@ -180,7 +209,7 @@ impl SyncContext<'_> {
         if precedence.is_gt() {
             return Err("packageManager already specifies a newer version".into());
         }
-        if self.initial_pins.get(project).map(String::as_str) != Some(value.as_ref()) {
+        if self.pins.initial.get(project).map(String::as_str) != Some(value.as_ref()) {
             return Err("packageManager changed while checking updates".into());
         }
         if let Some(max) = self.max_change
@@ -190,7 +219,7 @@ impl SyncContext<'_> {
                 "updating packageManager would exceed --max-change={max}"
             ));
         }
-        if has_tool_declarations(project, 2, |tool| {
+        if has_tool_declarations(source_project, 2, |tool| {
             mise_package_manager(tool) == Some(manager)
         })? {
             return Err(format!("multiple mise declarations for {manager}"));

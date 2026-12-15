@@ -283,6 +283,12 @@ fn unchanged_mise_pin_syncs_package_manager_and_recovers_on_install_failure() {
         let original = format!(r#"{{"packageManager":"{manager}@1.4.3"}}"#);
         fs::write(&mise, &config).unwrap();
         fs::write(&package, &original).unwrap();
+        let child = root.join("app");
+        fs::create_dir(&child).unwrap();
+        let child_package = child.join("package.json");
+        fs::write(&child_package, &original).unwrap();
+        let mut pins = crate::manifest::capture_package_manager_pins([root, &child].into_iter());
+        pins.inherited.insert(mise.clone(), vec![child]);
         let mut result = result();
         let mut manifest = ManifestUpdateResult::new(&mise, Language::Mise);
         let dep = parser_for(&mise, Language::Mise)
@@ -297,17 +303,24 @@ fn unchanged_mise_pin_syncs_package_manager_and_recovers_on_install_failure() {
                 parser_for,
                 &BTreeSet::new(),
                 &detect_manifests(root),
-                &crate::manifest::capture_package_manager_pins(std::iter::once(root)),
+                &pins,
                 None,
             );
-            let sync = result.package_manager_syncs().next().expect("missing sync");
-            assert_eq!(sync.to, format!("{manager}@1.4.5"));
+            assert_eq!(result.package_manager_syncs().count(), 2);
+            for sync in result.package_manager_syncs() {
+                assert_eq!(sync.to, format!("{manager}@1.4.5"));
+            }
             assert_eq!(fs::read_to_string(&mise).unwrap(), config);
             assert!(!result.write_results[0].file_modified);
             if dry_run {
                 assert_eq!(fs::read_to_string(&package).unwrap(), original);
+                assert_eq!(fs::read_to_string(&child_package).unwrap(), original);
             }
         }
+        assert_eq!(
+            fs::read_to_string(&child_package).unwrap(),
+            original.replace("1.4.3", "1.4.5")
+        );
         assert_eq!(
             fs::read_to_string(&package).unwrap(),
             original.replace("1.4.3", "1.4.5")
@@ -336,6 +349,7 @@ fn unchanged_mise_pin_syncs_package_manager_and_recovers_on_install_failure() {
         report.mark_result(&mut result);
         assert_eq!(result.package_manager_syncs().count(), 0);
         assert_eq!(fs::read_to_string(&package).unwrap(), original);
+        assert_eq!(fs::read_to_string(&child_package).unwrap(), original);
     }
 }
 
