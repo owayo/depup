@@ -188,6 +188,7 @@ async fn verified_direct_and_transitive_releases_survive_final_lock_audit() {
         age: Some("2w".into()),
         age_exempt: crate::update::AgeExemptions {
             github: vec!["example-dev".into()],
+            ..Default::default()
         },
         ..Default::default()
     };

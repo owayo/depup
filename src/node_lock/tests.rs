@@ -45,6 +45,7 @@ fn package(name: &str, version: &str) -> Value {
 
 async fn check(snapshot: LockSnapshot, provider: &impl PublicationProvider) -> NodeLockAuditResult {
     audit_snapshot(
+        &Default::default(),
         snapshot,
         policy().cutoff().unwrap(),
         provider,
@@ -533,6 +534,7 @@ async fn audit_deadline_keeps_unchecked_versions_as_failures() {
         parse_pnpm_snapshot(&json!([{"dependencies": {"pkg": package("pkg", "1.0.0")}}])).unwrap();
     let provider = FakeDates::default();
     let result = audit_snapshot(
+        &Default::default(),
         snapshot,
         policy().cutoff().unwrap(),
         &provider,
@@ -560,6 +562,7 @@ async fn metadata_wait_is_bounded_by_the_remaining_audit_budget() {
     }}]))
     .unwrap();
     let result = audit_snapshot(
+        &Default::default(),
         snapshot,
         policy().cutoff().unwrap(),
         &SlowDates,
@@ -1067,4 +1070,36 @@ async fn pnpm_baseline_keeps_the_lockfile_graph_despite_warnings_and_stale_manif
         read_baseline(directory.path(), "pnpm", &program).await,
         NodeBaseline::Unknown(reason) if reason.contains("changed while it was read")
     ));
+}
+
+#[tokio::test]
+async fn lock_exempts_only_the_selected_public_version() {
+    let config: crate::global_config::GlobalConfig =
+        toml::from_str("[age_exempt]\npackages=[{source='npm',package='tool',version='1.0.1'}]")
+            .unwrap();
+    let mut provider = FakeDates::default();
+    provider.dates.insert(
+        "tool".into(),
+        dates(&[
+            ("1.0.1", "2026-10-02T00:00:00Z"),
+            ("1.0.2", "2026-10-02T00:00:00Z"),
+        ]),
+    );
+    let mut snapshot = LockSnapshot::default();
+    snapshot
+        .packages
+        .extend(["1.0.1", "1.0.2", "1.0.3"].map(|v| ("tool".into(), v.into())));
+    let result = audit_snapshot(
+        &config.age_exempt,
+        snapshot,
+        policy().cutoff().unwrap(),
+        &provider,
+        Instant::now() + Duration::from_secs(1),
+        None,
+    )
+    .await;
+    assert_eq!(result.exemptions.len(), 1);
+    assert_eq!(result.exemptions[0].version, "1.0.1");
+    assert_eq!(result.violations[0].version, "1.0.2");
+    assert_eq!(result.unverified[0].version, "1.0.3");
 }

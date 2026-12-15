@@ -25,7 +25,7 @@ const PYPI_API_URL: &str = "https://pypi.org/pypi";
 /// URL のドットセグメント正規化によって **別パッケージ** の版を取得して書き戻して
 /// しまう。`?` / `#` を含む名前はクエリ・フラグメントとして解釈される。
 /// Maven Central / GitHub Tags と同様に文字種で弾く (URL インジェクション防止)。
-fn is_valid_pypi_package_name(name: &str) -> bool {
+pub(crate) fn is_valid_pypi_package_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
         return false;

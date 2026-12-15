@@ -125,10 +125,19 @@ pub struct UpdateSummary {
     /// install 後の lockfile 監査で、age を満たさなかった単位。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lock_age_failures: Vec<LockAgeFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_age_exemptions: Vec<LockAgeExemption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submodules: Option<Vec<SubmoduleResult>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_actions: Option<Vec<WorkflowResult>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockAgeExemption {
+    pub name: String,
+    pub version: String,
+    pub age_exemption: crate::update::AgeExemption,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +150,8 @@ pub struct WorkflowResult {
 pub struct ActionResult {
     pub line: usize,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_exemption: Option<crate::update::AgeExemption>,
     #[serde(flatten)]
     pub outcome: ReferenceOutcome,
 }
@@ -201,6 +212,7 @@ impl UpdateSummary {
             dry_run,
             lock_refreshes: Vec::new(),
             lock_age_failures: Vec::new(),
+            lock_age_exemptions: Vec::new(),
             submodules: None,
             github_actions: None,
         }

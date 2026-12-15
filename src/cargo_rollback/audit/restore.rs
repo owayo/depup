@@ -606,6 +606,7 @@ impl LockAgeAuditor<'_> {
                 }
                 let before = self.input.baseline.get(&name).map(Vec::as_slice);
                 let target = rollback_target(
+                    &name,
                     &known,
                     &current,
                     self.input.cutoff,

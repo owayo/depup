@@ -8,7 +8,9 @@
 pub(crate) mod age_policy;
 mod filter;
 mod implicit_upper;
+mod trusted;
 mod version_info;
+pub use trusted::{Source, TrustedPackage};
 
 pub use age_policy::{AgeExemption, AgeExemptions, AgePolicy, PublisherEvidence};
 pub use filter::UpdateFilter;
@@ -730,6 +732,15 @@ impl UpdateJudge {
         self.filter
             .min_age
             .and_then(|age| crate::domain::cutoff_from(self.now, age))
+    }
+
+    pub(crate) fn exempts_age(&self, dependency: &Dependency, version: &VersionInfo) -> bool {
+        self.age_cutoff().is_some()
+            && self
+                .filter
+                .age_exempt
+                .exemption(dependency.language, &dependency.name, version)
+                .is_some()
     }
 
     pub(crate) fn admits_age(&self, dependency: &Dependency, version: &VersionInfo) -> bool {

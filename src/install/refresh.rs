@@ -574,6 +574,7 @@ impl<V: Verification> RefreshAgeCheck<'_, V> {
                 .node_age(job, &tx.pnpm_program(&job.directory), progress)
                 .await;
             if !audit.has_failures() {
+                tx.record_exemptions(&lock_path(job), audit.exemptions);
                 return Ok(());
             }
             failures.push(node_age_failure(&job.directory, &audit));
@@ -598,6 +599,7 @@ impl<V: Verification> RefreshAgeCheck<'_, V> {
             .verifier
             .cargo_age(job, &baseline, preferred, progress)
             .await;
+        tx.record_exemptions(&lock_path(job), audit.exemptions.clone());
         rollback_osv.record(&job.directory, &audit);
         let ownership = receipt.map_or(Ok(()), |receipt| {
             tx.accept_audit_lock(&lock_path(job), &receipt.before, &receipt.after)

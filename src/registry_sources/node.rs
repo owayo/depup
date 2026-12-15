@@ -4,7 +4,7 @@
 //! 実行のルート) までの各ディレクトリにある `.npmrc`・`.yarnrc` (Yarn 1)・`.yarnrc.yml`
 //! (Yarn 2 以降)・`bunfig.toml`・`pnpm-workspace.yaml` を読む。workspace のルートの設定が
 //! メンバーに効くため、マニフェストのディレクトリだけでは足りない。ホームディレクトリの設定
-//! (ユーザーの設定) は読まない。PM ごとに効くファイルは違うが、どれかが公開レジストリ以外を
+//! (ユーザーの設定) は age 例外を渡すときだけ読む。PM ごとに効くファイルは違うが、どれかが公開レジストリ以外を
 //! 指していれば外す (公開だと言い切れない依存を公開の版で更新しないため。PM の推定違いで
 //! 漏らさない)。
 use super::{Verdict, is_public_npm_registry};
@@ -42,6 +42,48 @@ impl NodeSources {
             sources.read_yarnrc_yml(&directory);
             sources.read_bunfig(&directory);
             sources.read_pnpm_workspace(&directory);
+        }
+        sources
+    }
+
+    /// パッケージマネージャーには名前だけの例外を渡すため、利用者が切り替えた
+    /// レジストリも確認する。URL や認証情報は表示しない。
+    pub(crate) fn for_exemptions(directory: &Path, root: &Path) -> Self {
+        let mut sources = Self::load(directory, root);
+        if let Some(home) = dirs::home_dir() {
+            sources.read_npmrc(&home);
+            sources.read_bunfig(&home);
+        }
+        for key in [
+            "npm_config_userconfig",
+            "NPM_CONFIG_USERCONFIG",
+            "pnpm_config_userconfig",
+            "PNPM_CONFIG_USERCONFIG",
+        ] {
+            if let Some(path) = std::env::var_os(key) {
+                let path = directory.join(path);
+                if let (Some(parent), Some(name)) =
+                    (path.parent(), path.file_name().and_then(|s| s.to_str()))
+                {
+                    sources.read_registry_ini(parent, name);
+                } else {
+                    sources.unreadable.push(key.into());
+                }
+            }
+        }
+        for key in [
+            "npm_config_registry",
+            "NPM_CONFIG_REGISTRY",
+            "pnpm_config_registry",
+            "PNPM_CONFIG_REGISTRY",
+            "BUN_CONFIG_REGISTRY",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                sources.push(
+                    None,
+                    setting("environment", key, &value.to_string_lossy(), "$"),
+                );
+            }
         }
         sources
     }
@@ -102,7 +144,11 @@ impl NodeSources {
 
     /// `.npmrc` の `registry=` と `@scope:registry=` (npm / pnpm / Yarn 1 / Bun が読む)
     fn read_npmrc(&mut self, directory: &Path) {
-        let Some(content) = self.read(directory, ".npmrc") else {
+        self.read_registry_ini(directory, ".npmrc");
+    }
+
+    fn read_registry_ini(&mut self, directory: &Path, name: &str) {
+        let Some(content) = self.read(directory, name) else {
             return;
         };
         for line in content.lines() {

@@ -22,6 +22,9 @@ pub struct VersionInfo {
     /// レジストリが確認した公開者。自己申告の repository URL は使わない。
     #[serde(default, skip_serializing_if = "super::PublisherEvidence::is_unknown")]
     pub publisher: super::PublisherEvidence,
+    /// Maven の版を最初に列挙したリポジトリ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maven_source: Option<super::Source>,
 }
 
 impl VersionInfo {
@@ -44,6 +47,7 @@ impl VersionInfo {
             version: version.into(),
             released_at,
             publisher: super::PublisherEvidence::Unknown,
+            maven_source: None,
         }
     }
 

@@ -35,6 +35,8 @@ struct JsonOutput<'a> {
     lock_refreshes: Vec<crate::domain::LockRefreshResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     lock_age_failures: Vec<crate::domain::LockAgeFailure>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lock_age_exemptions: Vec<crate::domain::LockAgeExemption>,
     #[serde(skip_serializing_if = "Option::is_none")]
     submodules: Option<&'a [SubmoduleResult]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,6 +381,7 @@ impl OutputFormatter for JsonFormatter {
                     ..refresh.clone()
                 })
                 .collect(),
+            lock_age_exemptions: result.summary.lock_age_exemptions.clone(),
             lock_age_failures: result
                 .summary
                 .lock_age_failures

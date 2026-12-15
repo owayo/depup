@@ -25,6 +25,7 @@ fn recovery_report_distinguishes_member_files_and_lists_each_scope_once() {
     let shown_root = for_display(&root).into_owned();
     let shown_member = shown_root.join("a");
     let report = RollbackReport {
+        lock_exemptions: Default::default(),
         units: vec![FailedUnit {
             directories: BTreeSet::from([
                 root.clone(),
@@ -83,6 +84,7 @@ fn normal_recovery_report_keeps_the_cause_once_and_does_not_claim_unrestored_fil
     let cause = "final lock OSV verification failed: sanitizer@1.1.0 is vulnerable (TEST-ADVISORY)";
     for recovered in [true, false] {
         let report = RollbackReport {
+            lock_exemptions: Default::default(),
             units: vec![FailedUnit {
                 directories: BTreeSet::from([directory.clone()]),
                 summaries: BTreeSet::from([0]),

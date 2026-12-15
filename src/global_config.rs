@@ -64,6 +64,7 @@ osv_risk_tradeoff = true
 # Self-declared repository URLs do not qualify. See docs/configuration.md.
 # [age_exempt]
 # github = ["example-dev"]
+# packages = [{ source = "mise", package = "pnpm", version = "10.30.1" }]
 "#;
 
 /// `~/.config/depup/config.toml` の内容。

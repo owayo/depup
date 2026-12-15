@@ -47,9 +47,22 @@ pub(super) fn resolve(
             }
         }
     }
-    let exemptions = config
+    let mut exemptions = config
         .map(|config| config.age_exempt.clone())
         .unwrap_or_default();
+    if !exemptions.is_empty() && project.is_none() && !args.no_age {
+        for scope in dir.ancestors().take_while(|scope| scope.starts_with(&root)) {
+            match crate::config::age_limits(scope) {
+                Ok(Some(limits)) => exemptions.restrict(&limits),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("Warning: {error}. Age exemptions disabled.");
+                    exemptions = AgeExemptions::default();
+                    break;
+                }
+            }
+        }
+    }
     let suppressed_exemptions = project.is_some() && !exemptions.is_empty();
     let min_age = if let Some(project) = &project {
         Some(project.duration)
@@ -216,6 +229,72 @@ mod tests {
     }
 
     #[test]
+    fn project_limits_never_grant_trust_and_shared_locks_keep_only_common_versions() {
+        use crate::update::Source;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let member = root.join("member");
+        std::fs::create_dir(&member).unwrap();
+        let mut args = CliArgs::parse_from(["depup"]);
+        args.path = root.into();
+        let config: GlobalConfig = toml::from_str(
+            "[age_exempt]\npackages=[{source='mise',package='pnpm'},{source='npm',package='pnpm'}]",
+        )
+        .unwrap();
+        let local = "[age_exempt]\npackages=[{source='mise',package='pnpm',version='10.0.0'},{source='npm',package='other'}]";
+        std::fs::write(member.join(".depup.toml"), local).unwrap();
+        let now = Utc::now();
+        let mut shared = resolve(&args, Some(&config), root, now).policy;
+        assert!(
+            shared
+                .exemptions
+                .explicit(Source::Npm, "pnpm", "10.0.0")
+                .is_some()
+        );
+        shared.merge(&resolve(&args, Some(&config), &member, now).policy);
+        assert_eq!(shared.exemptions.packages.len(), 1);
+        assert!(
+            shared
+                .exemptions
+                .explicit(Source::Mise, "pnpm", "10.0.0")
+                .is_some()
+        );
+        assert!(
+            shared
+                .exemptions
+                .explicit(Source::Mise, "pnpm", "10.0.1")
+                .is_none()
+        );
+        assert!(
+            resolve(&args, None, &member, now)
+                .policy
+                .exemptions
+                .is_empty()
+        );
+        for local in [
+            "[age_exempt]\ngithub=['other']",
+            "[age_exempt]\npackages=[]",
+            "[age_exempt]\npackages=[{source='npm',package='*'}]",
+        ] {
+            std::fs::write(member.join(".depup.toml"), local).unwrap();
+            assert!(
+                resolve(&args, Some(&config), &member, now)
+                    .policy
+                    .exemptions
+                    .is_empty()
+            );
+        }
+        std::fs::write(member.join(".depup.toml"), local).unwrap();
+        std::fs::write(root.join(".npmrc"), "minimum-release-age=4d\n").unwrap();
+        assert!(
+            resolve(&args, Some(&config), &member, now)
+                .policy
+                .exemptions
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn scopes_inherit_strictest_setting_without_crossing_siblings_or_root() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
@@ -230,6 +309,7 @@ mod tests {
         let config = GlobalConfig {
             age_exempt: AgeExemptions {
                 github: vec!["example-dev".into()],
+                ..Default::default()
             },
             ..Default::default()
         };

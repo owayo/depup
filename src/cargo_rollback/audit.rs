@@ -88,6 +88,7 @@ pub type PreferredVersions = HashMap<String, Vec<String>>;
 /// `enforce_lock_age_rust` の実行結果
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LockAgeAuditResult {
+    pub exemptions: Vec<crate::domain::LockAgeExemption>,
     /// 期間を満たさなかった `(crate 名, 元の版)` ごとの最終結果 (名前 → 版の順)。
     /// 1 件ずつの差し戻しで失敗し、後のまとめ解きで戻せた組は、戻せた結果だけが残る
     pub adjustments: Vec<LockAgeAdjustment>,
@@ -363,6 +364,7 @@ impl AdjustmentLog {
 /// 場合に、install 前より古い版まで下げると、それまで使えていた API が消えてビルドが壊れる。
 /// 下限より古い版しか無ければ install 前の版へ戻す (depup が入れた変更だけを取り消す)
 pub(crate) fn rollback_target(
+    name: &str,
     available: &[VersionInfo],
     current: &str,
     cutoff: chrono::DateTime<chrono::Utc>,
@@ -385,14 +387,14 @@ pub(crate) fn rollback_target(
         .filter(|version| {
             available.iter().any(|info| {
                 compare_versions(&info.version, version) == std::cmp::Ordering::Equal
-                    && exemptions.admits(Language::Rust, "", info, cutoff)
+                    && exemptions.admits(Language::Rust, name, info, cutoff)
             })
         })
         .max_by(|a, b| compare_versions(a, b));
     if let Some(version) = from_judge {
         return Some(version.clone());
     }
-    match pick_older_within_age(available, current, cutoff, exemptions) {
+    match pick_older_within_age(name, available, current, cutoff, exemptions) {
         Some(version) if same_series(&version, current) && at_least_floor(&version) => {
             Some(version)
         }
@@ -491,6 +493,7 @@ fn together_fingerprint(lock: &str, candidates: &[RollbackCandidate]) -> u64 {
 /// 候補の中から semver 最新のものを選ぶ。
 /// プレリリースは除外する。
 pub(crate) fn pick_older_within_age(
+    name: &str,
     available: &[VersionInfo],
     current: &str,
     cutoff: chrono::DateTime<chrono::Utc>,
@@ -501,7 +504,7 @@ pub(crate) fn pick_older_within_age(
         if v.is_prerelease() {
             continue;
         }
-        if !exemptions.admits(Language::Rust, "", v, cutoff) {
+        if !exemptions.admits(Language::Rust, name, v, cutoff) {
             continue;
         }
         // 現在の lock バージョンと同じもしくはそれより新しいものは対象外
@@ -911,6 +914,7 @@ impl<'a> LockAgeAuditor<'a> {
 
                 let before = baseline.get(name).map(Vec::as_slice).unwrap_or_default();
                 let mut target = rollback_target(
+                    name,
                     &all_versions,
                     current,
                     cutoff,
@@ -951,7 +955,7 @@ impl<'a> LockAgeAuditor<'a> {
                     state.log.record_if_absent(
                         name,
                         current,
-                        pick_older_within_age(&all_versions, current, cutoff, exemptions),
+                        pick_older_within_age(name, &all_versions, current, cutoff, exemptions),
                         LockAgeStatus::NotAttempted(format!(
                             "the pre-install locked version {target} is the rollback minimum and does not satisfy --age"
                         )),
@@ -1417,7 +1421,11 @@ impl<'a> LockAgeAuditor<'a> {
                     return (name.clone(), Some(cached));
                 }
                 let fetched = adapter
-                    .fetch_locked_versions(name, locked, (!exemptions.is_empty()).then_some(cutoff))
+                    .fetch_locked_versions(
+                        name,
+                        locked,
+                        (!exemptions.github.is_empty()).then_some(cutoff),
+                    )
                     .await
                     .ok();
                 (name.clone(), fetched)
@@ -1478,12 +1486,23 @@ impl<'a> LockAgeAuditor<'a> {
         }
         let mut unchecked = 0;
         let mut remaining = BTreeMap::new();
+        let mut used = Vec::new();
         for (name, versions) in targets {
             let known = metadata.get(&name).and_then(Option::as_ref);
             for version in versions {
                 let info =
                     known.and_then(|known| known.iter().find(|info| info.version == version));
                 if info.is_some_and(|info| exemptions.admits(Language::Rust, &name, info, cutoff)) {
+                    if let Some(age_exemption) = info
+                        .filter(|v| v.released_at.is_none_or(|date| date > cutoff))
+                        .and_then(|v| exemptions.exemption(Language::Rust, &name, v))
+                    {
+                        used.push(crate::domain::LockAgeExemption {
+                            name: name.clone(),
+                            version: version.clone(),
+                            age_exemption,
+                        });
+                    }
                     // 最終状態を確認できれば途中の取得失敗は残さない。
                     log.entries.remove(&(name.clone(), version.clone()));
                     continue;
@@ -1533,6 +1552,7 @@ impl<'a> LockAgeAuditor<'a> {
         }
         LockAgeAuditResult {
             adjustments: log.into_adjustments(),
+            exemptions: used,
             unchecked,
             problems,
             remaining,
