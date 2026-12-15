@@ -186,7 +186,7 @@ inline table は複数行に分けて書いてもかまいません（`features`
 
 path 依存（`{ path = "../common" }`）は、公開用に `version` を併記していても対象外です。ローカルのクレートで解決されるためです。crates.io 以外のレジストリを指す依存（`crates-io` 以外の `registry = "..."`、または `registry-index = "..."`）も、depup が crates.io しか問い合わせないため対象外です。
 
-crates.io の版の一覧と公開日は、cargo と同じ[公式の sparse index](https://doc.rust-lang.org/cargo/reference/registry-index.html) から取得します。sparse index は並列に取得できます。depup はマニフェストをまたいで最大 16 件の依存の版を同時に取得し、crates.io からは同時に最大 8 件を取得します。index を取得できない場合と、内容から一覧を確定できない場合（yank されていない版の公開日の欠落など）は、再試行も含めて 1 秒に 1 回までに抑えた crates.io API を使います。グローバル設定の `[age_exempt]` で公開者の例外を設定している場合は、版ごとの公開者を確認できる API だけで一覧を取得します。index の公開日は秒単位です。
+crates.io の版の一覧と公開日は、cargo と同じ[公式の sparse index](https://doc.rust-lang.org/cargo/reference/registry-index.html) から取得します。sparse index は並列に取得できます。depup はマニフェストをまたいで最大 16 件の依存の版を同時に取得し、crates.io からは同時に最大 8 件を取得します。index を取得できない場合と、内容から一覧を確定できない場合（yank されていない版の公開日の欠落など）は、再試行も含めて 1 秒に 1 回までに抑えた crates.io API を使います。グローバル設定の `[age_exempt]` で公開者の例外を設定している場合は、版ごとの公開者を確認できる API だけで一覧を取得します。index の公開日は秒単位です。`[age_exempt.crates-io]` の `owners` を使う場合は、待機期間にかかる版があるときに所有者一覧を同じレート制限で照会します。
 
 git 依存は、レジストリの代わりに `git ls-remote` で確認します。
 
@@ -382,7 +382,7 @@ mise の `[settings] minimum_release_age` が**明示的に書かれている**�
 
 > **注意**: mise の `m` は**分**（humantime 準拠）で、depup CLI の `--age 1m`（1 か月）とは単位が違います。`minimum_release_age = "1m"` は 1 分として扱われます。プロジェクトポリシーは CLI の `--age` より優先されるため、pnpm や Bun にもっと大きな値がなければ、age フィルターは実質的に効かなくなります。1 か月にしたい場合は `"1M"` か `"30d"` と書いてください。
 
-`mise ls-remote` は各マニフェストのスコープで実行し、解決済みの cutoff を `--minimum-release-age <日時>` で渡します。グローバル・ローカル・ツール単位の明示 age と環境変数も読み、depup の値より厳しい制約を維持します。ツール単位の値はスコープ全体の最も厳しい値にまとめます。`--no-age` は利用者のグローバル設定と `MISE_MINIMUM_RELEASE_AGE` を上書きします。プロジェクト・ローカル・ツール単位の設定、`MISE_CONFIG_FILE`、有効な環境別設定の明示制約は維持し、それらの制約がなく age が無効な場合に `0` を渡します。[`age_exempt.packages`](configuration.ja.md#配布元とパッケージ名による-age-の例外) で指定したツールは `0` でも追加照会し、許可された版だけを候補に加えます。`mise install` には通常の期限を渡します。age で絞られた候補はスコープごとに異なるため、depup の共有キャッシュには入れず、mise 自身のキャッシュを使います。`minimum_release_age_excludes` は depup では適用せず、設定されている場合は警告を表示します。
+`mise ls-remote` は各マニフェストのスコープで実行し、解決済みの cutoff を `--minimum-release-age <日時>` で渡します。グローバル・ローカル・ツール単位の明示 age と環境変数も読み、depup の値より厳しい制約を維持します。ツール単位の値はスコープ全体の最も厳しい値にまとめます。`--no-age` は利用者のグローバル設定と `MISE_MINIMUM_RELEASE_AGE` を上書きします。プロジェクト・ローカル・ツール単位の設定、`MISE_CONFIG_FILE`、有効な環境別設定の明示制約は維持し、それらの制約がなく age が無効な場合に `0` を渡します。[オーナーまたはパッケージの設定](configuration.ja.md#配布元ごとにオーナーやパッケージを信頼する) で指定したツールは `0` でも追加照会し、許可された版だけを候補に加えます。`mise install` には通常の期限を渡します。age で絞られた候補はスコープごとに異なるため、depup の共有キャッシュには入れず、mise 自身のキャッシュを使います。`minimum_release_age_excludes` は depup では適用せず、設定されている場合は警告を表示します。
 
 mise のバックエンドによっては、一部の版に `created_at` がありません。同じツール・同じベンダーのほかの版に日時があれば、日時不明の版は有効な age フィルターを通せず、公開日不明の理由でスキップします。そのツールの全版に日時がなければ更新は可能ですが、出力には日時不明と表示し、age は検証できません。欠けた日時を別の API へ問い合わせて補完することはしません。
 

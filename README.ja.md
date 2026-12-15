@@ -254,7 +254,7 @@ depup は、固定されていない依存について公開済みのバージ�
 
 | 設定 | 置き場所 | 用途 |
 |---|---|---|
-| グローバル設定 | `~/.config/depup/config.toml`（初回実行時に作成） | 共通する `age`・`osv`・`osv_risk_tradeoff`・`max_change` のデフォルトと、[信頼する配布元・パッケージと確認済み公開者の例外](docs/configuration.ja.md#配布元とパッケージ名による-age-の例外)（`age_exempt`） |
+| グローバル設定 | `~/.config/depup/config.toml`（初回実行時に作成） | 共通する `age`・`osv`・`osv_risk_tradeoff`・`max_change` のデフォルトと、[配布元ごとのオーナー・パッケージ・公開者の指定](docs/configuration.ja.md#配布元ごとにオーナーやパッケージを信頼する)（`age_exempt`） |
 | プロジェクトの制限 | `.depup.toml` | 配布元・名前・任意の版で例外を絞り込み、mise のツールごとの更新幅を設定 |
 | モノレポのディレクトリ | プロジェクトのルートの `.depup` | 追加で処理するディレクトリ |
 | 全言語の待機期間 | pnpm の `minimumReleaseAge`（`.npmrc` では `minimum-release-age`）、Bun の `minimumReleaseAge`、mise の `[settings].minimum_release_age` | マニフェストごとに親ディレクトリから継承した設定も含め、最も長い期間を採用 |

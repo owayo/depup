@@ -526,9 +526,9 @@ age フィルターは、depup がマニフェストに書き込むバージョ�
 | Yarn | なし | lock の監査は未対応。age が有効なら終了コード 2 で通知する |
 | pip、Poetry、Rye、Pipenv、Go、Bundler、Composer、Gradle、SwiftPM | なし | 適用されない（age フィルターが効くのは直接依存だけ） |
 
-[配布元とパッケージ名による例外](configuration.ja.md#配布元とパッケージ名による-age-の例外)では、pnpm・Bun で入れるパッケージに公開 npm 名を指定します。pnpm には `minimumReleaseAgeExclude`、Bun には `--minimum-release-age-excludes` を版の指定も含めて渡します。npm・pnpm のロック監査でも同じ例外を適用します。`mise.toml` の `pnpm` 本体には配布元 `mise` を使い、そのツールだけを対象にします。
+[オーナーとパッケージ名による例外](configuration.ja.md#配布元ごとにオーナーやパッケージを信頼する)では、pnpm・Bun で入れるパッケージに公開 npm 名を指定します。pnpm には `minimumReleaseAgeExclude`、Bun には `--minimum-release-age-excludes` を版の指定も含めて渡します。npm・pnpm のロック監査でも同じ例外を適用します。`mise.toml` の `pnpm` 本体には配布元 `mise` を使い、そのツールだけを対象にします。オーナー指定では、直接依存と既存の pnpm ロックの監査などで所有者を確認できた名前だけをインストール前に渡します。新たな推移依存を確実に許可したいときは `packages` を使ってください。
 
-uv は推移依存も含め、条件を満たす PyPI の版に対して解決時だけ `--exclude-newer-package` を追加します。同期前に選択版と配布ファイルを検査し、OSV とマルウェア検査には通常の設定を適用します。公開者の確認が必要な場合に証明が得られなければ、通常の待機期間を維持します。
+PyPI のオーナー指定では、直接依存、`uv.lock` と `uv sync --dry-run --no-build` の結果から対象名を集め、PyPI で所有者を確認します。ドライランが失敗した場合も、未確認のパッケージは通常の待機期間を守ります。uv は推移依存も含め、条件を満たす PyPI の版に対して解決時だけ `--exclude-newer-package` を追加します。同期前に選択版と配布ファイルを検査し、OSV とマルウェア検査には通常の設定を適用します。公開者の確認が必要な場合に証明が得られなければ、通常の待機期間を維持します。
 
 uv では age が有効な場合、`uv lock --exclude-newer <日時>`、一時的な cutoff を渡さない `uv lock`、`uv sync --locked` の順に実行します。2 回目の lock で、継続的な cutoff や期間指定も含めて uv 本来の設定へ戻します。生成した lock は、通常の `uv lock --check` や `uv ... --locked` でそのまま利用できます。depup は前後の lock を比較し、グローバル cutoff・その期間表現・今回追加したパッケージ別期限以外の変更を認めません。解決済みのパッケージ・取得元・artifact・ほかの設定が変わった場合や、lock コマンドが失敗した場合は install 失敗として報告し、環境の同期を中止します。管理対象のプロジェクトファイルは実行前の状態へ戻します。選んだ版に cutoff 後の wheel などが追加された場合も対象です。エラーに表示されたパッケージを確認し、追加ファイルが age を満たすまで待つか、プロジェクトの age 設定を見直してください。age が無効な場合は、従来どおり `uv sync` を 1 回だけ実行します。
 

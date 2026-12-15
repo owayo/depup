@@ -122,7 +122,7 @@ depup --cd ./projects/myapp -n
 
 ### JSON 出力
 
-待機期間の例外を使った更新や GitHub Actions の参照には、`identity` と `evidence` を含む `age_exemption` が付きます。ロックの例外はトップレベルの `lock_age_exemptions` 配列に `name`、`version`、`age_exemption` を記録します。該当しなければ省略します。[配布元とパッケージ名による age の例外](configuration.ja.md#配布元とパッケージ名による-age-の例外)も参照してください。
+待機期間の例外を使った更新や GitHub Actions の参照には、`identity` と `evidence` を含む `age_exemption` が付きます。ロックの例外はトップレベルの `lock_age_exemptions` 配列に `name`、`version`、`age_exemption` を記録します。該当しなければ省略します。所有者で許可した場合は `evidence` が `registry_owners`、`identity` が `pypi:owayo` のようになります。[配布元ごとの設定](configuration.ja.md#配布元ごとにオーナーやパッケージを信頼する)も参照してください。
 
 `--refresh-lock` では、`lock_refreshes` に各 lock の `directory`、`language`、`status`（`completed`・`failed`・`unsupported`）、`changed`、`error` を出します。`changed` は、採用された再解決で lock が変わったかを示します。外部編集で復元できなかった場合も、失敗した再解決では `false` です。対象がなければ `language` は `null` になります。事前検査で止めた pnpm の範囲（既存の lockfile が age を満たさない場合など）は再解決せず、`failed` として `error` に止めた理由を出します。直接依存の件数には足しません。Cargo で実行前からある版だけが age を満たさない場合は、再解決が `completed` でも終了コードは 2 です。検証と復元の条件は[ロックファイルの再解決](usage.ja.md#ロックファイルの再解決--install---refresh-lock)を参照してください。
 
