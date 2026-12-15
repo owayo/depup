@@ -75,7 +75,7 @@ Supported evidence is version-specific crates.io publisher information (`publish
 
 For an exempted Swift owner, depup does not look up tag release dates at all.
 
-Exemptions affect only release age. Pinned dependencies, version ranges, prerelease rules, `--max-change`, and OSV checks still apply. An explicit project `minimumReleaseAge` takes precedence and disables global exemptions. Git dependencies already bypass release-age filtering.
+Exemptions affect only release age. Pinned dependencies, version ranges, prerelease rules, `--max-change`, and OSV checks still apply. An explicit project `minimumReleaseAge` takes precedence and disables global exemptions.
 
 The same policy applies to candidate selection, Tauri synchronization, and the Rust lockfile audit after `--install`, including transitive crates. Text output identifies an exempt update; JSON adds an `age_exemption` object with `identity` and `evidence` only when an update uses the exemption.
 
@@ -109,6 +109,23 @@ packages = ["@team/widget"]
 - `packages` grants an independent exception. The example permits all versions of `foo` and version `1.2.3` of `bar` regardless of who owns them, including future owners. Use the project settings below to limit an owner grant to particular versions.
 - Current owners can differ from the publisher of a release. To require publisher verification, use only the [publisher rule](#age-exemptions-by-verified-publisher) for that package. Exemptions affect age alone. OSV, pins, version constraints and explicit project cooldowns still apply.
 
+### Cargo Git dependencies
+
+This example trusts repositories currently owned by `owayo` on GitHub and one other repository, `rust-lang/cargo`. Use `git` for repositories on other hosts.
+
+```toml
+[age_exempt.github]
+owners = ["owayo"]
+packages = ["rust-lang/cargo"]
+
+[age_exempt.git]
+packages = ["https://git.example.org/team/lib.git"]
+```
+
+For `owners`, depup verifies the current owner and repository name through the GitHub API. A `packages` entry covers all crates in that repository. To allow a single tag, write `packages = [{ name = "rust-lang/cargo", version = "v1.2.3" }]`. For a revision or branch, use the full resolved commit SHA as `version`.
+
+An existing `github = ["example-dev"]` under `[age_exempt]` keeps its original publisher and source rules. To combine those rules with the table above, remove the array and add `publishers = ["example-dev"]` under `[age_exempt.github]`. Publisher rules alone grant no exceptions for Cargo Git dependencies.
+
 ### How depup checks ownership
 
 | Source | Names to list in `owners` |
@@ -118,7 +135,7 @@ packages = ["@team/widget"]
 | `npm` | [npm owner](https://docs.npmjs.com/cli/commands/npm-owner/) accounts from the registry's top-level `maintainers` list. |
 | `rubygems` | [RubyGems](https://guides.rubygems.org/rubygems-org-api/) handles with the `owner` role. |
 | `packagist` | All package `maintainers` reported by [Packagist](https://packagist.org/apidoc). |
-| `go`, `swift`, `github-actions` | Current owner of the matching repository from the [GitHub API](https://docs.github.com/en/rest/repos/repos#get-a-repository). Go covers modules under `github.com/owner/repo`. |
+| `go`, `swift`, `github-actions`, `github` | Current owner of the matching repository from the [GitHub API](https://docs.github.com/en/rest/repos/repos#get-a-repository). Go covers modules under `github.com/owner/repo`. |
 | `mise` | GitHub owners for `github:owner/repo` and `ubi:owner/repo`. Explicit `npm:`, `cargo:`, `pipx:`, `gem:` and `go:` keys use `owners` from the corresponding source. |
 
 Names are case-sensitive for npm, RubyGems and Packagist and case-insensitive elsewhere. depup ignores author fields, self-reported repository links and scope names as proof of ownership. Use `packages` for Maven, Gradle, Go outside GitHub, mise shorthand and tools with ambiguous source options.
@@ -137,6 +154,8 @@ Names are case-sensitive for npm, RubyGems and Packagist and case-insensitive el
 | `gradle` | `gradle:wrapper` |
 | `swift` | GitHub `owner/repo` and the normalized version, e.g. `1.2.0` |
 | `mise` | Exact tool key including any backend and options. `pnpm` and `npm:pnpm` are separate. |
+| `github` | Case-insensitive `owner/repo` for Cargo Git dependencies |
+| `git` | Exact repository URL on another host, without credentials or a query string |
 | `github-actions` | GitHub `owner/repo` for actions and reusable workflows. Use the actual tag including `v` when present. |
 
 ### Narrow the scope in a project
