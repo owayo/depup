@@ -20,6 +20,8 @@ pub enum Source {
     Swift,
     Mise,
     GithubActions,
+    Github,
+    Git,
 }
 
 impl Source {
@@ -45,7 +47,9 @@ impl Source {
     pub(crate) fn canonical(self, name: &str) -> std::borrow::Cow<'_, str> {
         match self {
             Self::Pypi => crate::manifest::normalize_python_package_name(name).into(),
-            Self::Swift | Self::GithubActions | Self::Packagist => name.to_ascii_lowercase().into(),
+            Self::Swift | Self::Github | Self::GithubActions | Self::Packagist => {
+                name.to_ascii_lowercase().into()
+            }
             _ => name.into(),
         }
     }
@@ -125,7 +129,8 @@ impl TrustedPackage {
                 return false;
             }
             Source::Mise if !crate::registry::is_valid_tool_name(name) => return false,
-            Source::Swift | Source::GithubActions
+            Source::Git if !crate::registry::valid_trusted_git_url(name) => return false,
+            Source::Github | Source::Swift | Source::GithubActions
                 if !name.split_once('/').is_some_and(|(owner, repo)| {
                     super::age_policy::valid_github_login(owner)
                         && crate::registry::is_valid_registry_id_segment(repo)

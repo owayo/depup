@@ -91,10 +91,25 @@ struct RegistryRules {
     packages: Vec<super::trusted::PackageSpec>,
 }
 
+// 従来の配列は公開者の許可。Git 依存の所有者には暗黙に拡張しない。
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum GithubSettings {
+    Publishers(Vec<String>),
+    Table {
+        #[serde(default)]
+        publishers: Vec<String>,
+        #[serde(default)]
+        owners: Vec<String>,
+        #[serde(default)]
+        packages: Vec<super::trusted::PackageSpec>,
+    },
+}
+
 #[derive(Deserialize)]
 struct Settings {
     #[serde(default)]
-    github: Vec<String>,
+    github: Option<GithubSettings>,
     #[serde(flatten)]
     registries: BTreeMap<Source, RegistryRules>,
 }
@@ -116,9 +131,23 @@ pub struct AgeExemptions {
 }
 
 impl From<Settings> for AgeExemptions {
-    fn from(settings: Settings) -> Self {
+    fn from(mut settings: Settings) -> Self {
+        let github = match settings.github {
+            Some(GithubSettings::Publishers(logins)) => logins,
+            Some(GithubSettings::Table {
+                publishers,
+                owners,
+                packages,
+            }) => {
+                settings
+                    .registries
+                    .insert(Source::Github, RegistryRules { owners, packages });
+                publishers
+            }
+            None => Vec::new(),
+        };
         let mut rules = Self {
-            github: settings.github,
+            github,
             ..Default::default()
         };
         for (source, table) in settings.registries {
@@ -175,7 +204,11 @@ impl AgeExemptions {
         self.packages.retain_mut(|p| {
             let valid = p.validate();
             if !valid {
-                eprintln!("Warning: invalid package under age_exempt: {:?}", p.package);
+                if p.source == Source::Git {
+                    eprintln!("Warning: invalid repository URL under age_exempt.git");
+                } else {
+                    eprintln!("Warning: invalid package under age_exempt: {:?}", p.package);
+                }
             }
             valid
         });

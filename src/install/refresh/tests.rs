@@ -292,6 +292,7 @@ impl Verification for FakeVerification {
         &self,
         job: &InstallJob,
         _: &RegistryLockEntries,
+        _: &GitBaseline,
         _: &PreferredVersions,
         _: &Progress,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
@@ -931,11 +932,12 @@ async fn only_an_initial_lock_can_add_a_git_dependency_at_its_full_revision() {
     let url = reqwest::Url::from_directory_path(repository.path()).unwrap();
     let registry = LocalRegistry::new();
     let original_lock = "version = 4\n";
-    for (key, value, existing, accepted) in [
-        ("rev", revision.as_str(), false, true),
-        ("branch", "main", false, false),
-        ("rev", &revision[..7], false, false),
-        ("rev", revision.as_str(), true, false),
+    for (key, value, existing, age, accepted) in [
+        ("rev", revision.as_str(), false, false, true),
+        ("rev", revision.as_str(), false, true, false),
+        ("branch", "main", false, false, false),
+        ("rev", &revision[..7], false, false, false),
+        ("rev", revision.as_str(), true, false, false),
     ] {
         let manifest = format!(
             "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\ngit-dep = {{ git = '{url}', {key} = '{value}' }}\n"
@@ -945,7 +947,11 @@ async fn only_an_initial_lock_can_add_a_git_dependency_at_its_full_revision() {
         if existing {
             std::fs::write(&path, original_lock).unwrap();
         }
-        let args = args(project.path());
+        let mut args = args(project.path());
+        if age {
+            args.no_age = false;
+            args.age = Some(std::time::Duration::from_secs(86400));
+        }
         let orchestrator = Orchestrator::new(args.clone()).unwrap();
         let mut result = OrchestratorResult {
             summary: UpdateSummary::new(false),
@@ -995,13 +1001,11 @@ async fn only_an_initial_lock_can_add_a_git_dependency_at_its_full_revision() {
             let locked = crate::manifest::read_git_entries(&path);
             assert_eq!(locked["git-dep"][0].commit, revision);
         } else {
-            assert!(
-                refresh
-                    .error
-                    .as_ref()
-                    .unwrap()
-                    .contains("changed an external dependency")
-            );
+            assert!(refresh.error.as_ref().unwrap().contains(if age {
+                "--age"
+            } else {
+                "changed an external dependency"
+            }));
             if existing {
                 assert_eq!(project.read("Cargo.lock"), original_lock);
             } else {
@@ -1075,6 +1079,7 @@ async fn real_cargo_refresh(case: &str, existing_young: bool, restored_young: bo
             &self,
             job: &InstallJob,
             baseline: &RegistryLockEntries,
+            _: &GitBaseline,
             preferred: &PreferredVersions,
             _: &Progress,
         ) -> (LockAgeAuditResult, Option<AuditReceipt>) {

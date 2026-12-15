@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 mod excluded_git;
+mod git_age;
 
 fn old() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()

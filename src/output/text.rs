@@ -589,6 +589,7 @@ impl TextFormatter {
             self.write_skip_reasons(&skip_reasons, self.verbosity == Verbosity::Verbose, writer)?;
             self.write_osv_diagnostics(&skips, writer)?;
             self.write_cargo_requirement_diagnostics(&skips, writer)?;
+            self.write_git_age_diagnostics(&skips, writer)?;
             writeln!(writer)?;
             return Ok(());
         }
@@ -700,8 +701,41 @@ impl TextFormatter {
 
         self.write_osv_diagnostics(&skips, writer)?;
         self.write_cargo_requirement_diagnostics(&skips, writer)?;
+        self.write_git_age_diagnostics(&skips, writer)?;
 
         writeln!(writer)?;
+        Ok(())
+    }
+
+    fn write_git_age_diagnostics(
+        &self,
+        skips: &[&UpdateResult],
+        writer: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        for result in skips.iter().filter(|r| r.git_age_notice()) {
+            if let UpdateResult::Skip {
+                dependency,
+                reason,
+                age_exemption,
+                ..
+            } = result
+                && let Some(git) = &dependency.git_source
+            {
+                write!(
+                    writer,
+                    "  {} {} [git] {reason}",
+                    dependency.name, git.reference
+                )?;
+                if let Some(evidence) = age_exemption {
+                    write!(
+                        writer,
+                        " (age exempt: {}, {})",
+                        evidence.identity, evidence.evidence
+                    )?;
+                }
+                writeln!(writer)?;
+            }
+        }
         Ok(())
     }
 
@@ -957,6 +991,7 @@ impl TextFormatter {
                 dependency,
                 reason,
                 released_at,
+                ..
             } = result
             {
                 let key = self.format_skip_reason(reason);

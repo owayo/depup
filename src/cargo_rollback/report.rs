@@ -107,6 +107,18 @@ pub fn lock_age_report_lines(
         lines.push(ReportLine::warning(format!("  {dir} — {problem}")));
     }
 
+    for ((name, version), age) in &audit.remaining {
+        if version.starts_with("git#") {
+            let reason = match age {
+                super::audit::RemainingAge::TooNew => "newer than --age",
+                super::audit::RemainingAge::Unverified => "date not verified",
+            };
+            lines.push(ReportLine::warning(format!(
+                "  {dir} — {name} {version} ({reason})"
+            )));
+        }
+    }
+
     if audit.unchecked > 0 {
         lines.push(ReportLine::warning(format!(
             "  {dir} — age audit stopped after {}s; {} crate(s) left unchecked",
@@ -118,7 +130,7 @@ pub fn lock_age_report_lines(
     if audit.adjustments.is_empty() {
         // 予算切れで未検証が残っている場合は「全て age 内」とは言い切れない
         // (直前に未検証件数を警告済み)
-        if verbose && audit.unchecked == 0 && audit.problems.is_empty() {
+        if verbose && !audit.has_unresolved() {
             lines.push(ReportLine::info(format!(
                 "  {dir} — all registry crates in Cargo.lock are within --age"
             )));

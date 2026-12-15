@@ -170,6 +170,8 @@ impl JsonGitReference {
 /// スキップの JSON 表現
 #[derive(Serialize)]
 struct JsonSkip {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    age_exemption: Option<crate::update::AgeExemption>,
     /// パッケージ名
     name: String,
     /// 現在のバージョン
@@ -288,6 +290,7 @@ impl JsonFormatter {
             .filter(|result| {
                 // OSV の候補枯渇と Cargo の要求による据え置きは、利用者が手を打つ診断なので常に出す
                 self.verbosity == Verbosity::Verbose
+                    || result.git_age_notice()
                     || matches!(
                         result,
                         UpdateResult::Skip {
@@ -302,9 +305,11 @@ impl JsonFormatter {
                     dependency,
                     reason,
                     released_at,
+                    age_exemption,
                 } = result
                 {
                     Some(JsonSkip {
+                        age_exemption: age_exemption.clone(),
                         name: dependency.name.clone(),
                         // `updates[].from` とテキストの出力と同じく元の表記 (Go の `v1.6.0`) を出す。
                         // 以前は比較用の版を出していたので `v` が落ち、同じ依存の書式が割れていた (#179)

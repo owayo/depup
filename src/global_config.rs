@@ -68,6 +68,11 @@ osv_risk_tradeoff = true
 #
 # [age_exempt.mise]
 # packages = ["pnpm"]
+#
+# Cargo Git dependencies on GitHub
+# [age_exempt.github]
+# owners = ["example-dev"]
+# packages = ["example-org/lib"]
 "#;
 
 /// `~/.config/depup/config.toml` の内容。

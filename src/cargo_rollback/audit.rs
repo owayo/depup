@@ -121,6 +121,7 @@ impl LockAgeAuditResult {
     /// 最終 lock に age 違反や未確認の状態が残ったか。既存版も例外にしない。
     pub fn has_unresolved(&self) -> bool {
         self.unchecked > 0
+            || !self.remaining.is_empty()
             || !self.problems.is_empty()
             || self
                 .adjustments
