@@ -8,7 +8,7 @@
 //!
 //! 読むのはリポジトリ (なければ実行のルート) の中のファイルだけで、ユーザーの設定
 //! (`~/.npmrc` など) と環境変数は読まない (Python の既定インデックスの判定と同じく、
-//! プロジェクトに書かれた設定で判定する)。
+//! プロジェクトに書かれた設定で判定する)。ただし npm の age 例外を渡す前は、利用者の設定も調べる。
 use crate::domain::{Language, SkipReason};
 use crate::manifest::ManifestInfo;
 use std::path::Path;

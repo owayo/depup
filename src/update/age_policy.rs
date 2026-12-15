@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use super::VersionInfo;
+use super::{Source, TrustedPackage, VersionInfo};
 
 /// 候補選択・同期・install・lock 監査で共有する、解決済みの age 制約。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +36,11 @@ impl AgePolicy {
         self.evaluated_at = self.evaluated_at.max(other.evaluated_at);
         self.min_age =
             cutoff.map(|cutoff| (self.evaluated_at - cutoff).to_std().unwrap_or_default());
+        self.exemptions.packages =
+            TrustedPackage::intersection(&self.exemptions.packages, &other.exemptions.packages);
+        if let Some(limits) = &other.exemptions.limits {
+            self.exemptions.restrict(limits);
+        }
         self.exemptions.github.retain(|login| {
             other
                 .exemptions
@@ -70,14 +75,58 @@ impl PublisherEvidence {
 pub struct AgeExemptions {
     #[serde(default)]
     pub github: Vec<String>,
+    #[serde(default)]
+    pub packages: Vec<TrustedPackage>,
+    /// プロジェクトが絞り込んだ範囲。None は制限なし、空は全面禁止。
+    #[serde(skip)]
+    pub(crate) limits: Option<Vec<TrustedPackage>>,
+    #[serde(skip)]
+    pub(crate) pypi:
+        std::collections::BTreeMap<String, std::sync::Arc<crate::registry::PypiReleases>>,
 }
 
 impl AgeExemptions {
     pub fn is_empty(&self) -> bool {
-        self.github.is_empty()
+        self.github.is_empty() && self.packages.is_empty()
+    }
+
+    pub(crate) fn restrict(&mut self, limits: &[TrustedPackage]) {
+        self.packages = TrustedPackage::intersection(&self.packages, limits);
+        self.limits = Some(match &self.limits {
+            None => limits.to_vec(),
+            Some(previous) => TrustedPackage::intersection(previous, limits),
+        });
+    }
+
+    pub(crate) fn explicit(
+        &self,
+        source: Source,
+        name: &str,
+        version: &str,
+    ) -> Option<AgeExemption> {
+        self.packages
+            .iter()
+            .find(|p| p.matches(source, name, version))
+            .map(TrustedPackage::evidence)
+    }
+
+    pub(crate) fn in_scope(&self, source: Source, name: &str, version: &str) -> bool {
+        self.limits
+            .as_ref()
+            .is_none_or(|limits| limits.iter().any(|p| p.matches(source, name, version)))
     }
 
     pub(crate) fn validate(&mut self) {
+        self.packages.retain_mut(|p| {
+            let valid = p.validate();
+            if !valid {
+                eprintln!(
+                    "Warning: invalid package in age_exempt.packages: {:?}",
+                    p.package
+                );
+            }
+            valid
+        });
         self.github.retain(|login| {
             let valid = valid_github_login(login);
             if !valid {
@@ -110,6 +159,23 @@ impl AgeExemptions {
         package: &str,
         version: &VersionInfo,
     ) -> Option<AgeExemption> {
+        if self.is_empty() {
+            return None;
+        }
+        let source = Source::for_version(language, package, version)?;
+        if !self.in_scope(source, package, &version.version) {
+            return None;
+        }
+        if source == Source::Pypi {
+            let name = crate::manifest::normalize_python_package_name(package);
+            return self
+                .pypi
+                .get(&name)?
+                .exemption(self, &name, &version.version);
+        }
+        if let Some(reason) = self.explicit(source, package, &version.version) {
+            return Some(reason);
+        }
         let (owner, evidence) = match language {
             Language::Rust => match &version.publisher {
                 PublisherEvidence::GithubUser { login } => (login.as_str(), "crates_io_publisher"),
@@ -184,6 +250,7 @@ mod tests {
             evaluated_at: "2026-10-01T00:00:00Z".parse().unwrap(),
             exemptions: AgeExemptions {
                 github: vec!["example-dev".into(), "another-dev".into()],
+                ..Default::default()
             },
         };
         let cutoff = policy.cutoff().unwrap();
@@ -192,6 +259,7 @@ mod tests {
             evaluated_at: "2026-10-04T00:00:00Z".parse().unwrap(),
             exemptions: AgeExemptions {
                 github: vec!["EXAMPLE-DEV".into()],
+                ..Default::default()
             },
         };
         policy.merge(&other);
@@ -210,6 +278,7 @@ mod tests {
     fn only_configured_and_verified_identities_bypass_age() {
         let exemptions = AgeExemptions {
             github: vec!["example-dev".into()],
+            ..Default::default()
         };
         let cutoff = Utc::now() - chrono::Duration::days(14);
         let unknown = VersionInfo::now("1.1.0");
@@ -234,6 +303,7 @@ mod tests {
     fn source_identity_matches_complete_github_segments() {
         let exemptions = AgeExemptions {
             github: vec!["example-dev".into()],
+            ..Default::default()
         };
         let version = VersionInfo::now("1.1.0");
         for name in [

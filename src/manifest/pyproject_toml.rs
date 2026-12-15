@@ -105,7 +105,7 @@ impl ScopedPyprojectParser {
 static PEP508_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][-a-zA-Z0-9._]*").unwrap());
 
-fn normalize_python_package_name(name: &str) -> String {
+pub(crate) fn normalize_python_package_name(name: &str) -> String {
     static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-_.]+").unwrap());
     SEPARATORS.replace_all(name, "-").to_ascii_lowercase()
 }

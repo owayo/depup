@@ -11,7 +11,7 @@
 //!
 //! マニフェストのディレクトリで、解決済みの age を CLI フラグとして渡す。
 //! native 設定を弱めず、公開日を返さないバックエンドの処理も mise に委譲する。
-//! age が無効の場合だけ `0` を渡す。
+//! age が無効な場合と、利用者が例外にしたツールの追加候補だけに `0` を渡す。
 
 use super::RegistryAdapter;
 use crate::domain::Language;
@@ -50,6 +50,7 @@ pub struct MiseAdapter {
     program: String,
     directory: Option<std::path::PathBuf>,
     cutoff: Option<DateTime<Utc>>,
+    exemptions: crate::update::AgeExemptions,
 }
 
 impl Default for MiseAdapter {
@@ -65,6 +66,7 @@ impl MiseAdapter {
             program: "mise".to_string(),
             directory: None,
             cutoff: None,
+            exemptions: Default::default(),
         }
     }
 
@@ -77,6 +79,11 @@ impl MiseAdapter {
         }
     }
 
+    pub(crate) fn with_exemptions(mut self, exemptions: crate::update::AgeExemptions) -> Self {
+        self.exemptions = exemptions;
+        self
+    }
+
     /// 実行するプログラムを差し替える (テスト用)
     #[cfg(test)]
     fn with_program(program: impl Into<String>) -> Self {
@@ -84,6 +91,7 @@ impl MiseAdapter {
             program: program.into(),
             directory: None,
             cutoff: None,
+            exemptions: Default::default(),
         }
     }
 
@@ -132,7 +140,7 @@ fn split_backend_options(name: &str) -> (&str, Option<&str>) {
 /// 制御文字を含まないことだけを確認する。以前は文字種ホワイトリストが `[` `]` `=` を
 /// 許しておらず、ブラケット記法のツールが `mise ls-remote` を起動する前に
 /// `InvalidPackageName` で落ち、恒久的に更新不能だった。
-fn is_valid_tool_name(name: &str) -> bool {
+pub(crate) fn is_valid_tool_name(name: &str) -> bool {
     let (base, options) = split_backend_options(name);
 
     let base_is_valid = !base.is_empty()
@@ -214,6 +222,36 @@ impl RegistryAdapter for MiseAdapter {
     }
 
     async fn fetch_versions(&self, package: &str) -> Result<Vec<VersionInfo>, RegistryError> {
+        let mut versions = self.list(package, self.cutoff).await?;
+        // 既定の結果を残し、明示的に許可した版だけを追加する。日付のない backend も対象。
+        if self.cutoff.is_some()
+            && self
+                .exemptions
+                .packages
+                .iter()
+                .any(|p| p.source == crate::update::Source::Mise && p.package == package)
+        {
+            for version in self.list(package, None).await? {
+                if self
+                    .exemptions
+                    .exemption(Language::Mise, package, &version)
+                    .is_some()
+                    && !versions.contains(&version)
+                {
+                    versions.push(version);
+                }
+            }
+        }
+        Ok(versions)
+    }
+}
+
+impl MiseAdapter {
+    async fn list(
+        &self,
+        package: &str,
+        cutoff: Option<DateTime<Utc>>,
+    ) -> Result<Vec<VersionInfo>, RegistryError> {
         if !is_valid_tool_name(package) {
             return Err(RegistryError::InvalidPackageName {
                 name: package.to_string(),
@@ -222,8 +260,7 @@ impl RegistryAdapter for MiseAdapter {
             });
         }
 
-        let age = self
-            .cutoff
+        let age = cutoff
             .map(|cutoff| cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
             .unwrap_or_else(|| "0".into());
         // Windows では存在確認と install と同様に、PATH 上の .cmd / .bat を実体パスで渡す。
@@ -397,6 +434,42 @@ mod tests {
             matches!(err, RegistryError::NetworkError { .. }),
             "expected the tool name to pass validation, got: {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exempt_mise_listing_adds_only_the_selected_version_even_without_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mise-test");
+        crate::test_support::exec::write_script(
+            &script,
+            r#"#!/bin/sh
+if [ "$MISE_MINIMUM_RELEASE_AGE" = 0 ]; then
+    printf '[{"version":"1.0.1"},{"version":"1.0.2"}]'
+else
+    printf '[{"version":"1.0.0"}]'
+fi
+"#,
+            0o700,
+        );
+        let config: crate::global_config::GlobalConfig = toml::from_str(
+            "[age_exempt]\npackages=[{source='mise',package='npm:tool',version='1.0.1'}]",
+        )
+        .unwrap();
+        let adapter = MiseAdapter {
+            program: script.to_string_lossy().into(),
+            ..MiseAdapter::for_project(dir.path(), Some(Utc::now()))
+        }
+        .with_exemptions(config.age_exempt);
+        let versions = adapter.fetch_versions("npm:tool").await.unwrap();
+        assert_eq!(
+            versions
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            ["1.0.0", "1.0.1"]
+        );
+        assert_eq!(adapter.fetch_versions("tool").await.unwrap().len(), 1);
     }
 
     #[cfg(unix)]

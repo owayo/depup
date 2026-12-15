@@ -1004,6 +1004,16 @@ impl OutputFormatter for TextFormatter {
                     .map_or(String::new(), |error| format!(" — {error}"))
             )?;
         }
+        for entry in &result.summary.lock_age_exemptions {
+            writeln!(
+                writer,
+                "  {}@{} — lock age exempt: {} ({})",
+                entry.name,
+                entry.version,
+                entry.age_exemption.identity,
+                entry.age_exemption.evidence
+            )?;
+        }
         for failure in &result.summary.lock_age_failures {
             writeln!(
                 writer,
@@ -1051,7 +1061,17 @@ impl OutputFormatter for TextFormatter {
                         from,
                         to,
                         reference,
-                    } => writeln!(writer, "{from} → {to} # {reference}")?,
+                    } => {
+                        write!(writer, "{from} → {to} # {reference}")?;
+                        if let Some(reason) = &action.age_exemption {
+                            write!(
+                                writer,
+                                " (age exempt: {}, {})",
+                                reason.identity, reason.evidence
+                            )?;
+                        }
+                        writeln!(writer)?;
+                    }
                     ReferenceOutcome::Skipped { reason } => writeln!(writer, "skipped: {reason}")?,
                     ReferenceOutcome::Failed { error } => writeln!(writer, "failed: {error}")?,
                 }

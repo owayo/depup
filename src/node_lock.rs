@@ -66,6 +66,7 @@ pub enum NodeBaseline {
 
 #[derive(Debug, Default)]
 pub struct NodeLockAuditResult {
+    pub exemptions: Vec<crate::domain::LockAgeExemption>,
     pub checked: usize,
     pub violations: Vec<NodeAgeViolation>,
     pub unverified: Vec<NodeUnverifiedDependency>,
@@ -244,8 +245,15 @@ pub async fn audit_node_lock(
         Ok(client) => client,
         Err(error) => return audit_error(error.to_string()),
     };
-    let mut result =
-        audit_snapshot(snapshot, cutoff, &NpmAdapter::new(client), deadline, bar).await;
+    let mut result = audit_snapshot(
+        &policy.exemptions,
+        snapshot,
+        cutoff,
+        &NpmAdapter::new(client),
+        deadline,
+        bar,
+    )
+    .await;
     match read_lock(&lock_path, deadline).await {
         Ok(bytes) if bytes == original => {}
         Ok(_) => result.errors.push(format!(
@@ -909,6 +917,7 @@ fn public_tarball_package(source: &str, version: &str) -> Option<String> {
 }
 
 async fn audit_snapshot(
+    exemptions: &crate::update::AgeExemptions,
     snapshot: LockSnapshot,
     cutoff: DateTime<Utc>,
     provider: &impl PublicationProvider,
@@ -949,6 +958,16 @@ async fn audit_snapshot(
                     Some(&released_at) => {
                         result.checked += 1;
                         if released_at > cutoff {
+                            if let Some(age_exemption) =
+                                exemptions.explicit(crate::update::Source::Npm, &name, &version)
+                            {
+                                result.exemptions.push(crate::domain::LockAgeExemption {
+                                    name: name.clone(),
+                                    version,
+                                    age_exemption,
+                                });
+                                continue;
+                            }
                             result.violations.push(NodeAgeViolation {
                                 name: name.clone(),
                                 version,
@@ -978,6 +997,9 @@ async fn audit_snapshot(
     }
     result
         .violations
+        .sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    result
+        .exemptions
         .sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     result.unverified.sort();
     result

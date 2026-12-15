@@ -99,6 +99,7 @@ impl Tag {
 
 struct Resolver<'a> {
     github: &'a GitHubTagsAdapter,
+    exemptions: &'a crate::update::AgeExemptions,
     cutoff: Option<DateTime<Utc>>,
     max_change: ChangeLevel,
     // 同じアクションが複数の行やファイルにあっても同じ一覧と判定を使う。
@@ -112,6 +113,12 @@ fn skip(reason: &str) -> ReferenceOutcome {
 }
 
 impl Resolver<'_> {
+    fn exemption(&self, repo: &str, tag: &str) -> Option<crate::update::AgeExemption> {
+        self.cutoff?;
+        self.exemptions
+            .explicit(crate::update::Source::GithubActions, repo, tag)
+    }
+
     async fn resolve(&mut self, site: &Site<'_>) -> Result<ReferenceOutcome, String> {
         let repo = site.repo.to_ascii_lowercase();
         let tags = match self.repos.entry(repo) {
@@ -170,7 +177,12 @@ impl Resolver<'_> {
             {
                 return Ok(skip("version tag points to a different commit"));
             }
-            if tag.is_eligible(self.github, site.repo, self.cutoff).await? {
+            let cutoff = self.cutoff.filter(|_| {
+                self.exemptions
+                    .explicit(crate::update::Source::GithubActions, site.repo, &tag.name)
+                    .is_none()
+            });
+            if tag.is_eligible(self.github, site.repo, cutoff).await? {
                 return Ok(ReferenceOutcome::Updated {
                     from: site.reference.into(),
                     to: tag.sha.clone(),
@@ -241,6 +253,12 @@ async fn update_file(
         actions.push(ActionResult {
             line: site.line,
             action: site.action.into(),
+            age_exemption: match &outcome {
+                ReferenceOutcome::Updated { reference, .. } => {
+                    resolver.exemption(site.repo, reference)
+                }
+                _ => None,
+            },
             outcome,
         });
     }
@@ -257,6 +275,7 @@ async fn update_file(
         ) {
             for action in &mut actions {
                 if matches!(action.outcome, ReferenceOutcome::Updated { .. }) {
+                    action.age_exemption = None;
                     action.outcome = ReferenceOutcome::Failed {
                         error: error.to_string(),
                     };
@@ -278,6 +297,7 @@ pub(super) async fn run(
 ) -> OrchestratorResult {
     let mut resolver = Resolver {
         github,
+        exemptions: &filter.age_exempt,
         cutoff: filter.min_age.and_then(|age| cutoff_from(now, age)),
         // 通常の依存で major を許可していても、ワークフローの major 更新は明示指定時だけ。
         max_change: match (args.max_change, filter.max_change) {

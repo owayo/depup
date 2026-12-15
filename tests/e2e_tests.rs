@@ -1068,3 +1068,97 @@ priority = "primary"
         assert!(!output.status.success(), "Invalid --age format should fail");
     }
 }
+
+/// PyPI の Trusted Publishing を使う実在の 4.0.0 (2024-11-06) で期限をまたぐ。
+#[tokio::test]
+#[ignore = "requires uv, Python and network access to PyPI"]
+async fn uv_trusted_transitive_release_leaves_a_native_lock() {
+    use clap::Parser;
+    use depup::{
+        cli::CliArgs,
+        install::{InstallPlan, ordinary},
+        orchestrator::Orchestrator,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("shared")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        r#"[project]
+name="probe"
+version="1.0"
+requires-python=">=3.11"
+dependencies=["peppercorn>=0.5","shared"]
+[tool.uv.sources]
+shared={path="shared",package=false}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("shared/pyproject.toml"),
+        r#"[project]
+name="shared"
+version="1.0"
+requires-python=">=3.11"
+dependencies=["sampleproject>=4.0.0"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".depup.toml"),
+        "[age_exempt]\npackages=[{source='pypi',package='SampleProject',version='4.0.0'}]\n",
+    )
+    .unwrap();
+    let uv = |args: &[&str]| {
+        let result = Command::new("uv")
+            .current_dir(root)
+            .args(args)
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    uv(&["lock"]);
+    let mut args = CliArgs::parse_from(["depup", "--install", "--quiet"]);
+    args.path = root.to_owned();
+    args.age = Some(
+        (chrono::Utc::now()
+            - "2024-10-01T00:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap())
+        .to_std()
+        .unwrap(),
+    );
+    let config = toml::from_str("[age_exempt]\ngithub=['pypa']").unwrap();
+    let orchestrator = Orchestrator::new(args.clone())
+        .unwrap()
+        .with_global_config(Some(config));
+    let mut result = orchestrator.run().await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(
+        fs::read_to_string(root.join("pyproject.toml"))
+            .unwrap()
+            .contains("peppercorn>=0.6")
+    );
+    let plan = InstallPlan::new(&orchestrator, &result, &None, root);
+    let outcome = ordinary::run(&args, &orchestrator, &plan, &mut result).await;
+    assert!(
+        !outcome.install_failed && !outcome.audit_failed,
+        "{:?}",
+        result.errors
+    );
+    let entries = &result.summary.lock_age_exemptions;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].age_exemption.identity,
+        "github:pypa/sampleproject"
+    );
+    assert_eq!(entries[0].version, "4.0.0");
+    assert!(
+        !fs::read_to_string(root.join("uv.lock"))
+            .unwrap()
+            .contains("exclude-newer")
+    );
+    uv(&["lock", "--check"]);
+    uv(&["sync", "--locked", "--check"]);
+}

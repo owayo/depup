@@ -65,6 +65,107 @@ pub(crate) fn native_min_age(
     })
 }
 
+/// 別のインデックスやパス依存に PyPI 用の例外を注入しない。
+pub(crate) fn restrict_pypi(dir: &Path, rules: &mut crate::update::AgeExemptions) {
+    use crate::update::Source;
+    let mut names = rules
+        .packages
+        .iter()
+        .chain(rules.limits.iter().flatten())
+        .filter(|p| p.source == Source::Pypi)
+        .map(|p| p.package.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    if names.is_empty() {
+        return;
+    }
+    let pypi = |url: &str| url.trim_end_matches('/') == "https://pypi.org/simple";
+    if [
+        "UV_INDEX",
+        "UV_EXTRA_INDEX_URL",
+        "UV_FIND_LINKS",
+        "UV_NO_INDEX",
+        "UV_EXCLUDE_NEWER_PACKAGE",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+        || ["UV_DEFAULT_INDEX", "UV_INDEX_URL"]
+            .iter()
+            .any(|key| std::env::var(key).is_ok_and(|url| !pypi(&url)))
+    {
+        names.clear();
+    }
+    let mut paths: Vec<_> = dir
+        .ancestors()
+        .flat_map(|scope| [scope.join("pyproject.toml"), scope.join("uv.toml")])
+        .collect();
+    paths.extend(global_config_path(Language::Python));
+    paths.extend(std::env::var_os("UV_CONFIG_FILE").map(|path| dir.join(path)));
+    let system = std::env::var_os("XDG_CONFIG_DIRS")
+        .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
+        .unwrap_or_else(|| vec![PathBuf::from("/etc")]);
+    paths.extend(system.iter().map(|dir| dir.join("uv/uv.toml")));
+    for path in paths {
+        if names.is_empty() {
+            break;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                names.clear();
+                break;
+            }
+        };
+        let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
+            names.clear();
+            break;
+        };
+        let table = if path.ends_with("pyproject.toml") {
+            let Some(uv) = doc.get("tool").and_then(|t| t.get("uv")) else {
+                continue;
+            };
+            uv
+        } else {
+            &doc
+        };
+        if ["extra-index-url", "find-links"]
+            .iter()
+            .any(|key| table.get(key).is_some())
+            || table.get("no-index").and_then(toml::Value::as_bool) == Some(true)
+            || table
+                .get("index-url")
+                .is_some_and(|v| !v.as_str().is_some_and(pypi))
+            || table.get("index").is_some_and(|indexes| {
+                indexes.as_array().is_none_or(|entries| {
+                    entries.iter().any(|index| {
+                        index.get("explicit").and_then(toml::Value::as_bool) != Some(true)
+                            && !index
+                                .get("url")
+                                .and_then(toml::Value::as_str)
+                                .is_some_and(pypi)
+                    })
+                })
+            })
+        {
+            names.clear();
+            break;
+        }
+        for key in ["sources", "exclude-newer-package"] {
+            if let Some(table) = table.get(key).and_then(toml::Value::as_table) {
+                for name in table.keys() {
+                    names.remove(&super::normalize_python_package_name(name));
+                }
+            }
+        }
+    }
+    let permitted =
+        |p: &crate::update::TrustedPackage| p.source != Source::Pypi || names.contains(&p.package);
+    rules.packages.retain(permitted);
+    if let Some(limits) = &mut rules.limits {
+        limits.retain(permitted);
+    }
+}
+
 pub(crate) fn global_config_path(language: Language) -> Option<PathBuf> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

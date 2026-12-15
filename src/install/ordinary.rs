@@ -206,6 +206,7 @@ pub(crate) async fn run_with(
     // 新しいパッケージマネージャーで、lockfile を書き換える前の版を読む。
     let baselines = node_baselines(plan, result, &mut tx, checks, false).await;
     let osv_baselines = node_baselines(plan, result, &mut tx, checks, true).await;
+    tx.prepare_uv(orchestrator).await;
     tx.execute(install);
     let mut audit_plan = plan.rust_audit_plan(orchestrator, result);
     // Cargo.lock を受け持つ単位がすでに失敗していれば、その lock は復元されるので監査しない。
@@ -434,6 +435,7 @@ async fn audit_rust_locks(
         print_rust_audit(&lock.directory, &audit, args.verbose, &progress);
         let mut reason = rust_restore_reason(&audit, &lock.baseline);
         let path = lock.directory.join("Cargo.lock");
+        tx.record_exemptions(&path, audit.exemptions.clone());
         // 監査が保証したバイト列だけを採用する。どの単位にも含まれない lockfile は監査だけの対象。
         let ownership_problem = receipt.filter(|_| tx.manages(&path)).and_then(|receipt| {
             tx.accept_audit_lock(&path, &receipt.before, &receipt.after)
@@ -523,6 +525,9 @@ async fn audit_node_locks(
         let audit = checks
             .node_lock(&directory, manager, &program, policy, bar.as_ref())
             .await;
+        if let Some(lock) = crate::node_lock::audited_lockfile(&directory, manager) {
+            tx.record_exemptions(&lock, audit.exemptions.clone());
+        }
         if audit.has_failures() {
             failures.push(node_age_failure(&directory, &audit));
         }

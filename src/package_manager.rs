@@ -386,6 +386,27 @@ impl SystemPackageManager {
             (_, InstallScope::Full) => {}
             _ => return Err("Invalid or empty package-manager update scope".into()),
         }
+        if policy.cutoff().is_some() && matches!(pm, "pnpm" | "bun") {
+            let start = args.len();
+            for rule in &policy.exemptions.packages {
+                if rule.source != crate::update::Source::Npm {
+                    continue;
+                }
+                let selector = match &rule.version {
+                    Some(version) => format!("{}@{version}", rule.package),
+                    None => rule.package.clone(),
+                };
+                if pm == "pnpm" {
+                    args.push(format!("--config.minimumReleaseAgeExclude={selector}"));
+                } else {
+                    args.extend(["--minimum-release-age-excludes".into(), selector]);
+                }
+            }
+            // pnpm 10 は 1 回だと配列として解釈しない。同じ値を繰り返せば対象を増やさず配列になる。
+            if pm == "pnpm" && args.len() == start + 1 {
+                args.push(args[start].clone());
+            }
+        }
         Ok(args)
     }
 
@@ -1361,6 +1382,40 @@ mod tests {
                 "wrapper --gradle-version 9.8.0",
                 "wrapper --gradle-version 9.8.0"
             ]
+        );
+    }
+
+    #[test]
+    fn scoped_registry_exemptions_reach_pnpm_install_refresh_and_bun() {
+        let config:crate::global_config::GlobalConfig=toml::from_str("[age_exempt]\npackages=[{source='npm',package='@team/abc',version='1.0.1'},{source='mise',package='pnpm'}]").unwrap();
+        let mut policy = crate::update::AgePolicy {
+            min_age: Some(std::time::Duration::from_secs(604800)),
+            evaluated_at: chrono::Utc::now(),
+            exemptions: config.age_exempt,
+        };
+        let pm = SystemPackageManager::new();
+        for scope in [InstallScope::Full, InstallScope::Refresh] {
+            let args = pm.scoped_install_args("pnpm", &policy, &scope).unwrap();
+            assert_eq!(
+                args.iter()
+                    .filter(|s| s.starts_with("--config."))
+                    .collect::<Vec<_>>(),
+                vec!["--config.minimumReleaseAgeExclude=@team/abc@1.0.1"; 2]
+            );
+        }
+        let args = pm
+            .scoped_install_args("bun", &policy, &InstallScope::Full)
+            .unwrap();
+        assert!(args.ends_with(&[
+            "--minimum-release-age-excludes".into(),
+            "@team/abc@1.0.1".into()
+        ]));
+        policy.min_age = None;
+        assert!(
+            !pm.scoped_install_args("pnpm", &policy, &InstallScope::Full)
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("--config."))
         );
     }
 

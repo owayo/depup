@@ -19,6 +19,10 @@ mod mise_registry;
 mod npm;
 mod packagist;
 mod pypi;
+mod pypi_provenance;
+pub(crate) use pypi_provenance::PypiReleases;
+#[cfg(test)]
+pub(crate) use pypi_provenance::Release as PypiRelease;
 mod rubygems;
 pub(crate) mod versions;
 
@@ -34,9 +38,11 @@ pub use github_tags::GitHubTagsAdapter;
 pub use go_proxy::GoProxyAdapter;
 pub use maven_central::MavenCentralAdapter;
 pub use mise_registry::MiseAdapter;
+pub(crate) use mise_registry::is_valid_tool_name;
 pub use npm::NpmAdapter;
 pub use packagist::PackagistAdapter;
 pub use pypi::PyPIAdapter;
+pub(crate) use pypi::is_valid_pypi_package_name;
 pub use rubygems::RubyGemsAdapter;
 
 use crate::domain::Language;

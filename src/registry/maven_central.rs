@@ -301,9 +301,18 @@ impl RegistryAdapter for MavenCentralAdapter {
         // 一覧には版ごとの日時がないため、judge が最終判断をする前に、選んだ候補の
         // 公開日を POM から取得する。
         let mut versions = sources
-            .keys()
-            .cloned()
-            .map(VersionInfo::undated)
+            .iter()
+            .map(|(version, repository)| {
+                use crate::update::Source;
+                let mut info = VersionInfo::undated(version);
+                info.maven_source = match repository.as_str() {
+                    MAVEN_CENTRAL_URL => Some(Source::MavenCentral),
+                    GOOGLE_MAVEN_URL => Some(Source::GoogleMaven),
+                    GRADLE_PLUGIN_PORTAL_URL => Some(Source::GradlePlugins),
+                    _ => None,
+                };
+                info
+            })
             .collect::<Vec<_>>();
         versions.sort();
         // 検証済みの完全な一覧だけを反映し、古い取得元の対応表を置き換える。

@@ -1989,7 +1989,7 @@ fn test_pick_older_within_age_basic() {
     ];
     let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
     assert_eq!(
-        pick_older_within_age(&versions, "1.5.0", cutoff, &Default::default()).as_deref(),
+        pick_older_within_age("sample", &versions, "1.5.0", cutoff, &Default::default()).as_deref(),
         Some("1.4.9"),
     );
 }
@@ -1999,7 +1999,9 @@ fn test_pick_older_within_age_returns_none_when_all_newer() {
     // 全候補が age 違反または現バージョン以上
     let versions = vec![version_at("1.5.0", 3), version_at("1.6.0", 1)];
     let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
-    assert!(pick_older_within_age(&versions, "1.5.0", cutoff, &Default::default()).is_none());
+    assert!(
+        pick_older_within_age("sample", &versions, "1.5.0", cutoff, &Default::default()).is_none()
+    );
 }
 
 #[test]
@@ -2012,7 +2014,7 @@ fn test_pick_older_within_age_skips_prereleases() {
     ];
     let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
     assert_eq!(
-        pick_older_within_age(&versions, "1.5.0", cutoff, &Default::default()).as_deref(),
+        pick_older_within_age("sample", &versions, "1.5.0", cutoff, &Default::default()).as_deref(),
         Some("1.4.9"),
     );
 }
@@ -2028,7 +2030,7 @@ fn test_pick_older_within_age_picks_latest_eligible() {
     ];
     let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
     assert_eq!(
-        pick_older_within_age(&versions, "2.0.0", cutoff, &Default::default()).as_deref(),
+        pick_older_within_age("sample", &versions, "2.0.0", cutoff, &Default::default()).as_deref(),
         Some("1.4.9"),
     );
 }
@@ -2039,7 +2041,7 @@ fn test_pick_older_within_age_ignores_same_version() {
     let versions = vec![version_at("1.4.0", 30), version_at("1.5.0", 3)];
     let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
     assert_eq!(
-        pick_older_within_age(&versions, "1.5.0", cutoff, &Default::default()).as_deref(),
+        pick_older_within_age("sample", &versions, "1.5.0", cutoff, &Default::default()).as_deref(),
         Some("1.4.0"),
     );
 }
@@ -2057,6 +2059,7 @@ fn test_rollback_target_prefers_judge_choice() {
     let preferred = vec!["1.4.5".to_string()];
     assert_eq!(
         rollback_target(
+            "sample",
             &versions,
             "1.5.0",
             cutoff,
@@ -2089,6 +2092,7 @@ fn test_rollback_target_falls_back_when_judge_choice_is_unusable() {
     ] {
         assert_eq!(
             rollback_target(
+                "sample",
                 &versions,
                 "1.5.0",
                 cutoff,
@@ -2102,7 +2106,16 @@ fn test_rollback_target_falls_back_when_judge_choice_is_unusable() {
         );
     }
     assert_eq!(
-        rollback_target(&versions, "1.5.0", cutoff, None, None, &Default::default()).as_deref(),
+        rollback_target(
+            "sample",
+            &versions,
+            "1.5.0",
+            cutoff,
+            None,
+            None,
+            &Default::default()
+        )
+        .as_deref(),
         Some("1.4.9"),
     );
 }
@@ -2119,6 +2132,7 @@ fn test_rollback_target_picks_highest_usable_judge_choice() {
     let preferred = vec!["1.4.0".to_string(), "1.4.5".to_string()];
     assert_eq!(
         rollback_target(
+            "sample",
             &versions,
             "1.5.0",
             cutoff,
@@ -2146,6 +2160,7 @@ fn test_rollback_target_does_not_go_below_version_locked_before_install() {
     let before = vec!["1.50.0".to_string()];
     assert_eq!(
         rollback_target(
+            "sample",
             &versions,
             "1.53.1",
             cutoff,
@@ -2160,6 +2175,7 @@ fn test_rollback_target_does_not_go_below_version_locked_before_install() {
     let before = vec!["0.9.0".to_string()];
     assert_eq!(
         rollback_target(
+            "sample",
             &versions,
             "1.53.1",
             cutoff,
@@ -2287,6 +2303,7 @@ fn test_rollback_target_returns_to_version_locked_before_install() {
     let before = vec!["1.50.0".to_string()];
     assert_eq!(
         rollback_target(
+            "sample",
             &versions,
             "1.50.1",
             cutoff,
@@ -2301,6 +2318,7 @@ fn test_rollback_target_returns_to_version_locked_before_install() {
     let only_young = vec![version_at("1.50.0", 5), version_at("1.50.1", 2)];
     assert_eq!(
         rollback_target(
+            "sample",
             &only_young,
             "1.50.1",
             cutoff,
@@ -2320,6 +2338,7 @@ fn an_unavailable_baseline_does_not_allow_another_semver_series() {
     let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
     assert!(
         rollback_target(
+            "sample",
             &versions,
             "0.8.4",
             cutoff,
@@ -2335,7 +2354,18 @@ fn an_unavailable_baseline_does_not_allow_another_semver_series() {
 fn a_new_crate_is_not_rolled_back_across_semver_series() {
     let versions = vec![version_at("0.7.9", 90), version_at("0.8.4", 2)];
     let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
-    assert!(rollback_target(&versions, "0.8.4", cutoff, None, None, &Default::default()).is_none());
+    assert!(
+        rollback_target(
+            "sample",
+            &versions,
+            "0.8.4",
+            cutoff,
+            None,
+            None,
+            &Default::default()
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -2349,6 +2379,7 @@ fn an_available_baseline_still_prevents_going_below_the_preinstall_version() {
     let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
     assert_eq!(
         rollback_target(
+            "sample",
             &versions,
             "0.8.4",
             cutoff,

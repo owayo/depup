@@ -13,22 +13,49 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) fn read_mise_change_limits(
     project: &Path,
 ) -> Result<BTreeMap<String, ChangeLevel>, String> {
-    #[derive(Default, Deserialize)]
-    #[serde(default, deny_unknown_fields)]
-    struct ProjectConfig {
-        mise: MiseConfig,
-    }
+    Ok(read_project_config(project)?.mise.max_change)
+}
 
-    #[derive(Default, Deserialize)]
-    #[serde(default, deny_unknown_fields)]
-    struct MiseConfig {
-        max_change: BTreeMap<String, ChangeLevel>,
+pub(crate) fn age_limits(
+    project: &Path,
+) -> Result<Option<Vec<crate::update::TrustedPackage>>, String> {
+    let mut rules = read_project_config(project)?
+        .age_exempt
+        .map(|table| table.packages);
+    if let Some(packages) = &mut rules
+        && !packages.iter_mut().all(|p| p.validate())
+    {
+        return Err("invalid age_exempt.packages in .depup.toml".into());
     }
+    Ok(rules)
+}
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgeLimits {
+    packages: Vec<crate::update::TrustedPackage>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProjectConfig {
+    age_exempt: Option<AgeLimits>,
+    mise: MiseConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MiseConfig {
+    max_change: BTreeMap<String, ChangeLevel>,
+}
+
+fn read_project_config(project: &Path) -> Result<ProjectConfig, String> {
     let path = project.join(".depup.toml");
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectConfig::default());
+        }
         Err(error) => {
             return Err(format!(
                 "cannot read {}: {error}",
@@ -38,7 +65,6 @@ pub(crate) fn read_mise_change_limits(
     };
     let (_, body) = crate::manifest::split_utf8_bom(&content);
     toml::from_str::<ProjectConfig>(body)
-        .map(|config| config.mise.max_change)
         .map_err(|error| format!("invalid {}: {error}", crate::user_path::display(&path)))
 }
 

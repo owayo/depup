@@ -88,6 +88,7 @@ pub struct InstallTransactions {
     units: Vec<Unit>,
     task_units: Vec<usize>,
     files: BTreeMap<PathBuf, FileRecord>,
+    lock_exemptions: BTreeMap<PathBuf, Vec<crate::domain::LockAgeExemption>>,
     node_managers: BTreeMap<PathBuf, (PathBuf, &'static str)>,
     /// mise が入れ直したパッケージマネージャーの実体。監査と最終検証も同じ実体で読む
     resolved_managers: ResolvedManagers,
@@ -140,6 +141,7 @@ impl FailedUnit {
 #[derive(Default)]
 pub struct RollbackReport {
     units: Vec<FailedUnit>,
+    lock_exemptions: BTreeMap<PathBuf, Vec<crate::domain::LockAgeExemption>>,
     node_managers: BTreeMap<PathBuf, (PathBuf, &'static str)>,
     resolved_managers: ResolvedManagers,
 }
@@ -176,6 +178,7 @@ impl InstallTransactions {
             task_units: vec![],
             files: BTreeMap::new(),
             node_managers: BTreeMap::new(),
+            lock_exemptions: Default::default(),
             resolved_managers: ResolvedManagers::default(),
             mise_recovery_boundary,
             linked_mise_started: false,
@@ -404,6 +407,9 @@ impl InstallTransactions {
         }
         if manager == "uv" {
             self.attach_uv_scope(&mut task, &effective_dir, result, boundary, roots);
+            if let Some(lock) = &mut task.uv_lock {
+                lock.policy = job.policy.clone().ok();
+            }
         }
         if manager == "mise" {
             self.attach_mise_scope(&mut task, &effective_dir, &job.manifests, result);
@@ -446,7 +452,11 @@ impl InstallTransactions {
             }
         };
         if let Ok(Some(command)) = &mut task.command {
-            task.uv_lock = uv_lock::Normalization::prepare(scope.root.join("uv.lock"), command);
+            task.uv_lock = uv_lock::Normalization::prepare(
+                scope.root.join("uv.lock"),
+                command,
+                scope.members.clone(),
+            );
         }
         let recovery_boundary = identity(boundary);
         for name in ["pyproject.toml", "uv.lock"] {
@@ -727,6 +737,18 @@ impl InstallTransactions {
             .filter_map(|task| task.command.as_ref().ok().and_then(Option::as_ref))
     }
 
+    pub(super) async fn prepare_uv(&mut self, orchestrator: &crate::orchestrator::Orchestrator) {
+        for (index, task) in self.tasks.iter_mut().enumerate() {
+            let unit = &mut self.units[self.task_units[index]];
+            if unit.failure.is_none()
+                && let Some(lock) = &mut task.uv_lock
+                && let Err(error) = lock.configure(orchestrator).await
+            {
+                unit.failure = Some(error);
+            }
+        }
+    }
+
     pub fn execute(&mut self, mut runner: impl FnMut(&PreparedInstall) -> InstallResult) {
         self.execute_linked_mise(&mut runner);
         for index in 0..self.tasks.len() {
@@ -889,13 +911,20 @@ impl InstallTransactions {
             if !self.run_step(index, &normalization.resolve, runner) {
                 return;
             }
-            let resolved = match normalization.snapshot(&self.files) {
+            let mut resolved = match normalization.snapshot(&self.files) {
                 Ok(resolved) => resolved,
                 Err(error) => {
                     self.units[unit].failure = Some(error);
                     return;
                 }
             };
+            match normalization.verify(&mut resolved) {
+                Ok(entries) => self.record_exemptions(&normalization.lock, entries),
+                Err(error) => {
+                    self.units[unit].failure = Some(error);
+                    return;
+                }
+            }
             if !self.run_step(index, &normalization.normalize, runner) {
                 return;
             }
@@ -1013,6 +1042,16 @@ impl InstallTransactions {
         }
     }
 
+    pub(super) fn record_exemptions(
+        &mut self,
+        path: &Path,
+        entries: Vec<crate::domain::LockAgeExemption>,
+    ) {
+        if !entries.is_empty() {
+            self.lock_exemptions.insert(identity(path), entries);
+        }
+    }
+
     pub(super) fn pending_report(&self) -> RollbackReport {
         RollbackReport {
             units: self
@@ -1030,6 +1069,7 @@ impl InstallTransactions {
                     })
                 })
                 .collect(),
+            lock_exemptions: Default::default(),
             node_managers: self.node_managers.clone(),
             resolved_managers: self.resolved_managers.clone(),
         }
@@ -1381,6 +1421,7 @@ impl InstallTransactions {
                 skipped,
             });
         }
+        report.lock_exemptions = self.lock_exemptions;
         report.node_managers = self.node_managers;
         report.resolved_managers = self.resolved_managers;
         report
@@ -1650,6 +1691,11 @@ impl RollbackReport {
     }
 
     pub fn mark_summary(&self, summary: &mut UpdateSummary) {
+        for (lock, entries) in &self.lock_exemptions {
+            if !self.holds(lock) {
+                summary.lock_age_exemptions.extend_from_slice(entries);
+            }
+        }
         for unit in &self.units {
             let incomplete = if unit.recovered() {
                 ""

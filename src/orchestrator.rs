@@ -189,6 +189,7 @@ pub struct Orchestrator {
     evaluated_at: chrono::DateTime<chrono::Utc>,
     /// レジストリリクエスト用HTTPクライアント
     client: HttpClient,
+    pypi_releases: tokio::sync::Mutex<BTreeMap<String, Arc<crate::registry::PypiReleases>>>,
     /// crates.io の 1 リクエスト/秒 間隔を実行全体で共有する状態。
     /// アダプタごとに持たせるとマニフェスト境界やフェーズ境界で間隔がリセットされる
     crates_io_rate_limit: Arc<CratesIoRateLimit>,
@@ -426,6 +427,7 @@ impl Orchestrator {
             args,
             evaluated_at: chrono::Utc::now(),
             client,
+            pypi_releases: Default::default(),
             crates_io_rate_limit: Arc::new(CratesIoRateLimit::new()),
             versions: crate::registry::versions::VersionFetcher::new(
                 DEFAULT_CONCURRENCY,
@@ -1209,12 +1211,25 @@ impl Orchestrator {
         } = manifest;
         let osv_baselines = self.osv_baselines(info, &dependencies).await;
         let dir = info.path.parent().unwrap_or(&self.args.path);
-        let (filter, policy, notices) =
+        let (mut filter, policy, notices) =
             self.manifest_filter(dir, info.language)
                 .map_err(|message| OrchestratorError::ManifestParseError {
                     path: info.path.display().to_string(),
                     message,
                 })?;
+        if info.language == Language::Python
+            && !filter.age_exempt.is_empty()
+            && skip_reason.is_none()
+            && let Some(cutoff) = policy.cutoff()
+        {
+            let names: BTreeSet<_> = dependencies
+                .iter()
+                .filter(|dep| filter.package_filter_skip_reason(dep).is_none())
+                .map(|dep| crate::manifest::normalize_python_package_name(&dep.name))
+                .collect();
+            self.prepare_pypi(&mut filter.age_exempt, cutoff, Some(&names))
+                .await;
+        }
         // 設定を確かめてから通知する。止めたマニフェストについて、採らなかった設定を
         // 使うような通知を出さない (#167)
         for notice in unseen_notices(shown_notices, notices) {
@@ -1245,11 +1260,11 @@ impl Orchestrator {
             None
         };
         if filter.min_age.is_some()
-            && !filter.age_exempt.is_empty()
+            && !filter.age_exempt.github.is_empty()
             && !dependencies.is_empty()
             && !matches!(
                 info.language,
-                Language::Rust | Language::Go | Language::Swift
+                Language::Rust | Language::Go | Language::Swift | Language::Python
             )
         {
             progress.suspend(|| eprintln!(
@@ -1278,7 +1293,10 @@ impl Orchestrator {
             })
             .collect();
         let adapter: Arc<dyn RegistryAdapter + Send + Sync> = if info.language == Language::Mise {
-            Arc::new(MiseAdapter::for_project(dir, policy.cutoff()))
+            Arc::new(
+                MiseAdapter::for_project(dir, policy.cutoff())
+                    .with_exemptions(policy.exemptions.clone()),
+            )
         } else if info.language == Language::Java {
             Arc::new(MavenCentralAdapter::for_manifest(
                 self.client.clone(),
@@ -1494,7 +1512,68 @@ impl Orchestrator {
             policy.min_age = policy.min_age.max(Some(age));
             policy.exemptions = crate::update::AgeExemptions::default();
         }
+        if language == Language::Python && policy.min_age.is_some() {
+            crate::manifest::native_age::restrict_pypi(&scope_dir, &mut policy.exemptions);
+        }
+        if language == Language::Node
+            && policy
+                .exemptions
+                .packages
+                .iter()
+                .any(|p| p.source == crate::update::Source::Npm)
+        {
+            let sources = crate::registry_sources::NodeSources::for_exemptions(dir, &root);
+            policy.exemptions.packages.retain(|p| {
+                p.source != crate::update::Source::Npm
+                    || sources.verdict(&p.package) == crate::registry_sources::Verdict::Public
+            });
+        }
         Ok(policy)
+    }
+
+    /// 直接依存の判定と、共有ライブラリの依存も含む uv の解決で同じ証拠を使う。
+    pub(crate) async fn prepare_pypi(
+        &self,
+        rules: &mut crate::update::AgeExemptions,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        direct: Option<&BTreeSet<String>>,
+    ) {
+        use crate::update::Source;
+        let names: BTreeSet<_> = rules
+            .packages
+            .iter()
+            .chain(
+                rules
+                    .limits
+                    .iter()
+                    .flatten()
+                    .filter(|_| !rules.github.is_empty()),
+            )
+            .filter(|p| {
+                p.source == Source::Pypi && direct.is_none_or(|names| names.contains(&p.package))
+            })
+            .map(|p| p.package.clone())
+            .collect();
+        for name in names {
+            let mut cache = self.pypi_releases.lock().await;
+            if !cache.contains_key(&name) {
+                let releases = crate::registry::PypiReleases::fetch(
+                    &self.client,
+                    &name,
+                    cutoff,
+                    self.evaluated_at,
+                    !rules.github.is_empty(),
+                )
+                .await;
+                if releases.is_none() {
+                    eprintln!(
+                        "Warning: PyPI metadata unavailable for {name}. Keeping the normal age cutoff."
+                    );
+                }
+                cache.insert(name.clone(), Arc::new(releases.unwrap_or_default()));
+            }
+            rules.pypi.insert(name.clone(), cache[&name].clone());
+        }
     }
 
     /// member 内で起動した場合も、cargo が実際に更新する workspace lock を監査する。
@@ -1541,13 +1620,10 @@ impl Orchestrator {
             .collect()
     }
 
-    /// mise の `minimum_release_age_excludes` は depup 側では解釈しないため、
+    /// mise の `minimum_release_age_excludes` は depup の許可設定に取り込まない。
     /// 設定されている場合に一度だけ注意を促す。
     ///
-    /// mise は excludes に挙げたツールを age 制約から外すが、depup は
-    /// 全ツールへ一律に age を適用する。両者の食い違い (depup では「更新なし」
-    /// なのに `mise install` では新しい版が入る、など) を黙って起こさないよう、
-    /// 差があること自体を伝える。
+    /// age の例外は depup の利用者設定にあるものだけを適用する。
     fn mise_age_excludes_warning(&self) -> Option<String> {
         use colored::Colorize as _;
         if !has_mise_config(&self.args.path) {
@@ -1558,7 +1634,7 @@ impl Orchestrator {
             return None;
         }
         let msg = format!(
-            "⚠ mise's minimum_release_age_excludes ({}) is not applied by depup: age is enforced for all tools",
+            "⚠ mise's minimum_release_age_excludes ({}) is not applied by depup: configure age_exempt.packages separately",
             mise.minimum_release_age_excludes.join(", ")
         );
         Some(msg.yellow().to_string())
@@ -1581,7 +1657,7 @@ impl Orchestrator {
         let publishers_required = self
             .global_config
             .as_ref()
-            .is_some_and(|config| !config.age_exempt.is_empty());
+            .is_some_and(|config| !config.age_exempt.github.is_empty());
         CratesIoAdapter::with_rate_limit(self.client.clone(), self.crates_io_rate_limit.clone())
             .requiring_publishers(publishers_required)
     }
@@ -1781,7 +1857,7 @@ impl Orchestrator {
                     "selected Maven version {selected} is absent from metadata"
                 ));
             };
-            if info.released_at.is_some() {
+            if info.released_at.is_some() || judge.exempts_age(dep, info) {
                 return Ok(versions);
             }
             let date = self
@@ -1958,7 +2034,9 @@ impl Orchestrator {
 
         // 同期先の候補にも judge と同じ解決済み age を適用する
         // (同期が age ポリシーを迂回して新しすぎるバージョンを書かないように)
-        let npm_policy = self.resolved_age_policy_for(project_dir);
+        let npm_policy = self
+            .resolved_age_policy_for_language(project_dir, Language::Node)
+            .ok()?;
         let crate_policy = self.resolved_age_policy_for(&project_dir.join("src-tauri"));
         let cutoff = npm_policy.cutoff();
         let crate_cutoff = crate_policy.cutoff();
@@ -1996,6 +2074,13 @@ impl Orchestrator {
         let npm_pkg_name = TAURI_NPM_PACKAGES[0];
         for (manifest_idx, result_idx, original, current) in npm_packages {
             let pkg_name = original.package_name();
+            let dir = summary.manifests[*manifest_idx]
+                .path
+                .parent()
+                .unwrap_or(&self.args.path);
+            let Ok(policy) = self.resolved_age_policy_for_language(dir, Language::Node) else {
+                continue;
+            };
             let pkg_target = if pkg_name == npm_pkg_name {
                 Some(target.to_string())
             } else {
@@ -2010,14 +2095,7 @@ impl Orchestrator {
                                     cutoff,
                                     Language::Node,
                                     pkg_name,
-                                    &self
-                                        .resolved_age_policy_for(
-                                            summary.manifests[*manifest_idx]
-                                                .path
-                                                .parent()
-                                                .unwrap_or(&self.args.path),
-                                        )
-                                        .exemptions,
+                                    &policy.exemptions,
                                 );
                                 pick_sync_version(&vs, target)
                             }
@@ -2030,13 +2108,26 @@ impl Orchestrator {
             let Some(pkg_target) = pkg_target else {
                 continue;
             };
+            let mut exemption = None;
+            if let Some(cutoff) = cutoff
+                && let Some(reason) =
+                    policy
+                        .exemptions
+                        .explicit(crate::update::Source::Npm, pkg_name, &pkg_target)
+                && let Ok(versions) = self.fetch_versions(&*npm_adapter, pkg_name).await
+                && versions.iter().any(|info| {
+                    info.version == pkg_target && info.released_at.is_none_or(|date| date > cutoff)
+                })
+            {
+                exemption = Some(reason);
+            }
             apply_sync_adjustment(
                 summary,
                 *manifest_idx,
                 *result_idx,
                 original,
                 pkg_target,
-                None,
+                exemption,
             );
         }
     }
@@ -3676,6 +3767,48 @@ mod tests {
     }
 
     #[test]
+    fn package_exemptions_are_withheld_from_alternate_registries_and_native_age_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut args = CliArgs::parse_from(["depup"]);
+        args.path = root.into();
+        let config=toml::from_str("[age_exempt]\npackages=[{source='npm',package='@team/pkg'},{source='pypi',package='sample'},{source='mise',package='pnpm'}]").unwrap();
+        let runner = Orchestrator::new(args)
+            .unwrap()
+            .with_global_config(Some(config));
+        let contains = |lang, source| {
+            runner
+                .resolved_age_policy_for_language(root, lang)
+                .unwrap()
+                .exemptions
+                .packages
+                .iter()
+                .any(|p| p.source == source)
+        };
+        use crate::update::Source;
+        std::fs::write(
+            root.join(".npmrc"),
+            "@team:registry=https://private.example.org/",
+        )
+        .unwrap();
+        assert!(!contains(Language::Node, Source::Npm));
+        for uv in [
+            "index-url='https://private.example.org/simple'",
+            "exclude-newer='1d'",
+            "[sources]\nSample={path='src'}",
+        ] {
+            std::fs::write(root.join("uv.toml"), uv).unwrap();
+            assert!(!contains(Language::Python, Source::Pypi));
+        }
+        std::fs::write(
+            root.join("mise.toml"),
+            "[settings]\nminimum_release_age='1d'",
+        )
+        .unwrap();
+        assert!(!contains(Language::Mise, Source::Mise));
+    }
+
+    #[test]
     fn explicit_project_age_overrides_global_publisher_exemptions() {
         use crate::domain::{VersionSpec, VersionSpecKind};
         let dir = TempDir::new().unwrap();
@@ -3683,6 +3816,7 @@ mod tests {
             age: Some("2w".into()),
             age_exempt: crate::update::AgeExemptions {
                 github: vec!["example-dev".into()],
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3733,6 +3867,7 @@ mod tests {
         let cutoff = chrono::Utc::now() - chrono::Duration::days(14);
         let exemptions = crate::update::AgeExemptions {
             github: vec!["example-dev".into()],
+            ..Default::default()
         };
         let mut young = version_at("1.4.9", 1);
         young.publisher = crate::update::PublisherEvidence::GithubUser {
@@ -3740,12 +3875,13 @@ mod tests {
         };
         let versions = vec![version_at("1.4.5", 30), young, version_at("1.5.0", 1)];
         assert_eq!(
-            pick_older_within_age(&versions, "1.5.0", cutoff, &exemptions).as_deref(),
+            pick_older_within_age("sample", &versions, "1.5.0", cutoff, &exemptions).as_deref(),
             Some("1.4.9")
         );
         let preferred = ["1.4.9".into()];
         assert_eq!(
             rollback_target(
+                "sample",
                 &versions,
                 "1.5.0",
                 cutoff,
@@ -3757,7 +3893,8 @@ mod tests {
             Some("1.4.9")
         );
         assert_eq!(
-            pick_older_within_age(&versions, "1.5.0", cutoff, &Default::default()).as_deref(),
+            pick_older_within_age("sample", &versions, "1.5.0", cutoff, &Default::default())
+                .as_deref(),
             Some("1.4.5")
         );
         assert_eq!(
@@ -5021,6 +5158,7 @@ mod tests {
                     version: "4.17.21".to_string(),
                     released_at: Some(chrono::Utc::now()),
                     publisher: Default::default(),
+                    maven_source: None,
                 }],
             );
         }
