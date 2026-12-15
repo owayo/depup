@@ -1014,7 +1014,11 @@ impl OutputFormatter for TextFormatter {
         }
         // quiet モードではサマリのみ表示
         if self.verbosity == Verbosity::Quiet {
-            return self.format_summary(&result.summary, writer);
+            return self.format_summary_with_pins(
+                &result.summary,
+                result.package_manager_syncs().count(),
+                writer,
+            );
         }
 
         // 各マニフェストをフォーマット
@@ -1146,7 +1150,11 @@ impl OutputFormatter for TextFormatter {
         }
 
         // サマリをフォーマット
-        self.format_summary(&result.summary, writer)?;
+        self.format_summary_with_pins(
+            &result.summary,
+            result.package_manager_syncs().count(),
+            writer,
+        )?;
 
         Ok(())
     }
@@ -1154,6 +1162,25 @@ impl OutputFormatter for TextFormatter {
     fn format_summary(
         &self,
         summary: &UpdateSummary,
+        writer: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        self.format_summary_with_pins(summary, 0, writer)
+    }
+
+    fn format_manifest(
+        &self,
+        manifest: &ManifestUpdateResult,
+        writer: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        self.format_manifest_grouped(manifest, writer)
+    }
+}
+
+impl TextFormatter {
+    fn format_summary_with_pins(
+        &self,
+        summary: &UpdateSummary,
+        pins: usize,
         writer: &mut dyn Write,
     ) -> std::io::Result<()> {
         let prefix = self.dry_run_prefix();
@@ -1196,6 +1223,8 @@ impl OutputFormatter for TextFormatter {
                     self.apply_color(&updates.to_string(), Color::Green),
                     failed_display
                 )?;
+            } else if pins > 0 {
+                writeln!(writer, "{prefix}{pins} packageManager pin(s) synchronized")?;
             } else {
                 writeln!(writer, "{}{}", prefix, self.maybe_dimmed("No updates"))?;
             }
@@ -1233,8 +1262,11 @@ impl OutputFormatter for TextFormatter {
                 self.apply_color(&updates.to_string(), Color::Green),
                 parts.join(", ")
             )?;
-        } else {
+        } else if pins == 0 {
             writeln!(writer, "  {}", self.maybe_dimmed("No packages updated"))?;
+        }
+        if pins > 0 {
+            writeln!(writer, "  {pins} packageManager pin(s) synchronized")?;
         }
 
         // 書き込めなかった更新 (理由は各更新行の末尾にも出る)
@@ -1313,14 +1345,6 @@ impl OutputFormatter for TextFormatter {
         }
 
         Ok(())
-    }
-
-    fn format_manifest(
-        &self,
-        manifest: &ManifestUpdateResult,
-        writer: &mut dyn Write,
-    ) -> std::io::Result<()> {
-        self.format_manifest_grouped(manifest, writer)
     }
 }
 

@@ -456,7 +456,7 @@ async fn run_with(
     progress.finish_and_clear();
     let report = tx.rollback();
     let report_error = report.print(&mut std::io::stderr(), args.verbose).err();
-    report.mark_summary(&mut result.summary);
+    report.mark_result(result);
     rollback_osv.warn(orchestrator, result, args.quiet).await;
     if jobs.is_empty() {
         result.summary.lock_refreshes.push(LockRefreshResult {

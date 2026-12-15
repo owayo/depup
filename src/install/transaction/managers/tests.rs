@@ -1,5 +1,7 @@
 use super::*;
-use crate::domain::{Dependency, ManifestUpdateResult, SkipReason, VersionSpec, VersionSpecKind};
+use crate::domain::{
+    Dependency, ManifestUpdateResult, SkipReason, UpdateResult, VersionSpec, VersionSpecKind,
+};
 use crate::orchestrator::OrchestratorResult;
 use crate::test_support::exec::{launchable, same_program};
 use crate::test_support::mise::current_tools;

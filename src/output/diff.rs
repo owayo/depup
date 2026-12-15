@@ -212,6 +212,13 @@ impl OutputFormatter for DiffFormatter {
         // 最後にサマリを書く。件数はテキスト・JSON の出力と同じく、書き込めなかった更新を
         // 含めずに別に数える (hunk の無い更新、たとえば Cargo.lock だけが変わる git 依存も数える)
         let updates = result.summary.total_updates();
+        let pins = result.package_manager_syncs().count();
+        if pins > 0 {
+            writeln!(
+                writer,
+                "{prefix}# {pins} packageManager pin(s) would be synchronized"
+            )?;
+        }
         writeln!(
             writer,
             "{}# {} package(s) would be updated{}",

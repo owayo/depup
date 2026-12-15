@@ -478,6 +478,56 @@ esac
 }
 
 #[test]
+fn latest_mise_pin_repairs_only_an_eligible_package_manager() {
+    let project = MiseProject::new();
+    project.stub_package_manager_versions();
+    let config = "[tools]\nbun = '12.18.0'\n";
+    let manifest = project.project.join("mise.toml");
+    let package = project.project.join("package.json");
+    fs::write(&manifest, config).unwrap();
+    for (pin, flags, warning) in [
+        ("bun@12.15.0", vec!["--max-change", "patch"], "--max-change"),
+        ("bun@12.15.0+sha512.abc", vec![], "checksum"),
+        ("bun@12.19.0", vec![], "newer"),
+        ("bun@12.15.0", vec!["--exclude", "bun"], ""),
+        ("pnpm@12.15.0", vec![], ""),
+    ] {
+        let before = format!(r#"{{"packageManager":"{pin}"}}"#);
+        fs::write(&package, &before).unwrap();
+        let report = project.run(
+            project
+                .mise_command()
+                .args(["--no-age", "--json"])
+                .args(flags),
+        );
+        assert!(report.get("package_manager_syncs").is_none(), "{report}");
+        assert!(report["errors"].to_string().contains(warning), "{report}");
+        assert_eq!(fs::read_to_string(&package).unwrap(), before);
+    }
+    let before = r#"{"packageManager":"bun@12.15.0"}"#;
+    fs::write(&package, before).unwrap();
+    for flags in [vec!["--dry-run"], vec!["--install"]] {
+        let report = project.run(
+            project
+                .command_for("bun")
+                .args(["--no-age", "--json"])
+                .args(&flags),
+        );
+        assert_eq!(report["package_manager_syncs"][0]["to"], "bun@12.18.0");
+        assert_eq!(report["summary"]["updates"], 0);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), config);
+        let expected = if flags.contains(&"--dry-run") {
+            before.to_string()
+        } else {
+            before.replace("12.15.0", "12.18.0")
+        };
+        assert_eq!(fs::read_to_string(&package).unwrap(), expected);
+    }
+    let report = project.run(project.command_for("bun").args(["--no-age", "--json"]));
+    assert!(report.get("package_manager_syncs").is_none());
+}
+
+#[test]
 fn mise_package_manager_keeps_checksummed_and_unrelated_fields() {
     let project = MiseProject::new();
     project.stub_package_manager_versions();

@@ -6,7 +6,7 @@
 //! `mise install` の後に Node のジョブのディレクトリで mise に解決し直させ、その実体を
 //! install から最終検証まで使う。
 use super::identity;
-use crate::domain::{Language, UpdateResult};
+use crate::domain::Language;
 use crate::manifest::{mise_package_manager, mise_project_directory};
 use crate::orchestrator::OrchestratorResult;
 use crate::package_manager::{PreparedInstall, ResolvedManager, resolve_program};
@@ -23,26 +23,36 @@ pub(super) struct Declaration {
     pub manager: &'static str,
 }
 
-/// 書き込みに成功した mise の更新のうち、Node のパッケージマネージャーの宣言。
+/// mise の版を更新した宣言と、既存の固定版に packageManager をそろえた宣言。
 pub(super) fn updated_declarations(result: &OrchestratorResult) -> Vec<Declaration> {
     result
         .summary
         .manifests
         .iter()
-        .filter(|manifest| manifest.language == Language::Mise && manifest.modified)
+        .filter(|manifest| manifest.language == Language::Mise)
         .flat_map(|manifest| {
-            manifest.results.iter().filter_map(|item| match item {
-                UpdateResult::Update {
-                    dependency,
-                    write_error: None,
-                    ..
-                } => Some(Declaration {
-                    config: identity(&manifest.path),
-                    project: identity(mise_project_directory(&manifest.path)),
-                    manager: mise_package_manager(&dependency.name)?,
-                }),
-                _ => None,
-            })
+            let synced = result
+                .write_results
+                .iter()
+                .find(|write| write.path == manifest.path)
+                .and_then(|write| write.package_manager_sync.as_ref());
+            manifest
+                .results
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, item)| {
+                    let updated =
+                        manifest.modified && item.is_update() && item.write_error().is_none();
+                    let synchronized = synced.is_some_and(|sync| sync.source_index == index);
+                    if !updated && !synchronized {
+                        return None;
+                    }
+                    Some(Declaration {
+                        config: identity(&manifest.path),
+                        project: identity(mise_project_directory(&manifest.path)),
+                        manager: mise_package_manager(&item.dependency().name)?,
+                    })
+                })
         })
         .collect()
 }

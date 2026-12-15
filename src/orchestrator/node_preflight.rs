@@ -2,7 +2,7 @@
 
 use super::{OrchestratorError, tauri_project_directory};
 use crate::cargo_scope::{CargoMembership, CargoRoot};
-use crate::domain::{Language, ManifestUpdateResult, UpdateResult, UpdateSummary};
+use crate::domain::{Language, ManifestUpdateResult, UpdateSummary};
 use crate::manifest::ManifestInfo;
 use crate::node_lock::NodeLockAuditResult;
 use crate::node_scope::{node_resolution_directory, node_scopes};
@@ -26,13 +26,7 @@ pub(super) async fn pin_baselines(
 ) -> BTreeMap<PathBuf, crate::node_lock::PinBaseline> {
     let mut baselines = BTreeMap::new();
     for manifest in summary.by_language(Language::Mise) {
-        let updates_pnpm = manifest.results.iter().any(|result| match result {
-            UpdateResult::Update { dependency, .. } => {
-                crate::manifest::mise_package_manager(&dependency.name) == Some("pnpm")
-            }
-            _ => false,
-        });
-        if !updates_pnpm || skip.contains(&manifest.path) {
+        if skip.contains(&manifest.path) {
             continue;
         }
         let Some(project) = manifests
@@ -42,10 +36,12 @@ pub(super) async fn pin_baselines(
         else {
             continue;
         };
-        if !pins
-            .get(project)
-            .is_some_and(|pin| pin.starts_with("pnpm@"))
-        {
+        let Some(current) = pins.get(project).and_then(|pin| pin.strip_prefix("pnpm@")) else {
+            continue;
+        };
+        if !manifest.results.iter().any(|item| {
+            matches!(crate::manifest::mise_pin_target(item), Some(("pnpm", target)) if target != current)
+        }) {
             continue;
         }
         let directory = node_resolution_directory(&project.join("package.json"));
