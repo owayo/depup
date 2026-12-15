@@ -37,17 +37,22 @@ impl BunSettings {
             Err(_) => return Self::default(),
         };
 
-        let seconds = parsed
+        let minimum_release_age = parsed
             .get("install")
             .and_then(|t| t.get("minimumReleaseAge"))
-            .and_then(|v| v.as_integer())
-            .filter(|n| *n >= 0)
-            .map(|n| n as u64);
-
+            .and_then(|value| match value {
+                toml::Value::Integer(seconds) => checked_age((*seconds).try_into().ok()?),
+                // Bun 1.4.4 以降の単位付き表記も mise と同じく m は分。裸の値は秒。
+                toml::Value::String(text) => text
+                    .trim()
+                    .parse()
+                    .ok()
+                    .and_then(checked_age)
+                    .or_else(|| super::mise_settings::parse_mise_duration(text)),
+                _ => None,
+            });
         Self {
-            // chrono の DateTime 範囲を超える巨大値はカットオフ算出で panic するため、
-            // CLI の `--age` と同じ上限で弾く。
-            minimum_release_age: seconds.and_then(checked_age),
+            minimum_release_age,
         }
     }
 }
@@ -102,14 +107,20 @@ minimumReleaseAge = -10
     }
 
     #[test]
-    fn test_parse_string_value_is_ignored() {
-        // bun の仕様は秒の整数値のみ。文字列は無視
-        let content = r#"
-[install]
-minimumReleaseAge = "3d"
-"#;
-        let settings = BunSettings::parse(content);
-        assert!(settings.minimum_release_age.is_none());
+    fn bun_age_accepts_seconds_and_durations() {
+        for (value, seconds) in [
+            ("90m", 5400),
+            ("12 hours", 43200),
+            ("3d", 259200),
+            ("2 weeks", 1209600),
+            ("60", 60),
+        ] {
+            let settings = BunSettings::parse(&format!("[install]\nminimumReleaseAge = '{value}'"));
+            assert_eq!(
+                settings.minimum_release_age,
+                Some(Duration::from_secs(seconds))
+            );
+        }
     }
 
     #[test]

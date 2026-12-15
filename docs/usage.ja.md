@@ -99,7 +99,7 @@ Swift パッケージの版は GitHub Tags API から取得しますが、タグ
 
 ```toml
 [install]
-minimumReleaseAge = 259200  # 秒単位（この例は 3 日）
+minimumReleaseAge = 259200  # 秒単位。Bun 1.4.4 以降は "3d" でも指定可能
 ```
 
 **mise**（`mise.toml` などの `[settings]`。`m` が分を表す点に注意。[mise と age フィルター](ecosystems.ja.md#mise-と-age-フィルター)を参照）
@@ -520,7 +520,7 @@ age フィルターは、depup がマニフェストに書き込むバージョ�
 | Cargo | なし（`cargo update` のあとに depup が `Cargo.lock` を監査する） | 条件を満たさない crates.io のクレートを depup が差し戻す（[下記](#rust-の-cargolock-監査)） |
 | mise | `--minimum-release-age <日時>` と `MISE_MINIMUM_RELEASE_AGE` | 公開日時が分かる前方一致の版を制限する。推移的依存への適用は `npm:`・`pypi:` の未固定依存だけ。完全固定・lock 済みのトップレベルの版には native の制限が効かない |
 | npm | なし | package-lock 形式 2/3 の実際の解決版を install 後に検証する |
-| Bun | なし | age が有効なら、通常の `--install` は Bun プロジェクトの更新を書き込む前に停止する（終了コード 2） |
+| Bun | `--minimum-release-age=<秒>` | Bun が新たに解決する推移依存にも適用。基準日時からの経過時間を秒単位で切り上げて渡す |
 | Yarn | なし | lock の監査は未対応。age が有効なら終了コード 2 で通知する |
 | pip、Poetry、Rye、Pipenv、Go、Bundler、Composer、Gradle、SwiftPM | なし | 適用されない（age フィルターが効くのは直接依存だけ） |
 
@@ -530,11 +530,12 @@ uv では age が有効な場合、`uv lock --exclude-newer <日時>`、一時�
 
 #### Node の lock の監査
 
-age が有効な `--install` では、直接依存・推移依存・開発依存の実際の解決版を検証します。更新がない再実行でも、ほかの install が失敗した場合でも既存 lock を検証します。同じディレクトリにある別の言語の install（`Cargo.toml` の隣の Gemfile など）が失敗した場合も同じです。検証しないのは、失敗して元に戻す単位の lock だけです。lock がなく、install も不要な場合は監査しません。
+pnpm と npm では、age が有効な `--install` で直接依存・推移依存・開発依存の実際の解決版を検証します。更新がない再実行でも、ほかの install が失敗した場合でも既存 lock を検証します。同じディレクトリにある別の言語の install（`Cargo.toml` の隣の Gemfile など）が失敗した場合も同じです。検証しないのは、失敗して元に戻す単位の lock だけです。lock がなく、install も不要な場合は監査しません。
 
 - pnpm: `pnpm list --depth Infinity --lockfile-only --json` で lock の依存グラフを読みます。共有 workspace はルートと全メンバーを含め、最も厳しい設定を使います。必須依存の欠落や CLI の警告があれば未確認扱いにします。
 - npm: 優先される `npm-shrinkwrap.json`、または `package-lock.json` の形式 2/3 の `packages` テーブルを読み、各パッケージと workspace の必須依存の解決先も確認します。
-- Bun の `bun.lock` と `bun.lockb` は公開日監査に未対応です。age が有効な通常の `--install` では、対象のマニフェストを書き換えて Bun を起動する前に、この制約を通知します。Bun が初めて lockfile を作る場合も同様です。独立したプロジェクトの更新は続けます。直接依存を同じ age 条件で更新するには `--install` を外してください。
+- Bun は依存を解決するときに[待ち期間](https://bun.com/docs/pm/cli/install#minimum-release-age)を適用します。depup は `bun.lock` と `bun.lockb` を監査しません。すでに固定された版は残ります。レジストリに公開日時がない版や `minimumReleaseAgeExcludes` に指定したパッケージは、待ち期間を満たさなくても Bun が採用する場合があります。
+- age が有効で Bun の install が必要な場合、書き込み前に `bun install --help` で `--minimum-release-age` への対応を確認します。確認できなければ対象プロジェクトの更新を止めます（終了コード 2）。独立したプロジェクトの更新は続けます。Bun を更新して再実行するか、`--install` を外した後で、対応する Bun を使って案内に出た `bun install --minimum-release-age=<秒>` を実行し、lockfile を更新してください。
 - Yarn と npm の形式 1 は、age が有効なら未対応として終了コード 2 で通知します。
 
 取得元が公開 npm レジストリだと確認できるパッケージだけを照会します。pnpm が生成した依存グラフの URL だけを根拠にせず、実際に有効なレジストリ設定も確認します。alias は実パッケージ名を使います。ローカル・workspace・Git 依存は公開日の監査対象外です。private や取得元が不明のレジストリ依存は、その名前を公開 npm へ送らず未確認として報告します。公開日不明、読み込み・照会の失敗、監査中の lock の変更、180 秒の時間切れも終了コード 2 になります。公開日は更新候補のフィルターと別に検証するため、deprecated や latest 以外のロックされた版も確認できます。

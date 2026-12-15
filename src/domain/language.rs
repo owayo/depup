@@ -153,7 +153,7 @@ impl Language {
     /// 選ばれた場合は direct 依存にしか age 制約がかからないため、`--verbose` で
     /// その旨を通知する。内訳:
     /// - pnpm (Node): v10.16+ の `npm_config_minimum_release_age` env var。
-    ///   npm / yarn / bun には同等の手段が無い
+    /// - Bun (Node): `bun install --minimum-release-age=<秒>` で解決時に適用
     /// - uv (Python): `--exclude-newer`。pip / poetry / rye / pipenv には無い
     /// - cargo (Rust): `cargo update` 後の Cargo.lock 監査 (post-install audit)
     /// - mise: `mise install` へ渡す `MISE_MINIMUM_RELEASE_AGE` env var
@@ -164,7 +164,7 @@ impl Language {
     /// ようにする (match の網羅性検査が効く)。
     pub fn native_transitive_age_package_managers(&self) -> &'static [&'static str] {
         match self {
-            Language::Node => &["pnpm"],
+            Language::Node => &["pnpm", "bun"],
             Language::Python => &["uv"],
             Language::Rust => &["cargo"],
             Language::Mise => &["mise"],
@@ -388,14 +388,15 @@ mod tests {
         // ネイティブ手段あり: pnpm の env var / uv の --exclude-newer /
         // Rust の post-install lock 監査 / mise の env var
         assert!(Language::Node.pm_has_native_transitive_age_support("pnpm"));
+        assert!(Language::Node.pm_has_native_transitive_age_support("bun"));
         assert!(Language::Python.pm_has_native_transitive_age_support("uv"));
         assert!(Language::Rust.pm_has_native_transitive_age_support("cargo"));
         assert!(Language::Mise.pm_has_native_transitive_age_support("mise"));
 
         // 同じ言語でも PM が違えば direct 依存にしか age がかからない。
-        // 言語単位で判定していたときは npm / yarn / bun / pip / poetry などでも
+        // 言語単位で判定していたときは npm / yarn / pip / poetry などでも
         // 「transitive にも効く」と誤って扱われ、通知が出ていなかった
-        for pm in ["npm", "yarn", "bun"] {
+        for pm in ["npm", "yarn"] {
             assert!(
                 !Language::Node.pm_has_native_transitive_age_support(pm),
                 "{pm} は transitive age 非対応"
