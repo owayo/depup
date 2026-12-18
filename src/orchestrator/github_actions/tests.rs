@@ -1,9 +1,11 @@
+use super::sites::{Kind, NOT_COMPOSITE};
 use super::*;
 use crate::orchestrator::Orchestrator;
 use crate::output::{OutputConfig, create_formatter};
 use crate::test_support::http::{serve_responses, serve_routes};
 use clap::Parser;
 use std::fs;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 const JSON: &str = "200 OK\r\nContent-Type: application/json\r\n";
@@ -26,20 +28,61 @@ const TAGS: &str = r#"[
 
 fn project(source: &str) -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let workflows = dir.path().join(".github/workflows");
-    fs::create_dir_all(&workflows).unwrap();
-    let path = workflows.join("test.yml");
-    fs::write(&path, source).unwrap();
+    let path = write(&dir, ".github/workflows/test.yml", source);
     (dir, path)
 }
 
+fn write(dir: &TempDir, relative: &str, source: &str) -> PathBuf {
+    let path = dir.path().join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, source).unwrap();
+    path
+}
+
+/// ルートからの相対パスを、区切りを `/` にそろえて返す。
+fn relative(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap();
+    relative.to_string_lossy().replace('\\', "/")
+}
+
+/// 列挙された対象を「種類 相対パス」の形で返す。
+fn found(root: &Path) -> Vec<String> {
+    targets::targets(root, Limits::DEFAULT)
+        .unwrap()
+        .into_iter()
+        .map(|target| format!("{:?} {}", target.kind, relative(root, &target.path)))
+        .collect()
+}
+
+/// ディレクトリへのリンクを作る。Windows はジャンクションを使う (シンボリックリンクと違い、権限が要らない)。
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        // cmd は `/` をオプションの始まりと読むので、区切りを `\` にそろえて渡す
+        let native = |path: &Path| path.components().collect::<PathBuf>();
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(native(link))
+            .arg(native(target))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
 async fn execute(dir: &TempDir, api: &str, options: &[&str]) -> OrchestratorResult {
+    execute_at(dir.path(), api, options).await
+}
+
+async fn execute_at(root: &Path, api: &str, options: &[&str]) -> OrchestratorResult {
     let mut args = CliArgs::parse_from(
         ["depup", "--github-actions"]
             .into_iter()
             .chain(options.iter().copied()),
     );
-    args.path = dir.path().to_owned();
+    args.path = root.to_owned();
     let runner = Orchestrator::new(args.clone()).unwrap();
     let (filter, _) = runner.build_filter_for(&args.path);
     run(
@@ -272,10 +315,295 @@ async fn global_major_does_not_opt_in_and_patch_limits_minor_updates() {
 
 #[cfg(unix)]
 #[test]
-fn refuses_workflows_that_are_links() {
+fn refuses_workflows_and_action_definitions_that_are_links() {
     let (dir, path) = project("jobs: {}\n");
     std::os::unix::fs::symlink(&path, path.with_file_name("link.yml")).unwrap();
-    assert!(workflows(dir.path()).is_err());
+    assert!(targets::targets(dir.path(), Limits::DEFAULT).is_err());
+
+    for definition in ["action.yaml", ".github/actions/setup/action.yml"] {
+        let dir = tempfile::tempdir().unwrap();
+        let real = write(&dir, "real.yml", "runs: {}\n");
+        let link = dir.path().join(definition);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        // 定義の名前でないリンクは対象外なので、列挙を止めない
+        std::os::unix::fs::symlink(&real, link.with_file_name("notes.yml")).unwrap();
+        assert!(found(dir.path()).is_empty());
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = targets::targets(dir.path(), Limits::DEFAULT).unwrap_err();
+        assert!(error.to_string().contains("regular file"), "{error:#}");
+    }
+}
+
+#[test]
+fn finds_action_definitions_in_the_fixed_locations_only() {
+    let dir = tempfile::tempdir().unwrap();
+    // .github が無くても、ルートの定義は対象になる
+    write(&dir, "action.yaml", "");
+    assert_eq!(found(dir.path()), ["Action action.yaml"]);
+
+    write(&dir, ".github/actions/a/action.yml", "");
+    write(&dir, ".github/actions/b/c/action.yaml", "");
+    write(&dir, ".github/actions/b/c/notes.yml", "");
+    write(&dir, ".github/actions/b/setup.yml", "");
+    write(&dir, ".github/workflows/ci.yaml", "");
+    // ワークフローは直下だけ。決まった場所の外にある定義は、参照されていても対象にしない
+    write(&dir, ".github/workflows/nested/deep.yml", "");
+    write(&dir, "tools/setup/action.yml", "");
+    assert_eq!(
+        found(dir.path()),
+        [
+            "Action .github/actions/a/action.yml",
+            "Action .github/actions/b/c/action.yaml",
+            "Workflow .github/workflows/ci.yaml",
+            "Action action.yaml",
+        ]
+    );
+}
+
+#[test]
+fn skips_dependency_trees_and_nested_git_work_trees() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir, ".github/actions/js/action.yml", "");
+    write(&dir, ".github/actions/js/node_modules/pkg/action.yml", "");
+    write(&dir, ".github/actions/php/vendor/pkg/action.yml", "");
+    // サブモジュール (.git がファイル) と別の clone (.git がディレクトリ) は、定義ごと外す
+    write(&dir, ".github/actions/module/.git", "gitdir: ../x\n");
+    write(&dir, ".github/actions/module/action.yml", "");
+    write(&dir, ".github/actions/module/inner/action.yml", "");
+    write(
+        &dir,
+        ".github/actions/clone/.git/HEAD",
+        "ref: refs/heads/main\n",
+    );
+    write(&dir, ".github/actions/clone/action.yaml", "");
+    assert_eq!(found(dir.path()), ["Action .github/actions/js/action.yml"]);
+}
+
+#[test]
+fn refuses_linked_action_directories_but_not_linked_dependency_trees() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir, "shared/tool/action.yml", "");
+    write(&dir, ".github/actions/local/action.yml", "");
+    let shared = dir.path().join("shared");
+    let actions = dir.path().join(".github/actions");
+    // 依存の置き場は、リンクでも名前で外す
+    link_dir(&shared, &actions.join("local/node_modules"));
+    assert_eq!(
+        found(dir.path()),
+        ["Action .github/actions/local/action.yml"]
+    );
+    // リンクの先の定義を見落としたまま成功にしない
+    link_dir(&shared, &actions.join("shared"));
+    let error = targets::targets(dir.path(), Limits::DEFAULT).unwrap_err();
+    assert!(error.to_string().contains("not a link"), "{error:#}");
+
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir, "shared/tool/action.yml", "");
+    fs::create_dir_all(dir.path().join(".github")).unwrap();
+    link_dir(
+        &dir.path().join("shared"),
+        &dir.path().join(".github/actions"),
+    );
+    let error = targets::targets(dir.path(), Limits::DEFAULT).unwrap_err();
+    assert!(error.to_string().contains("not a link"), "{error:#}");
+}
+
+#[test]
+fn stops_at_the_depth_and_entry_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    // .github/actions が深さ 0。走査する項目は a・b・action.yml の 3 つ
+    write(&dir, ".github/actions/a/b/action.yml", "");
+    let within = |depth, entries| targets::targets(dir.path(), Limits { depth, entries });
+    assert_eq!(within(2, 3).unwrap().len(), 1);
+    let error = within(1, 3).unwrap_err();
+    assert!(error.to_string().contains("deep"), "{error:#}");
+    let error = within(2, 2).unwrap_err();
+    assert!(error.to_string().contains("entries"), "{error:#}");
+}
+
+#[test]
+fn action_definitions_yield_only_composite_steps() {
+    let source = r#"name: x
+inputs:
+  uses:
+    default: o/r@v1
+jobs:
+  test:
+    steps:
+      - uses: o/r@v2
+runs:
+  steps:
+    - uses: o/r@v3
+      with:
+        uses: o/r@v4
+    - run: |
+        uses: o/r@v5
+    - uses: ./local
+    - uses: docker://image@v6
+  using: 'COMPOSITE'
+"#;
+    let references = |kind| -> Vec<&str> {
+        let scan = sites::scan(source, kind).unwrap();
+        assert!(scan.skip.is_none());
+        scan.sites.iter().map(|site| site.reference).collect()
+    };
+    // using は steps の後ろでも、引用符と大文字を含んでもよい
+    assert_eq!(references(Kind::Action), ["v3"]);
+    // ワークフローとして読むと jobs だけを見る (種類ごとに文法を分ける)
+    assert_eq!(references(Kind::Workflow), ["v2"]);
+
+    for runs in [
+        "using: node20\n  steps:",
+        "using: docker\n  steps:",
+        "steps:",
+    ] {
+        let source = format!("runs:\n  {runs}\n    - uses: o/r@v4\n");
+        let scan = sites::scan(&source, Kind::Action).unwrap();
+        assert_eq!(scan.sites.len(), 1, "{source}");
+        assert_eq!(scan.skip, Some(NOT_COMPOSITE), "{source}");
+    }
+    // steps を持たない JavaScript・Docker のアクションは、報告する参照が無い
+    let scan = sites::scan("runs:\n  using: node20\n  main: index.js\n", Kind::Action).unwrap();
+    assert!(scan.sites.is_empty() && scan.skip.is_none());
+}
+
+#[tokio::test]
+async fn pins_action_definitions_with_the_tags_fetched_for_workflows() {
+    let (dir, workflow) = project(
+        "jobs:\n  build:\n    steps:\n      - uses: o/r@v4\n      - uses: ./.github/actions/setup\n",
+    );
+    let root = write(
+        &dir,
+        "action.yml",
+        "name: root\nruns:\n  using: composite\n  steps:\n    - uses: o/r@v4\n",
+    );
+    // BOM・CRLF・既存のコメント・with の値・スクリプトの文字列は保つ
+    let setup_source = "\u{feff}name: 準備\r\nruns:\r\n  steps:\r\n    - uses: 'o/r/sub@v4'  # 維持\r\n      with:\r\n        uses: o/r@v4\r\n    - shell: bash\r\n      run: |\r\n        uses: o/r@v4\r\n  using: \"Composite\"\r\n";
+    let setup = write(&dir, ".github/actions/setup/action.yml", setup_source);
+    let nested = write(
+        &dir,
+        ".github/actions/group/tool/action.yaml",
+        "runs:\n  using: composite\n  steps:\n    - uses: o/r@v4\n",
+    );
+    // 応答は 1 回ずつしか返さない。タグの一覧と age の確認を 4 つのファイルで共有する
+    let (api, server) = serve_responses(vec![
+        ("GET /repos/o/r/tags?per_page=100 ", JSON, TAGS),
+        ("GET /repos/o/r/releases/tags/v4.11.0 ", JSON, TOO_NEW),
+        ("GET /repos/o/r/releases/tags/v4.10.0 ", JSON, AT_LIMIT),
+        (
+            "GET /repos/o/r/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+            JSON,
+            COMMIT,
+        ),
+    ]);
+    let result = execute(&dir, &api, &[]).await;
+    server.join().unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.summary.total_updates(), 4);
+    assert_eq!(result.summary.files_modified(), 4);
+    let pinned = format!("o/r@{SHA} # v4.10.0\n");
+    assert_eq!(
+        fs::read_to_string(&workflow).unwrap(),
+        format!(
+            "jobs:\n  build:\n    steps:\n      - uses: {pinned}      - uses: ./.github/actions/setup\n"
+        )
+    );
+    assert!(fs::read_to_string(&root).unwrap().ends_with(&pinned));
+    assert!(fs::read_to_string(&nested).unwrap().ends_with(&pinned));
+    let expected = setup_source.replace("'o/r/sub@v4'", &format!("'o/r/sub@{SHA}' # v4.10.0"));
+    assert_eq!(fs::read_to_string(&setup).unwrap(), expected);
+    // 結果はパスの順に並び、アクション定義もワークフローと同じ形で行番号を持つ
+    let listed: Vec<_> = result
+        .summary
+        .github_actions
+        .iter()
+        .flatten()
+        .map(|file| (relative(dir.path(), &file.path), file.actions[0].line))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (".github/actions/group/tool/action.yaml".to_string(), 4),
+            (".github/actions/setup/action.yml".to_string(), 4),
+            (".github/workflows/test.yml".to_string(), 4),
+            ("action.yml".to_string(), 5),
+        ]
+    );
+
+    let api = serve_routes(vec![
+        ("/repos/o/r/tags?per_page=100", JSON, TAGS),
+        ("/repos/o/r/releases/tags/v4.11.0", JSON, TOO_NEW),
+    ]);
+    let again = execute(&dir, &api, &[]).await;
+    assert_eq!(again.summary.total_skips(), 4);
+    assert!(!again.summary.has_changes());
+    assert_eq!(fs::read_to_string(&setup).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn reports_steps_of_non_composite_definitions_without_resolving_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "runs:\n  using: node20\n  steps:\n    - uses: o/r@v4\n";
+    let path = write(&dir, ".github/actions/broken/action.yml", source);
+    // 応答を 1 つも用意しない。版を調べに行くと failed になる
+    let api = serve_routes(vec![]);
+    let result = execute(&dir, &api, &[]).await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let action = &result.summary.github_actions.as_ref().unwrap()[0].actions[0];
+    assert_eq!(
+        action.outcome,
+        ReferenceOutcome::Skipped {
+            reason: NOT_COMPOSITE.into()
+        }
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[tokio::test]
+async fn ambiguous_definitions_stop_the_run_before_any_write() {
+    let source = "jobs:\n  build:\n    steps:\n      - uses: o/r@v4\n";
+    for directory in ["", ".github/actions/setup/"] {
+        let (dir, workflow) = project(source);
+        write(&dir, &format!("{directory}action.yml"), "runs: {}\n");
+        write(&dir, &format!("{directory}action.yaml"), "runs: {}\n");
+        let api = serve_routes(vec![]);
+        let result = execute(&dir, &api, &[]).await;
+        let error = result.errors[0].to_string();
+        assert!(error.contains("define the same action"), "{error}");
+        // 列挙に失敗したら、正常なワークフローにも触れない
+        assert!(result.summary.github_actions.unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&workflow).unwrap(), source);
+    }
+}
+
+#[tokio::test]
+async fn local_references_are_not_followed_but_their_directory_can_be_named() {
+    let (dir, _) = project("jobs:\n  build:\n    steps:\n      - uses: ./tools/setup\n");
+    let source = "runs:\n  using: composite\n  steps:\n    - uses: o/r@v4\n";
+    let action = write(&dir, "tools/setup/action.yml", source);
+    let api = serve_routes(vec![
+        ("/repos/o/r/tags?per_page=100", JSON, TAGS),
+        ("/repos/o/r/releases/tags/v4.11.0", JSON, TOO_NEW),
+        ("/repos/o/r/releases/tags/v4.10.0", JSON, AT_LIMIT),
+        (COMMIT_PATH, JSON, COMMIT),
+    ]);
+    let root = execute(&dir, &api, &[]).await;
+    assert!(root.errors.is_empty(), "{:?}", root.errors);
+    assert_eq!(root.summary.total_dependencies(), 0);
+    assert_eq!(fs::read_to_string(&action).unwrap(), source);
+
+    // 定義のあるディレクトリを対象に指定すれば、ルート直下の定義として処理する。絞り込みも同じように効く
+    let directory = action.parent().unwrap();
+    let excluded = execute_at(directory, &api, &["--exclude", "o/r"]).await;
+    assert_eq!(excluded.summary.total_dependencies(), 0);
+    assert_eq!(fs::read_to_string(&action).unwrap(), source);
+    let named = execute_at(directory, &api, &["--only", "o/r"]).await;
+    assert_eq!(named.summary.total_updates(), 1);
+    assert!(
+        fs::read_to_string(&action)
+            .unwrap()
+            .ends_with(&format!("o/r@{SHA} # v4.10.0\n"))
+    );
 }
 
 #[test]
@@ -297,13 +625,13 @@ jobs:
           - uses: o/r@v4
       - { uses: "o/r@v4" }
 "#;
-    let sites = workflow::sites(source).unwrap();
+    let sites = sites::scan(source, Kind::Workflow).unwrap().sites;
     assert_eq!(sites.len(), 1);
     let (range, edit) = sites[0].edit(SHA, "v4.2.2");
     let mut output = source.to_owned();
     output.replace_range(range, &edit);
     assert!(output.ends_with(&format!("\"o/r@{SHA}\" }} # v4.2.2\n")));
-    assert!(workflow::sites("jobs: [").is_err());
+    assert!(sites::scan("jobs: [", Kind::Workflow).is_err());
 }
 
 #[tokio::test]

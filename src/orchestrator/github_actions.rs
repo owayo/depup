@@ -1,8 +1,10 @@
-//! --github-actions で指定されたルートのワークフローだけを更新する。
+//! --github-actions で指定されたルートのワークフローとアクション定義だけを更新する。
+//! 対象のファイルは targets.rs が列挙し、sites.rs が `uses` の場所を特定する。
 
+mod sites;
+mod targets;
 #[cfg(test)]
 mod tests;
-mod workflow;
 
 use crate::cli::CliArgs;
 use crate::domain::{
@@ -12,13 +14,13 @@ use crate::file_snapshot::{FileGuard, write_checked};
 use crate::orchestrator::{OrchestratorError, OrchestratorResult};
 use crate::registry::GitHubTagsAdapter;
 use crate::update::UpdateFilter;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use semver::Version;
+use sites::Site;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use workflow::Site;
+use targets::{Limits, Target};
 
 fn is_sha(reference: &str) -> bool {
     reference.len() == 40 && reference.bytes().all(|c| c.is_ascii_hexdigit())
@@ -205,59 +207,30 @@ impl Resolver<'_> {
     }
 }
 
-fn workflows(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut dir = root.to_path_buf();
-    for part in [".github", "workflows"] {
-        dir.push(part);
-        match dir.symlink_metadata() {
-            Ok(meta) => ensure!(
-                meta.is_dir(),
-                "{} must be a directory, not a link",
-                dir.display()
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let mut paths = Vec::new();
-    for entry in dir.read_dir()? {
-        let entry = entry?;
-        let path = entry.path();
-        if matches!(
-            path.extension().and_then(|s| s.to_str()),
-            Some("yml" | "yaml")
-        ) {
-            ensure!(
-                entry.file_type()?.is_file(),
-                "{} must be a regular file",
-                path.display()
-            );
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths)
-}
-
 async fn update_file(
-    path: &Path,
+    target: &Target,
     filter: &UpdateFilter,
     dry_run: bool,
     resolver: &mut Resolver<'_>,
 ) -> Result<WorkflowResult> {
+    let path = target.path.as_path();
     let guard = FileGuard::capture(path)?;
     let before = guard.read()?;
-    let source = std::str::from_utf8(before.bytes.as_deref().context("workflow disappeared")?)?;
+    let source = std::str::from_utf8(before.bytes.as_deref().context("file disappeared")?)?;
     let mut actions = Vec::new();
     let mut edits = Vec::new();
-    for site in workflow::sites(source)? {
+    let scan = sites::scan(source, target.kind)?;
+    for site in scan.sites {
         if !filter.should_process_package(site.repo) {
             continue;
         }
-        let outcome = resolver
-            .resolve(&site)
-            .await
-            .unwrap_or_else(|error| ReferenceOutcome::Failed { error });
+        let outcome = match scan.skip {
+            Some(reason) => skip(reason),
+            None => resolver
+                .resolve(&site)
+                .await
+                .unwrap_or_else(|error| ReferenceOutcome::Failed { error }),
+        };
         if let ReferenceOutcome::Updated { to, reference, .. } = &outcome {
             edits.push(site.edit(to, reference));
         }
@@ -320,17 +293,22 @@ pub(super) async fn run(
     };
     let mut results = Vec::new();
     let mut errors = Vec::new();
-    match workflows(&args.path) {
+    // 列挙に失敗したら 1 つも書き換えない。一部だけを処理して成功にすると、固定漏れに気付けない。
+    match targets::targets(&args.path, Limits::DEFAULT) {
         Err(e) => errors.push(OrchestratorError::ManifestDetectionError(format!(
-            "{}: {e}",
+            "{}: {e:#}",
             args.path.display()
         ))),
-        Ok(paths) => {
-            for path in paths {
-                match update_file(&path, filter, args.dry_run, &mut resolver).await {
+        Ok(targets) => {
+            for target in targets {
+                // 更新が無いファイルは結果に出ないので、何を調べたかを確かめられるようにする。
+                if args.verbose {
+                    eprintln!("Checking: {}", crate::user_path::display(&target.path));
+                }
+                match update_file(&target, filter, args.dry_run, &mut resolver).await {
                     Ok(result) => results.push(result),
                     Err(e) => errors.push(OrchestratorError::ManifestParseError {
-                        path: crate::user_path::display(&path).to_string(),
+                        path: crate::user_path::display(&target.path).to_string(),
                         message: e.to_string(),
                     }),
                 }

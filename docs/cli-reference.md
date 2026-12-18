@@ -28,7 +28,7 @@ depup [OPTIONS] [PATH]
 | `--java` | | Update only Java dependencies |
 | `--swift` | | Update only Swift dependencies |
 | `--mise` | | Update only mise tool versions (mise.toml / .tool-versions) |
-| `--github-actions` | | Pin or update only [GitHub Actions](ecosystems.md#github-actions) `uses` references. Pass `owner/repo` to `--only` and `--exclude`. Incompatible with language flags, `--submodules` and `--install`. |
+| `--github-actions` | | Pin or update only [GitHub Actions](ecosystems.md#github-actions) `uses` references in workflows and composite actions. Pass `owner/repo` to `--only` and `--exclude`. Incompatible with language flags, `--submodules` and `--install`. |
 | `--submodules` | | Update only [Git submodules](ecosystems.md#git-submodules). Use repository-relative paths with `--only` and `--exclude`. Incompatible with language flags and `--install`. |
 | `--submodule-tags` | | With `--submodules`, select the highest numbered remote tag for each submodule. Skip submodules with no matching tag. |
 | `--exclude <PKG>` | | Exclude specific packages (repeatable) |
@@ -49,7 +49,7 @@ depup [OPTIONS] [PATH]
 
 When `--only` is present, it takes precedence over `--exclude`. This lets an explicit allow-list entry remain updatable even if the same package also appears in a broader exclude list.
 
-With `--github-actions --json`, `github_actions` lists each workflow `path` and its `actions`. Each entry includes `line`, `action` and `status`. Updates include the previous ref (`from`), full commit SHA (`to`) and tag (`reference`). Skips include `reason` and failures include `error`. File and API errors produce exit code `2`.
+With `--github-actions --json`, `github_actions` lists the `path` and `actions` of each workflow and action definition, sorted by path. Each entry includes `line`, `action` and `status`. Updates include the previous ref (`from`), full commit SHA (`to`) and tag (`reference`). Skips include `reason` and failures include `error`. File and API errors produce exit code `2`.
 
 In submodule mode, `--json` reports results in `submodules`. Each entry has a `path` and a `status`. Updates include full `from` and `to` commit IDs and the Git `reference`. Skips include a `reason`, and failures include an `error` and produce exit code `2`. The `dry_run` field indicates whether reported updates were previews.
 

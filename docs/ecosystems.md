@@ -52,12 +52,20 @@ Both packages are automatically adjusted to the same major.minor version (e.g., 
 
 ## GitHub Actions
 
-Run these commands from the repository root to preview and then pin external actions and reusable workflows in `.github/workflows/*.yml` and `*.yaml`. This mode operates on that directory alone. Ordinary dependency updates leave workflows untouched.
+Run these commands from the repository root to preview and then pin external actions and reusable workflows in workflows and composite actions. Ordinary dependency updates leave these files untouched.
 
 ```bash
 depup --github-actions --dry-run --diff
 depup --github-actions
 ```
+
+depup reads the following files under the given root.
+
+| File | Pinned `uses` |
+|---|---|
+| `*.yml` and `*.yaml` directly in `.github/workflows/` | `jobs.<id>.uses` and `jobs.<id>.steps[].uses` |
+| `action.yml` or `action.yaml` in the root | `runs.steps[].uses` of a composite action (`runs.using: composite`) |
+| `action.yml` or `action.yaml` anywhere under `.github/actions/` | Same as above |
 
 For example, if `v4.4.0` is the newest eligible release of `actions/checkout@v4`, depup writes the following step.
 
@@ -69,6 +77,10 @@ Run the same command again to refresh the SHA and comment. depup checks existing
 
 - The default stays within the current major. Use `depup --github-actions --max-change major` to allow a new major for this run. A global `max_change = "major"` alone does not enable it. Use `--max-change patch` to stay within the current minor.
 - Use `--only actions/checkout` or `--exclude actions/checkout` to select by repository, including actions in subdirectories.
+- depup searches `.github/actions/` recursively. It does not enter `node_modules`, `vendor` or nested Git work trees such as submodules. Pass `--verbose` to list each file it checks as `Checking: <path>`.
+- depup does not follow `uses: ./path`. GitHub resolves `./` against the working directory at run time, which may differ from the given root. To update an action definition elsewhere, pass its directory, as in `depup --github-actions tools/setup`. Settings such as the waiting period are then resolved from that directory. Pass `--age` to use the same period as the repository root.
+- If a directory or action definition in these locations is a link, or one directory holds both `action.yml` and `action.yaml`, depup exits with code `2` before changing any file. A partial run would leave references unpinned without telling you.
+- A definition that has `runs.steps` but whose `runs.using` is not `composite` stays unchanged and is reported as `skipped: runs.using is not composite`. JavaScript and Docker action definitions have no references to pin.
 - The usual [age settings](configuration.md) apply. For example, `--age 2w` requires both the release and the commit to be at least two weeks old. When a GitHub Release is absent, depup uses the date of an annotated tag pointing to that commit. An undated lightweight tag cannot pass the age check. If no eligible stable version is available, the reference stays unchanged.
 - Set `GITHUB_TOKEN` or `GH_TOKEN` for authenticated GitHub API requests. This mode skips OSV checks and does not run package managers.
 

@@ -1,10 +1,32 @@
-//! YAML のイベントから jobs.<id>.uses と jobs.<id>.steps[].uses だけを拾う。
+//! YAML のイベントから、外部のアクションを指す `uses` だけを拾う。
+//! ワークフローでは jobs.<id>.uses と jobs.<id>.steps[].uses、アクション定義では
+//! composite action の runs.steps[].uses を見る。
 //! YAML 全体を再出力せず、元の文字列の参照と版コメントだけを差し替える。
 
 use super::{is_sha, version};
 use crate::registry::is_valid_registry_id_segment;
 use saphyr_parser::{Event, Marker, Parser, ScalarStyle, ScanError};
 use std::ops::Range;
+
+/// ファイルの種類。種類ごとに `uses` を拾う位置が違う。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// `.github/workflows/` のワークフロー
+    Workflow,
+    /// アクション定義 (`action.yml` / `action.yaml`)
+    Action,
+}
+
+/// composite でないアクション定義の steps を書き換えない理由。
+pub(super) const NOT_COMPOSITE: &str = "runs.using is not composite";
+
+#[derive(Debug)]
+pub(super) struct Scan<'a> {
+    pub sites: Vec<Site<'a>>,
+    /// 参照を書き換えない理由。`runs.steps` があるのに `runs.using` が composite でない
+    /// アクション定義は GitHub が実行しないので、黙って固定せずに理由を報告する。
+    pub skip: Option<&'static str>,
+}
 
 #[derive(Debug)]
 pub(super) struct Site<'a> {
@@ -91,6 +113,8 @@ enum Position {
     Root,
     Jobs,
     Job,
+    Runs,
+    Using,
     Steps,
     Step,
     Uses,
@@ -102,7 +126,7 @@ enum Frame {
     Sequence(Position),
 }
 
-pub(super) fn sites(source: &str) -> Result<Vec<Site<'_>>, ScanError> {
+pub(super) fn scan(source: &str, kind: Kind) -> Result<Scan<'_>, ScanError> {
     use Position::*;
     let yaml = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut offset = source.len() - yaml.len();
@@ -116,6 +140,8 @@ pub(super) fn sites(source: &str) -> Result<Vec<Site<'_>>, ScanError> {
         .collect();
     let mut stack = Vec::new();
     let mut found = Vec::new();
+    // `using` と `steps` はどちらが先でもよいので、走査を終えてから判定する。
+    let mut composite = false;
     for item in Parser::new_from_str(yaml) {
         let (event, span) = item?;
         match event {
@@ -135,11 +161,14 @@ pub(super) fn sites(source: &str) -> Result<Vec<Site<'_>>, ScanError> {
             Some(Frame::Mapping(parent, next)) => match next.take() {
                 Some(value) => value,
                 None => {
-                    *next = Some(match (*parent, &event) {
-                        (Root, Event::Scalar(key, ..)) if key == "jobs" => Jobs,
-                        (Jobs, Event::Scalar(..)) => Job,
-                        (Job, Event::Scalar(key, ..)) if key == "steps" => Steps,
-                        (Job | Step, Event::Scalar(key, ..)) if key == "uses" => Uses,
+                    // Jobs と Job はワークフロー、Runs と Using はアクション定義でだけ現れる。
+                    *next = Some(match (kind, *parent, &event) {
+                        (Kind::Workflow, Root, Event::Scalar(key, ..)) if key == "jobs" => Jobs,
+                        (Kind::Action, Root, Event::Scalar(key, ..)) if key == "runs" => Runs,
+                        (_, Jobs, Event::Scalar(..)) => Job,
+                        (_, Job | Runs, Event::Scalar(key, ..)) if key == "steps" => Steps,
+                        (_, Runs, Event::Scalar(key, ..)) if key == "using" => Using,
+                        (_, Job | Step, Event::Scalar(key, ..)) if key == "uses" => Uses,
                         _ => Other,
                     });
                     Other
@@ -160,8 +189,13 @@ pub(super) fn sites(source: &str) -> Result<Vec<Site<'_>>, ScanError> {
                     found.push(site);
                 }
             }
+            // GitHub のランナーと同じく、大文字と小文字を区別しない。
+            Event::Scalar(value, ..) if matches!(pos, Using) => {
+                composite = value.eq_ignore_ascii_case("composite");
+            }
             _ => {}
         }
     }
-    Ok(found)
+    let skip = (kind == Kind::Action && !composite && !found.is_empty()).then_some(NOT_COMPOSITE);
+    Ok(Scan { sites: found, skip })
 }

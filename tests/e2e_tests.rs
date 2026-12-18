@@ -81,7 +81,7 @@ require (
 }
 
 #[test]
-fn github_actions_is_opt_in_and_only_checks_root_workflows() {
+fn github_actions_is_opt_in_and_checks_root_workflows_and_action_definitions() {
     let dir = tempfile::tempdir().unwrap();
     let workflows = dir.path().join(".github/workflows");
     fs::create_dir_all(&workflows).unwrap();
@@ -120,6 +120,30 @@ fn github_actions_is_opt_in_and_only_checks_root_workflows() {
     assert!(filtered.status.success(), "{filtered:?}");
     let json: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
     assert_eq!(json["github_actions"][0]["actions"], serde_json::json!([]));
+
+    // composite action の定義も同じ配列に並ぶ (パスの順なので .github/actions が先)
+    let action = dir.path().join(".github/actions/setup/action.yml");
+    fs::create_dir_all(action.parent().unwrap()).unwrap();
+    let definition = "runs:\n  using: composite\n  steps:\n    - uses: o/r@v1\n";
+    fs::write(&action, definition).unwrap();
+    let filtered = execute(&["--github-actions", "--only", "other/repo"]);
+    assert!(filtered.status.success(), "{filtered:?}");
+    let json: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    let files = json["github_actions"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files[0]["path"].as_str().unwrap().ends_with("action.yml"));
+    assert!(
+        files
+            .iter()
+            .all(|file| file["actions"] == serde_json::json!([]))
+    );
+    assert_eq!(fs::read_to_string(&action).unwrap(), definition);
+
+    fs::write(&action, "runs: [").unwrap();
+    let broken = execute(&["--github-actions", "--only", "other/repo"]);
+    assert_eq!(broken.status.code(), Some(2));
+    let json: serde_json::Value = serde_json::from_slice(&broken.stdout).unwrap();
+    assert!(json["errors"][0].as_str().unwrap().contains("action.yml"));
 }
 
 mod dry_run_tests {
