@@ -27,7 +27,7 @@ src/
   global_config.rs - グローバル設定ファイル (~/.config/depup/config.toml) パーサ
   osv.rs           - OSV.dev API による脆弱性チェック
   orchestrator.rs  - ワークフロー制御 (detect → parse → fetch → judge → write)
-  orchestrator/github_actions.rs - `--github-actions` 専用の SHA 固定と再更新。プロジェクトの age と明示された更新幅を適用し、`--max-change major` を指定したときだけメジャーをまたぐ。workflow.rs が YAML の jobs.<id>.uses と jobs.<id>.steps[].uses を特定する
+  orchestrator/github_actions.rs - `--github-actions` 専用の SHA 固定と再更新。プロジェクトの age と明示された更新幅を適用し、`--max-change major` を指定したときだけメジャーをまたぐ。targets.rs が対象のファイル (`.github/workflows/` 直下のワークフロー、ルート直下と `.github/actions/` 以下の `action.yml`・`action.yaml`) を列挙する。リンク・定義の重複・走査の上限超過は、書き換える前に全体を止める。`uses: ./path` の参照先はたどらない (#271)。sites.rs がファイルの種類ごとに YAML の `uses` を特定する (ワークフローは jobs.<id>.uses と jobs.<id>.steps[].uses、アクション定義は composite action の runs.steps[].uses)
   submodules.rs    - `--submodules` で追跡ブランチの先端、`--submodule-tags` 併用時はリモートの最新の番号付きタグを選ぶ。どちらも親の gitlink と作業ツリーを照合し、fast-forward だけを適用する
   orchestrator/cargo_requirements.rs - 同じ Cargo workspace の直接依存どうしの要求 (完全一致の宣言が取り込む公開版の依存・同じ crate の上限のある宣言) に合わせ、書き込みの前に Rust の更新先を下げるか据え置く (#236)
   orchestrator/cargo_requirements/solver.rs - 宣言の選択肢から、互換の系列ごとに 1 版の規則で全要求を同時に満たす組を探す計算 (通信なし)

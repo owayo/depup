@@ -79,7 +79,7 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
 | <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16"> Java | build.gradle、build.gradle.kts、gradle/*.versions.toml（settings.gradle のサブプロジェクトも自動検出） | Maven Central | gradle.lockfile |
 | <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16"> Swift | Package.swift | GitHub Tags | Package.resolved |
 | <img src="docs/images/badge-mise-icon.svg" height="16"> mise | mise.toml、.mise.toml、.config/mise/config.toml、.tool-versions など | `mise ls-remote` | mise.lock |
-| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16"> GitHub Actions | `.github/workflows/*.yml`、`*.yaml` | GitHub API | — |
+| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16"> GitHub Actions | `.github/workflows/*.yml`、`*.yaml`、ルート直下と `.github/actions/` 以下の `action.yml`、`action.yaml` | GitHub API | — |
 
 ## 動作環境
 

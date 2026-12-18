@@ -52,12 +52,20 @@ tauri: 2.9.0 → 2.10.1
 
 ## GitHub Actions
 
-リポジトリのルートで次のコマンドを実行します。1 行目で差分を確認し、2 行目で `.github/workflows/*.yml` と `*.yaml` にある外部アクションと再利用可能なワークフローを固定します。このモードでは指定したルートのワークフローだけを処理します。通常の依存更新ではワークフローに触れません。
+リポジトリのルートで次のコマンドを実行します。1 行目で差分を確認し、2 行目でワークフローと composite action にある外部アクションと再利用可能なワークフローを固定します。通常の依存更新では、これらのファイルに触れません。
 
 ```bash
 depup --github-actions --dry-run --diff
 depup --github-actions
 ```
+
+対象は、指定したルートにある次のファイルです。
+
+| ファイル | 固定する `uses` |
+|---|---|
+| `.github/workflows/` 直下の `*.yml`、`*.yaml` | `jobs.<id>.uses` と `jobs.<id>.steps[].uses` |
+| ルート直下の `action.yml`、`action.yaml` | composite action（`runs.using: composite`）の `runs.steps[].uses` |
+| `.github/actions/` 以下の `action.yml`、`action.yaml` | 同上 |
 
 たとえば `actions/checkout@v4` で待機期間を満たす最新版が `v4.4.0` なら、次のように書き換えます。
 
@@ -69,6 +77,10 @@ depup --github-actions
 
 - 既定では同じメジャー内で更新します。`depup --github-actions --max-change major` を実行したときだけ、新しいメジャーも候補にします。グローバル設定の `max_change = "major"` だけではメジャーを更新しません。`--max-change patch` で同じマイナー内に絞れます。
 - `--only actions/checkout` や `--exclude actions/checkout` で、サブディレクトリ内のアクションも含めてリポジトリ単位で絞り込めます。
+- `.github/actions/` はサブディレクトリもたどります。`node_modules`、`vendor`、入れ子の Git 作業ツリー（サブモジュールなど）には入りません。`--verbose` を付けると、調べたファイルを `Checking: <パス>` の形で表示します。
+- `uses: ./path` の参照先はたどりません。`./` は実行時の作業ディレクトリが基準で、指定したルートと一致するとは限らないためです。ほかの場所にあるアクション定義は、`depup --github-actions tools/setup` のようにそのディレクトリを対象に指定します。このとき、待機期間などの設定は指定したディレクトリを基準に解決します。リポジトリのルートと同じ期間にするには `--age` で明示してください。
+- 対象の場所にあるディレクトリや定義ファイルがリンクの場合と、同じディレクトリに `action.yml` と `action.yaml` の両方がある場合は、どのファイルも書き換えずに終了コード `2` で終わります。固定漏れを残したまま成功にしないためです。
+- `runs.steps` があるのに `runs.using` が `composite` でない定義は書き換えず、`skipped: runs.using is not composite` と報告します。JavaScript と Docker のアクション定義には固定する参照がありません。
 - 通常の [age 設定](configuration.ja.md) が適用されます。たとえば `--age 2w` では、リリースの公開とコミットの両方から 2 週間以上たった版を選びます。GitHub Release がない場合は、そのコミットを指す注釈付きタグの作成日時を使います。公開日が分からない軽量タグは待機期間を確認できないため除外します。条件を満たす安定版がなければ変更しません。
 - GitHub API の認証には `GITHUB_TOKEN` または `GH_TOKEN` を使えます。このモードでは OSV 照会やパッケージマネージャーの実行は行いません。
 
