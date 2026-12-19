@@ -104,7 +104,7 @@ winget install owayo.depup
 
 ### Cargo
 
-Requires Rust 1.99 or later.
+Requires Rust 1.100 or later.
 
 ```bash
 cargo install --git https://github.com/owayo/depup --locked
@@ -112,15 +112,16 @@ cargo install --git https://github.com/owayo/depup --locked
 
 ### From GitHub Releases
 
-Download the archive for your platform from [Releases](https://github.com/owayo/depup/releases/latest), extract it, and put `depup` on your `PATH`. Each release also includes `SHA256SUMS` for checking the downloads.
+Download the archive for your platform from [Releases](https://github.com/owayo/depup/releases/latest), extract it, and put `depup` on your `PATH`. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
 
 | Platform | Archive |
 |---|---|
-| Linux (x86_64) | `depup-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (ARM64) | `depup-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `depup-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `depup-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `depup-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `depup-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `depup-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `depup-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `depup-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `depup-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `depup-<version>-x86_64-pc-windows-msvc.zip` |
 
 On macOS, if you downloaded the archive with a browser, remove the quarantine attribute before running it: `xattr -d com.apple.quarantine depup`.
 

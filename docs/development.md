@@ -79,7 +79,7 @@ Versions use the `yy.m.counter` format (for example `26.9.100`). The counter sta
 A run without dry_run:
 
 1. Bumps the version in `Cargo.toml` and syncs only depup's own entry in `Cargo.lock` (`cargo update --workspace`; dependencies are not re-resolved), then commits the change, tags it `v<version>`, and pushes both. If the tag already exists, the run stops here
-2. Builds the five targets (Linux x86_64 / ARM64, macOS Apple Silicon / Intel, Windows x86_64) and creates the GitHub Release with the archives and `SHA256SUMS`
+2. Builds the six targets (Linux x86_64 and ARM64 with both GNU and musl, macOS Apple Silicon, Windows x86_64) and creates the GitHub Release with the archives and `SHA256SUMS-<version>.txt`
 3. Updates the Homebrew tap ([owayo/homebrew-depup](https://github.com/owayo/homebrew-depup)) when the GitHub App for the tap is configured
 4. Submits the new version to winget-pkgs when a winget token is configured and `owayo.depup` is already registered there; otherwise this step is skipped
 5. Writes the result of each job to the summary of the run

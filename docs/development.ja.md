@@ -4,7 +4,7 @@ depup をソースからビルドする人と、メンテナンスする人向�
 
 ## 検査と CI
 
-CI の quality ジョブは、Linux と macOS で `make setup` と `make ci` を実行します。手元の `make ci` も同じ検査です。整形の確認、clippy、全テストを行います。Windows では、CI の build ジョブが `cargo test --locked` を直接実行します。リリースのワークフローは dry_run では何もビルドしないため、配布する 5 つのターゲットのビルドも CI の build ジョブで確かめています。
+CI の quality ジョブは、Linux と macOS で `make setup` と `make ci` を実行します。手元の `make ci` も同じ検査です。整形の確認、clippy、全テストを行います。Windows では、CI の build ジョブが `cargo test --locked` を直接実行します。リリースのワークフローは dry_run では何もビルドしないため、配布する 6 つのターゲットのビルドも CI の build ジョブで確かめています。
 
 両方の CI ジョブで `cache-bin: false` を指定し、Cargo の依存とビルド結果をキャッシュします。`~/.cargo/bin` を復元すると mise が使う rustup を上書きし、macOS で SIGKILL されることがあるため、ここは対象から外しています。
 
@@ -79,7 +79,7 @@ npm と PyPI の取得は `benchmarks/http-compression/measure.sh` で同じよ�
 dry_run を付けずに実行すると、次の順に処理します。
 
 1. `Cargo.toml` の版を上げ、`Cargo.lock` は depup 自身の項目だけを同期します（`cargo update --workspace`。依存は解決し直しません）。変更をコミットし、`v<版>` のタグを付けて両方を push します。同じタグがすでにあれば、ここで止まります
-2. 5 つのターゲット（Linux x86_64 / ARM64、macOS Apple Silicon / Intel、Windows x86_64）をビルドし、アーカイブと `SHA256SUMS` を添えて GitHub Release を作成します
+2. 6 つのターゲット（Linux x86_64 と ARM64 の各 GNU 版と musl 版、macOS Apple Silicon、Windows x86_64）をビルドし、アーカイブと `SHA256SUMS-<版>.txt` を添えて GitHub Release を作成します
 3. tap 用の GitHub App が設定されていれば、Homebrew tap（[owayo/homebrew-depup](https://github.com/owayo/homebrew-depup)）を更新します
 4. winget のトークンが設定され、`owayo.depup` が winget-pkgs に登録済みであれば、新しい版を winget-pkgs に提出します。条件を満たさないときは、この手順を飛ばします
 5. 各ジョブの結果を、実行のサマリーに書き出します
