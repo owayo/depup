@@ -998,7 +998,7 @@ mod tests {
 
     /// 回帰テスト (task: prerelease 剥ぎ取り修正): `>=2.0.0rc1` の比較基準は
     /// "2.0.0rc1" を保持する。以前は "2.0.0" になり、`2.0.0rc1 < 2.0.0` の仕様
-    /// (CLAUDE.md) と矛盾して rc 利用者が安定版 2.0.0 へ昇格できなかった。
+    /// (AGENTS.md) と矛盾して rc 利用者が安定版 2.0.0 へ昇格できなかった。
     #[test]
     fn test_parse_gte_keeps_pep440_prerelease() {
         let spec = parse(">=2.0.0rc1").unwrap();
