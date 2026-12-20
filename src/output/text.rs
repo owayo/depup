@@ -1084,20 +1084,19 @@ impl OutputFormatter for TextFormatter {
             use crate::domain::ReferenceOutcome;
             let path = crate::user_path::display(&workflow.path);
             for action in &workflow.actions {
-                write!(
-                    writer,
-                    "{}{path}:{} {} ",
-                    self.dry_run_prefix(),
-                    action.line,
-                    action.action
-                )?;
+                write!(writer, "{}{path}:{} ", self.dry_run_prefix(), action.line)?;
+                let name = &action.action;
                 match &action.outcome {
                     ReferenceOutcome::Updated {
                         from,
                         to,
                         reference,
                     } => {
-                        write!(writer, "{from} → {to} # {reference}")?;
+                        if let Some(field) = &action.image_field {
+                            write!(writer, "{field}: {from} → {to}")?;
+                        } else {
+                            write!(writer, "{name} {from} → {to} # {reference}")?;
+                        }
                         if let Some(reason) = &action.age_exemption {
                             write!(
                                 writer,
@@ -1107,8 +1106,12 @@ impl OutputFormatter for TextFormatter {
                         }
                         writeln!(writer)?;
                     }
-                    ReferenceOutcome::Skipped { reason } => writeln!(writer, "skipped: {reason}")?,
-                    ReferenceOutcome::Failed { error } => writeln!(writer, "failed: {error}")?,
+                    ReferenceOutcome::Skipped { reason } => {
+                        writeln!(writer, "{name} skipped: {reason}")?
+                    }
+                    ReferenceOutcome::Failed { error } => {
+                        writeln!(writer, "{name} failed: {error}")?
+                    }
                 }
             }
         }

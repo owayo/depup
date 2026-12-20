@@ -28,7 +28,7 @@ depup [OPTIONS] [PATH]
 | `--java` | | Java の依存関係のみ更新 |
 | `--swift` | | Swift の依存関係のみ更新 |
 | `--mise` | | mise（mise.toml / .tool-versions）のツールバージョンのみ更新 |
-| `--github-actions` | | [GitHub Actions](ecosystems.ja.md#github-actions) のワークフローと composite action の `uses` のみを SHA に固定・更新。`--only` と `--exclude` には `owner/repo` を指定。言語フィルター・`--submodules`・`--install` とは併用不可 |
+| `--github-actions` | | [GitHub Actions](ecosystems.ja.md#github-actions) の `uses` と、ジョブやサービスで使う Docker Hub の公開イメージを固定・更新。`--only` と `--exclude` には `owner/repo` またはタグとダイジェストを除いたイメージ名を指定。言語フィルター・`--submodules`・`--install` とは併用不可 |
 | `--submodules` | | [Git サブモジュール](ecosystems.ja.md#git-サブモジュール)のみ更新。`--only` と `--exclude` にはリポジトリルートからの相対パスを指定。言語フィルター・`--install` とは併用不可 |
 | `--submodule-tags` | | `--submodules` と併用し、サブモジュールごとにリモートの版番号が最大のタグを選択。該当するタグがなければスキップ |
 | `--exclude <PKG>` | | 指定したパッケージを除外（複数指定可） |
@@ -49,7 +49,7 @@ depup [OPTIONS] [PATH]
 
 `--only` と `--exclude` の両方を指定した場合は、`--only` が優先されます。`--only` で明示したパッケージは、同じ名前を `--exclude` に指定していても更新対象に残ります。
 
-`--github-actions --json` の `github_actions` には、ワークフローとアクション定義のファイルごとに `path` と `actions` がパスの順で入ります。各参照には `line`、`action`、`status` が付きます。更新時は元の参照 `from`、コミット SHA `to`、タグ `reference`、スキップ時は `reason`、失敗時は `error` を出力します。ファイルの読み書きや API のエラーがあれば終了コードは `2` です。
+`--github-actions --json` の `github_actions` には、ワークフローとアクション定義のファイルごとに `path` と `actions` がパスの順で入ります。各参照には `line`、`action`、`status` が付きます。`uses` の更新時は元の参照 `from`、コミット SHA `to`、タグ `reference` を出力します。イメージには `image_field`（`container` または `image`）が付き、更新時は `from` と `to` にイメージ参照全体、`reference` にタグが入ります。スキップ時は `reason`、失敗時は `error` を出力します。ファイルの読み書きや API のエラーがあれば終了コードは `2` です。
 
 サブモジュールモードの `--json` は `submodules` に結果を出力します。各項目には `path` と `status` が入ります。更新には完全なコミット ID の `from` と `to`、および Git の `reference` が付きます。スキップには `reason`、失敗には `error` が入り、失敗があれば終了コードは `2` です。事前確認であるかどうかは `dry_run` で判別できます。
 

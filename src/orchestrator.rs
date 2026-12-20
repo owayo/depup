@@ -743,7 +743,8 @@ impl Orchestrator {
                 }
             }
             let github = GitHubTagsAdapter::new(self.client.clone());
-            return github_actions::run(&self.args, &filter, self.evaluated_at, &github).await;
+            let hub = crate::registry::docker_hub::DockerHub::new(&self.client);
+            return github_actions::run(&self.args, &filter, self.evaluated_at, &github, hub).await;
         }
 
         let mut progress = Progress::new(show_progress);

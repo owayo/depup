@@ -163,8 +163,13 @@ impl OutputFormatter for DiffFormatter {
                             header = true;
                         }
                         writeln!(writer, "@@ -{line} +{line} @@")?;
-                        writeln!(writer, "-uses: {name}@{from}")?;
-                        writeln!(writer, "+uses: {name}@{to} # {reference}")?;
+                        if let Some(field) = &action.image_field {
+                            writeln!(writer, "-{field}: {from}")?;
+                            writeln!(writer, "+{field}: {to}")?;
+                        } else {
+                            writeln!(writer, "-uses: {name}@{from}")?;
+                            writeln!(writer, "+uses: {name}@{to} # {reference}")?;
+                        }
                     }
                     ReferenceOutcome::Skipped { reason } => {
                         writeln!(writer, "{prefix}# {path}:{line} {name} skipped: {reason}")?

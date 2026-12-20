@@ -52,7 +52,7 @@ tauri: 2.9.0 → 2.10.1
 
 ## GitHub Actions
 
-リポジトリのルートで次のコマンドを実行します。1 行目で差分を確認し、2 行目でワークフローと composite action にある外部アクションと再利用可能なワークフローを固定します。通常の依存更新では、これらのファイルに触れません。
+リポジトリのルートで次のコマンドを実行します。1 行目で差分を確認し、2 行目で外部アクション、再利用可能なワークフロー、コンテナイメージを固定します。通常の依存更新では、これらのファイルに触れません。
 
 ```bash
 depup --github-actions --dry-run --diff
@@ -61,9 +61,9 @@ depup --github-actions
 
 対象は、指定したルートにある次のファイルです。
 
-| ファイル | 固定する `uses` |
+| ファイル | 固定する参照 |
 |---|---|
-| `.github/workflows/` 直下の `*.yml`、`*.yaml` | `jobs.<id>.uses` と `jobs.<id>.steps[].uses` |
+| `.github/workflows/` 直下の `*.yml`、`*.yaml` | `jobs.<id>.uses`、`jobs.<id>.steps[].uses`、[ジョブとサービスのイメージ](#ジョブとサービスのイメージ) |
 | ルート直下の `action.yml`、`action.yaml` | composite action（`runs.using: composite`）の `runs.steps[].uses` |
 | `.github/actions/` 以下の `action.yml`、`action.yaml` | 同上 |
 
@@ -73,7 +73,7 @@ depup --github-actions
 - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 ```
 
-次回も同じコマンドで SHA と版コメントを更新できます。固定済みの SHA は番号付きタグと照合し、タグが移動した場合は版コメントから系列を判断します。版が分からない SHA、メジャーが食い違う参照、ローカルアクション、Docker 参照、ブランチ、式はそのまま残します。
+次回も同じコマンドで SHA と版コメントを更新できます。固定済みの SHA は番号付きタグと照合し、タグが移動した場合は版コメントから系列を判断します。版が分からない SHA、メジャーが食い違う参照、ローカルアクション、`uses: docker://...`、ブランチ、式はそのまま残します。
 
 - 既定では同じメジャー内で更新します。`depup --github-actions --max-change major` を実行したときだけ、新しいメジャーも候補にします。グローバル設定の `max_change = "major"` だけではメジャーを更新しません。`--max-change patch` で同じマイナー内に絞れます。
 - `--only actions/checkout` や `--exclude actions/checkout` で、サブディレクトリ内のアクションも含めてリポジトリ単位で絞り込めます。
@@ -83,6 +83,22 @@ depup --github-actions
 - `runs.steps` があるのに `runs.using` が `composite` でない定義は書き換えず、`skipped: runs.using is not composite` と報告します。JavaScript と Docker のアクション定義には固定する参照がありません。
 - 通常の [age 設定](configuration.ja.md) が適用されます。たとえば `--age 2w` では、リリースの公開とコミットの両方から 2 週間以上たった版を選びます。GitHub Release がない場合は、そのコミットを指す注釈付きタグの作成日時を使います。公開日が分からない軽量タグは待機期間を確認できないため除外します。条件を満たす安定版がなければ変更しません。
 - GitHub API の認証には `GITHUB_TOKEN` または `GH_TOKEN` を使えます。このモードでは OSV 照会やパッケージマネージャーの実行は行いません。
+
+### ジョブとサービスのイメージ
+
+Docker Hub の公開イメージを `jobs.<id>.container`、`jobs.<id>.container.image`、`jobs.<id>.services.<name>.image` で指定している場合、`depup --github-actions --dry-run --diff` で次のように差分を確認できます。例ではダイジェストを省略しています。
+
+```diff
+-container: node:22
++container: node:22@sha256:…
+-image: postgres:16
++image: postgres:16@sha256:…
+```
+
+- タグを残し、毎回同じタグを照会します。複数のアーキテクチャに対応するイメージでは、インデックス全体のダイジェストを使います。ダイジェストが同じなら変更しません。タグを省略したイメージは初回に `:latest` を補い、タグがなくダイジェストだけが付いた参照はそのまま残します。
+- 待機期間は Docker Hub でタグを最後に push した日時から数えます。待機期間が有効で、期間を満たさない場合や日時が不明な場合は、初回の固定も再更新も見送ります。GitHub リポジトリへの待機期間の例外や `--max-change` はイメージに適用しません。
+- `--only` と `--exclude` には、ワークフローに書いた名前からタグとダイジェストを除いたものを指定します（例 `--only node`、`--exclude docker.io/library/postgres`）。
+- [Docker Hub のタグ API](https://docs.docker.com/reference/api/hub/latest/operations/GetRepositoryTag/) を匿名で照会します。式、エイリアス、他のレジストリの参照は理由を表示してスキップします。API がエラーを返した場合や応答のダイジェストが不正な場合は、該当する参照を変更せず終了コード `2` を返します。
 
 ## Git サブモジュール
 
