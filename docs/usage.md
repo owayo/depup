@@ -249,6 +249,8 @@ Pinned versions are treated as intentional and skipped as `pinned` by default:
 | Java | Strict version in Gradle (`1.2.3!!`) | ❌ |
 | Java | Maven hard requirement (`[1.0]`) | ❌ |
 | Java | Dynamic or range version in Gradle (`5.3.+`, `[1.7, 1.8[!!`) | ✅ |
+| NuGet | `Version="1.2.3"` | ✅ |
+| NuGet | `Version="[1.2.3]"`, `packages.config` | ❌ |
 | Swift | `exact: "1.2.3"` | ❌ |
 | Swift | `from: "1.2.3"`, `.upToNextMinor` | ✅ |
 | mise | `node = "26.7.0"` | ✅ |
@@ -370,6 +372,7 @@ Version candidates are compared with ecosystem-specific rules:
 | Python | PEP 440 normalization and ordering |
 | Ruby | RubyGems segment ordering; versions containing letters or hyphens are prereleases |
 | PHP | composer/semver rules; patch aliases (`-p1`, `-pl1`, `-patch1`) sort after the corresponding release |
+| NuGet | Up to four numeric parts and case-insensitive prerelease labels |
 | Java / mise | Gradle's documented version ordering |
 
 Numeric components are compared without a fixed integer-size limit, so very large numbers do not overflow.
@@ -487,6 +490,7 @@ The package manager is detected from files in the directory where the install ru
 | PHP | `composer.json` | `composer update` |
 | Java | `gradlew` | `./gradlew dependencies` |
 | | `build.gradle` / `build.gradle.kts` | `gradle dependencies` |
+| NuGet | [NuGet](ecosystems.md#nuget) | Manifest updates only, no restore |
 | Swift | `Package.swift` | `swift package resolve` |
 | mise | any of the [mise config files](ecosystems.md#files) | `mise install` |
 

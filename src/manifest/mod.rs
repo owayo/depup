@@ -23,6 +23,8 @@ mod mise;
 mod mise_settings;
 mod mise_toml;
 pub(crate) mod native_age;
+mod nuget;
+pub use nuget::NuGetParser;
 mod package_json;
 mod package_swift;
 mod pnpm_settings;
@@ -109,6 +111,7 @@ pub fn get_parser(language: Language) -> Box<dyn ManifestParser> {
         Language::Rust => Box::new(CargoTomlParser),
         Language::Go => Box::new(GoModParser),
         Language::Ruby => Box::new(GemfileParser),
+        Language::NuGet => Box::new(NuGetParser::default()),
         Language::Php => Box::new(ComposerJsonParser),
         Language::Java => Box::new(GradleParser),
         Language::Swift => Box::new(PackageSwiftParser),

@@ -923,8 +923,9 @@ impl Orchestrator {
         } else {
             BTreeMap::new()
         };
-        let mut write_results =
-            self.write_phase(&mut summary, progress, &mut errors, &skip, manifests, &pins);
+        let mut write_results = self
+            .write_phase(&mut summary, progress, &mut errors, &skip, manifests, &pins)
+            .await;
         for write in &mut write_results {
             for sync in &mut write.package_manager_syncs {
                 if sync.to.starts_with("pnpm@") {
@@ -1357,7 +1358,7 @@ impl Orchestrator {
     ///
     /// 書き込めなかった更新は `summary` に記録する。以後の出力・install・lock の監査は、
     /// 書き込めた (dry-run では書き込める見込みの) 更新だけを更新として扱う
-    fn write_phase(
+    async fn write_phase(
         &self,
         summary: &mut UpdateSummary,
         progress: &mut Progress,
@@ -1369,10 +1370,15 @@ impl Orchestrator {
         if !self.args.dry_run {
             progress.spinner("Writing updates...");
         }
+        let nuget =
+            crate::manifest::NuGetParser::prepare(&self.client, &summary.manifests, skip).await;
         let writer = ManifestWriter::new(self.args.dry_run);
         let write_results = writer.apply_scoped_updates(
             &summary.manifests,
-            |path, language| self.manifest_parser(path, language),
+            |path, language| match nuget.get(path) {
+                Some(parser) => Box::new(parser.clone()),
+                None => self.manifest_parser(path, language),
+            },
             skip,
             manifests,
             pins,
@@ -1743,6 +1749,7 @@ impl Orchestrator {
             Language::Rust => Box::new(self.crates_io_adapter()),
             Language::Go => Box::new(GoProxyAdapter::new(self.client.clone())),
             Language::Ruby => Box::new(RubyGemsAdapter::new(self.client.clone())),
+            Language::NuGet => Box::new(crate::registry::NuGetAdapter::new(self.client.clone())),
             Language::Php => Box::new(PackagistAdapter::new(self.client.clone())),
             Language::Java => Box::new(MavenCentralAdapter::new(self.client.clone())),
             Language::Swift => Box::new(GitHubTagsAdapter::new(self.client.clone())),

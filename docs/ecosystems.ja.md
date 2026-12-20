@@ -335,6 +335,23 @@ Gradle の `resolutionStrategy { force ... }` / `constraints { }` / `dependencyS
 
 JVM 系の milestone 版はプレリリースとして扱い、現在のバージョンが安定版なら候補から外します。対象は `4.0.0-M1`、旧 Spring Boot のドット区切り `2.0.0.M1`、省略しない綴りの `-milestone1` です。この扱いがないと、`assertj-core 3.24.2` が `4.0.0-M1` へ、`junit-bom 5.10.0` が `5.13.0-M3` へ、`spring-core 5.3.23` が `7.0.0-M6` へ更新されてしまいます。判定は「`m` の直後が数字」のトークンに限るため、JVM の安定版の qualifier（`.Final`、`-jre`、`-android`、`.RELEASE`、`.GA`、`-SP1`）や `-macos1` のような識別子を誤判定しません。他のプレリリースと同じく、現在のバージョンが milestone の場合は候補に milestone を残すため、次の milestone へ進めます。
 
+### NuGet
+
+`depup --nuget --dry-run --diff` で、現在のディレクトリと `.depup` に記載したディレクトリを調べます。`.csproj`、`.fsproj`、`.vbproj`、`.vcxproj` の `PackageReference` と、`Directory.Packages.props` の `PackageVersion` が対象です。`Version` 属性と子要素の両方を読めます。
+
+```xml
+<!-- プロジェクトごとに管理する場合 -->
+<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+<!-- 集中管理する場合は Directory.Packages.props に記載 -->
+<PackageVersion Include="Newtonsoft.Json" Version="13.0.3" />
+```
+
+集中管理する場合、プロジェクト側ではバージョンを省きます。depup は版が書かれている宣言だけを更新します。階層が分かれる場合はそれぞれのディレクトリを `.depup` に追加してください。MSBuild で単に版番号を指定すると下限を表します。`[1.2.3]` のような固定版と従来の `packages.config` の更新には `--include-pinned` が必要です。範囲、ワイルドカード、プロパティ参照、重複、条件付きの宣言や上書き指定は維持します。`--install` でも MSBuild の実行や NuGet のロックファイルの復元は行いません。
+
+公開されている nuget.org のパッケージに対応し、V3 API から掲載中の版と公開日を取得します。対象または親ディレクトリに一般的なファイル名の NuGet.Config があればそのディレクトリを除外し、マニフェストで復元先を指定している場合は処理を中止します。インポート、ユーザー設定やフィードの割り当ては評価しません。これらの設定で非公開の依存を解決するプロジェクトは対象から外してください。
+
+ネイティブファイルを同梱する場合、版を指定した要素に depup 独自の子要素 `DepupSha256` を追加できます。1行に64桁の16進数、空白、アーカイブ内のパスを記載します。大文字と小文字を区別し、必須のアーカイブ全体には `.` を指定します。更新時は選んだ版をダウンロードし、ディスクに展開せずに SHA-256 を計算して版と一緒に書き換えます。取得サイズと指定したファイルの展開後の合計はそれぞれ64 MiBまでです。取得に失敗した場合やファイルが見つからない場合、その依存の更新を中止します。配布前には発行元の署名も別途確認してください。
+
 ### Swift
 
 Swift で対象になるのは、GitHub の URL で指定し、バージョンの要件を書いた依存だけです。GitHub 以外の URL と `branch:` / `revision:` の指定は対象外です。Swift Package Registry の `id:` 依存（`.package(id: "scope.name", ...)`）も、registry API のアダプターが未実装のため対象外です（将来対応する予定です）。

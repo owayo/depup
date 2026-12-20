@@ -33,7 +33,7 @@
 
 depup は、ふだんの依存関係更新で悪意のあるバージョンを取り込むリスクを減らします。デフォルトでは公開から 1 週間待ってから候補に加えるため、メンテナーやレジストリが問題を見つけて対処する時間を取れます。更新候補は OSV.dev に照会し、公表済みの脆弱性やマルウェアの報告を確認します。
 
-Node.js や Python、Rust など、複数言語のマニフェストを 1 回で探し、バージョン指定を書き換えます。固定版はデフォルトで維持し、範囲指定の演算子や上限も保ちます。
+Node.js や Python、Rust、NuGet など、複数言語のマニフェストを 1 回で探し、バージョン指定を書き換えます。固定版はデフォルトで維持し、範囲指定の演算子や上限も保ちます。
 
 `--install` を付けると、パッケージマネージャーを実行し、`Cargo.lock` と対応する npm・pnpm の lockfile で実際に解決された版を監査します。
 
@@ -63,6 +63,7 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
   <img src="https://img.shields.io/badge/Ruby-CC342D?logo=ruby&amp;logoColor=white" alt="Ruby">
   <img src="https://img.shields.io/badge/PHP-777BB4?logo=php&amp;logoColor=white" alt="PHP">
   <img src="https://img.shields.io/badge/Java-ED8B00?logo=openjdk&amp;logoColor=white" alt="Java">
+  <img src="https://img.shields.io/badge/NuGet-004880?logo=nuget&amp;logoColor=white" alt="NuGet">
   <img src="https://img.shields.io/badge/Swift-F05138?logo=swift&amp;logoColor=white" alt="Swift">
   <img src="docs/images/badge-mise.svg" alt="mise">
   <a href="docs/ecosystems.ja.md#github-actions"><img src="https://img.shields.io/badge/GitHub_Actions-2088FF?logo=githubactions&amp;logoColor=white" alt="GitHub Actions"></a>
@@ -78,6 +79,7 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
 | <img src="https://img.shields.io/badge/-777BB4?logo=php&logoColor=white" height="16" alt="PHP のロゴ" aria-hidden="true"> PHP | composer.json | Packagist | composer.lock |
 | <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16" alt="OpenJDK のロゴ" aria-hidden="true"> Java | build.gradle、build.gradle.kts、gradle/*.versions.toml（settings.gradle のサブプロジェクトも自動検出） | Maven Central | gradle.lockfile |
 | <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16" alt="Swift のロゴ" aria-hidden="true"> Swift | Package.swift | GitHub Tags | Package.resolved |
+| <img src="https://img.shields.io/badge/-004880?logo=nuget&logoColor=white" height="16" alt="" aria-hidden="true"> NuGet | Directory.Packages.props, *.csproj, *.fsproj, *.vbproj, *.vcxproj, packages.config | nuget.org | 復元なし |
 | <img src="docs/images/badge-mise-icon.svg" height="16" alt="mise のロゴ" aria-hidden="true"> mise | mise.toml、.mise.toml、.config/mise/config.toml、.tool-versions など | `mise ls-remote` | mise.lock |
 | <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16" alt="GitHub Actions のロゴ" aria-hidden="true"> GitHub Actions | `.github/workflows/*.yml`、`*.yaml`、ルート直下と `.github/actions/` 以下の `action.yml`、`action.yaml` | GitHub API、Docker Hub API | — |
 

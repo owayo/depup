@@ -26,6 +26,7 @@ depup [OPTIONS] [PATH]
 | `--ruby` | | Ruby の依存関係のみ更新 |
 | `--php` | | PHP の依存関係のみ更新 |
 | `--java` | | Java の依存関係のみ更新 |
+| `--nuget` | | [NuGet の依存関係](ecosystems.ja.md#nuget)のみ更新 |
 | `--swift` | | Swift の依存関係のみ更新 |
 | `--mise` | | mise（mise.toml / .tool-versions）のツールバージョンのみ更新 |
 | `--github-actions` | | [GitHub Actions](ecosystems.ja.md#github-actions) の `uses` と、ジョブやサービスで使う Docker Hub の公開イメージを固定・更新。`--only` と `--exclude` には `owner/repo` またはタグとダイジェストを除いたイメージ名を指定。言語フィルター・`--submodules`・`--install` とは併用不可 |

@@ -26,6 +26,7 @@ depup [OPTIONS] [PATH]
 | `--ruby` | | Update only Ruby dependencies |
 | `--php` | | Update only PHP dependencies |
 | `--java` | | Update only Java dependencies |
+| `--nuget` | | Update only [NuGet dependencies](ecosystems.md#nuget) |
 | `--swift` | | Update only Swift dependencies |
 | `--mise` | | Update only mise tool versions (mise.toml / .tool-versions) |
 | `--github-actions` | | Pin or update [GitHub Actions](ecosystems.md#github-actions) `uses` references and public Docker Hub job and service images. Pass `owner/repo` or the image name without tag or digest to `--only` and `--exclude`. Incompatible with language flags, `--submodules` and `--install`. |

@@ -249,6 +249,8 @@ depup --max-change major
 | Java | Gradle の strict 記法（`1.2.3!!`） | ❌ |
 | Java | Maven の Hard requirement（`[1.0]`） | ❌ |
 | Java | Gradle の動的バージョンや範囲（`5.3.+`、`[1.7, 1.8[!!`） | ✅ |
+| NuGet | `Version="1.2.3"` | ✅ |
+| NuGet | `Version="[1.2.3]"`, `packages.config` | ❌ |
 | Swift | `exact: "1.2.3"` | ❌ |
 | Swift | `from: "1.2.3"`、`.upToNextMinor` | ✅ |
 | mise | `node = "26.7.0"` | ✅ |
@@ -371,6 +373,7 @@ npm には `!=` という比較演算子がないため、npm の制約に `!=` 
 | Python | PEP 440 の正規化と順序 |
 | Ruby | RubyGems のセグメント順。英字またはハイフンを含むバージョンはプレリリース |
 | PHP | composer/semver の規則。patch alias（`-p1` / `-pl1` / `-patch1`）は、対応する安定版より新しいものとして扱う |
+| NuGet | 最大4個の数値を比較し、プレリリースのラベルでは大文字と小文字を区別しない |
 | Java / mise | Gradle 公式のバージョン順序 |
 
 数値セグメントは桁数の上限なしで比べるため、巨大な数値でも桁あふれしません。
@@ -488,6 +491,7 @@ pnpm の更新先の不一致 (override や解決の結果、直接依存が別�
 | PHP | `composer.json` | `composer update` |
 | Java | `gradlew` | `./gradlew dependencies` |
 | | `build.gradle` / `build.gradle.kts` | `gradle dependencies` |
+| NuGet | [NuGet](ecosystems.ja.md#nuget) | マニフェストのみ更新。復元は実行しない |
 | Swift | `Package.swift` | `swift package resolve` |
 | mise | [mise の設定ファイル](ecosystems.ja.md#対象ファイル)のいずれか | `mise install` |
 

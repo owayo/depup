@@ -32,6 +32,9 @@ pub enum ManifestError {
         source: std::io::Error,
     },
 
+    #[error("invalid NuGet manifest: {0}")]
+    NuGet(String),
+
     /// JSON パースエラー (package.json 用)
     #[error("failed to parse JSON in {path}: {message}")]
     JsonParseError { path: PathBuf, message: String },
@@ -198,6 +201,7 @@ impl RegistryError {
             Language::Rust => "crates.io",
             Language::Go => "Go Proxy",
             Language::Ruby => "RubyGems",
+            Language::NuGet => "NuGet",
             Language::Php => "Packagist",
             Language::Java => "Maven Central",
             Language::Swift => "GitHub Tags",

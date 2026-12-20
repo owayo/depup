@@ -120,16 +120,20 @@ pub struct CliArgs {
     #[arg(long)]
     pub swift: bool,
 
+    /// NuGet の依存関係だけを更新する
+    #[arg(long)]
+    pub nuget: bool,
+
     /// mise（mise.toml / .tool-versions）のツールバージョンだけを更新する
     #[arg(long)]
     pub mise: bool,
 
     /// GitHub Actions の uses と Docker Hub の公開イメージを age に従って固定・更新する（uses のメジャー更新には --max-change major を指定）
-    #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "mise", "install", "submodules"])]
+    #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "nuget", "mise", "install", "submodules"])]
     pub github_actions: bool,
 
     /// Git サブモジュールだけを更新する（既定は追跡ブランチの先端）
-    #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "mise", "install"])]
+    #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "nuget", "mise", "install"])]
     pub submodules: bool,
 
     /// --submodules の更新先にリモートの最新の番号付きタグ（1.2.3、v1.2.3 など）を使う
@@ -216,10 +220,10 @@ impl CliArgs {
     }
 
     /// CLI フラグで選択された言語の一覧を返す
-    /// (順序: Node, Python, Rust, Go, Ruby, PHP, Java, Swift, mise)
+    /// (順序: Node, Python, Rust, Go, Ruby, PHP, Java, Swift, NuGet, mise)
     pub fn selected_languages(&self) -> Vec<crate::domain::Language> {
         use crate::domain::Language;
-        let flags: [(bool, Language); 9] = [
+        let flags: [(bool, Language); 10] = [
             (self.node, Language::Node),
             (self.python || self.python_group.is_some(), Language::Python),
             (self.rust_lang, Language::Rust),
@@ -228,6 +232,7 @@ impl CliArgs {
             (self.php, Language::Php),
             (self.java, Language::Java),
             (self.swift, Language::Swift),
+            (self.nuget, Language::NuGet),
             (self.mise, Language::Mise),
         ];
         flags

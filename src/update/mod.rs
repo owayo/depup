@@ -871,6 +871,7 @@ fn is_language_prerelease(language: Language, version: &str) -> bool {
         }
         Language::Python => version_info::is_python_prerelease_version(version),
         Language::Ruby => version_info::is_ruby_prerelease_version(version),
+        Language::NuGet => version.contains('-'),
         Language::Php => version_info::is_composer_prerelease_version(version),
         Language::Java => version_info::is_maven_prerelease_version(version),
         Language::Mise => is_prerelease_version(version),
@@ -1112,6 +1113,7 @@ fn compare_language_versions(language: Language, a: &str, b: &str) -> std::cmp::
         }
         Language::Python => version_info::compare_python_versions(a, b),
         Language::Ruby => version_info::compare_ruby_versions(a, b),
+        Language::NuGet => crate::parser::nuget::compare(a, b),
         Language::Php => version_info::compare_composer_versions(a, b),
         // mise のバージョンはバックエンドごとに体系が違い、semver とは限らない
         // (java の `26.0.2.1`、python の `3.15.0rc1` / `3.15-dev` など)。
@@ -1152,6 +1154,7 @@ fn is_same_release(dependency: &Dependency, a: &str, b: &str) -> bool {
                 _ => a == b,
             }
         }
+        Language::NuGet => crate::parser::nuget::compare(a, b).is_eq(),
         Language::Ruby | Language::Java => false,
     }
 }
