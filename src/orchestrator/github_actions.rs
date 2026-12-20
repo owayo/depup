@@ -1,5 +1,5 @@
 //! --github-actions で指定されたルートのワークフローとアクション定義だけを更新する。
-//! 対象のファイルは targets.rs が列挙し、sites.rs が `uses` の場所を特定する。
+//! targets.rs がファイルを列挙し、sites.rs が `uses` とコンテナイメージの位置を特定する。
 
 mod sites;
 mod targets;
@@ -13,11 +13,12 @@ use crate::domain::{
 use crate::file_snapshot::{FileGuard, write_checked};
 use crate::orchestrator::{OrchestratorError, OrchestratorResult};
 use crate::registry::GitHubTagsAdapter;
+use crate::registry::docker_hub::{DockerHub, Image};
 use crate::update::UpdateFilter;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use semver::Version;
-use sites::Site;
+use sites::{Reference, Site};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use targets::{Limits, Target};
@@ -101,6 +102,7 @@ impl Tag {
 
 struct Resolver<'a> {
     github: &'a GitHubTagsAdapter,
+    hub: DockerHub<'a>,
     exemptions: &'a crate::update::AgeExemptions,
     cutoff: Option<DateTime<Utc>>,
     max_change: ChangeLevel,
@@ -115,6 +117,58 @@ fn skip(reason: &str) -> ReferenceOutcome {
 }
 
 impl Resolver<'_> {
+    async fn check_image(
+        &mut self,
+        site: &sites::ImageSite<'_>,
+        filter: &UpdateFilter,
+    ) -> Option<ActionResult> {
+        let parsed = site
+            .scalar
+            .ok_or("unsupported YAML image scalar or alias")
+            .and_then(|(value, _)| Image::parse(value).map(|image| (value, image)));
+        let (action, outcome) = match parsed {
+            Ok((value, image)) if filter.should_process_package(image.name) => (
+                format!("{}:{}", image.name, image.tag),
+                self.resolve_image(&image, value).await,
+            ),
+            // 式や不正な値をそのまま出力しない。行番号、キーと理由で場所を示す。
+            Err(reason) if filter.only.is_empty() => (site.field.into(), skip(reason)),
+            _ => return None,
+        };
+        Some(ActionResult {
+            line: site.line,
+            action,
+            image_field: Some(site.field.into()),
+            age_exemption: None,
+            outcome,
+        })
+    }
+
+    async fn resolve_image(&mut self, image: &Image<'_>, original: &str) -> ReferenceOutcome {
+        let tag = match self.hub.lookup(image).await {
+            Ok(tag) => tag,
+            Err(error) => return ReferenceOutcome::Failed { error },
+        };
+        if image.digest == Some(tag.digest.as_str()) {
+            return skip("already pinned");
+        }
+        // GitHub の同名リポジトリに対する age の例外は Docker Hub には適用しない。
+        if let Some(cutoff) = self.cutoff {
+            match tag.pushed_at() {
+                None => return skip("Docker Hub tag push time is unknown"),
+                Some(date) if date > cutoff => {
+                    return skip("Docker Hub tag is too recent for the configured age");
+                }
+                _ => {}
+            }
+        }
+        ReferenceOutcome::Updated {
+            from: original.into(),
+            to: format!("{}:{}@{}", image.name, image.tag, tag.digest),
+            reference: image.tag.into(),
+        }
+    }
+
     fn exemption(&self, repo: &str, tag: &str) -> Option<crate::update::AgeExemption> {
         self.cutoff?;
         self.exemptions
@@ -220,7 +274,22 @@ async fn update_file(
     let mut actions = Vec::new();
     let mut edits = Vec::new();
     let scan = sites::scan(source, target.kind)?;
-    for site in scan.sites {
+    for item in scan.sites {
+        let site = match item {
+            Reference::Uses(site) => site,
+            Reference::Image(site) => {
+                let Some(result) = resolver.check_image(&site, filter).await else {
+                    continue;
+                };
+                if let ReferenceOutcome::Updated { to, .. } = &result.outcome
+                    && let Some((value, start)) = site.scalar
+                {
+                    edits.push((start..start + value.len(), to.clone()));
+                }
+                actions.push(result);
+                continue;
+            }
+        };
         if !filter.should_process_package(site.repo) {
             continue;
         }
@@ -237,6 +306,7 @@ async fn update_file(
         actions.push(ActionResult {
             line: site.line,
             action: site.action.into(),
+            image_field: None,
             age_exemption: match &outcome {
                 ReferenceOutcome::Updated { reference, .. } => {
                     resolver.exemption(site.repo, reference)
@@ -278,9 +348,11 @@ pub(super) async fn run(
     filter: &UpdateFilter,
     now: DateTime<Utc>,
     github: &GitHubTagsAdapter,
+    hub: DockerHub<'_>,
 ) -> OrchestratorResult {
     let mut resolver = Resolver {
         github,
+        hub,
         exemptions: &filter.age_exempt,
         cutoff: filter.min_age.and_then(|age| cutoff_from(now, age)),
         // 通常の依存で major を許可していても、ワークフローの major 更新は明示指定時だけ。

@@ -1,4 +1,4 @@
-//! YAML のイベントから、外部のアクションを指す `uses` だけを拾う。
+//! YAML のイベントから、外部のアクションを指す `uses` とジョブ・サービスのイメージを拾う。
 //! ワークフローでは jobs.<id>.uses と jobs.<id>.steps[].uses、アクション定義では
 //! composite action の runs.steps[].uses を見る。
 //! YAML 全体を再出力せず、元の文字列の参照と版コメントだけを差し替える。
@@ -22,10 +22,46 @@ pub(super) const NOT_COMPOSITE: &str = "runs.using is not composite";
 
 #[derive(Debug)]
 pub(super) struct Scan<'a> {
-    pub sites: Vec<Site<'a>>,
+    pub sites: Vec<Reference<'a>>,
     /// 参照を書き換えない理由。`runs.steps` があるのに `runs.using` が composite でない
     /// アクション定義は GitHub が実行しないので、黙って固定せずに理由を報告する。
     pub skip: Option<&'static str>,
+}
+
+#[derive(Debug)]
+pub(super) enum Reference<'a> {
+    Uses(Site<'a>),
+    Image(ImageSite<'a>),
+}
+
+#[derive(Debug)]
+pub(super) struct ImageSite<'a> {
+    pub line: usize,
+    pub field: &'static str,
+    /// 書き換え可能な単一行の値と、引用符を除いた先頭のバイト位置。
+    pub scalar: Option<(&'a str, usize)>,
+}
+
+/// パーサの列は文字単位。デコード結果と元の字面が違う値や複数行の値は書き換えない。
+fn scalar_range<'a>(
+    line: &'a str,
+    mark: Marker,
+    value: &str,
+    style: ScalarStyle,
+) -> Option<(Range<usize>, &'a str)> {
+    let col = line.char_indices().nth(mark.col())?.0;
+    let quote = match style {
+        ScalarStyle::Plain => "",
+        ScalarStyle::SingleQuoted => "'",
+        ScalarStyle::DoubleQuoted => "\"",
+        _ => return None,
+    };
+    let rest = line[col..]
+        .strip_prefix(quote)?
+        .strip_prefix(value)?
+        .strip_prefix(quote)?;
+    let start = col + quote.len();
+    Some((start..start + value.len(), rest))
 }
 
 #[derive(Debug)]
@@ -48,17 +84,9 @@ impl<'a> Site<'a> {
         value: &str,
         style: ScalarStyle,
     ) -> Option<Self> {
-        let col = line.char_indices().nth(mark.col())?.0;
-        let quote = match style {
-            ScalarStyle::Plain => "",
-            ScalarStyle::SingleQuoted => "'",
-            ScalarStyle::DoubleQuoted => "\"",
-            _ => return None,
-        };
-        // エスケープ・複数行など字面とデコード結果が異なる値には触れない。
-        let raw = line[col..].strip_prefix(quote)?;
-        let rest = raw.strip_prefix(value)?.strip_prefix(quote)?;
-        let (action, reference) = raw[..value.len()].split_once('@')?;
+        let (range, rest) = scalar_range(line, mark, value, style)?;
+        let end = range.end;
+        let (action, reference) = line[range].split_once('@')?;
         let (owner, tail) = action.split_once('/')?;
         let repo_name = tail.split('/').next()?;
         if !is_valid_registry_id_segment(owner)
@@ -78,7 +106,6 @@ impl<'a> Site<'a> {
             .and_then(|s| s.split_whitespace().next());
         let annotation =
             word.filter(|v| version(v).is_some() && (is_sha(reference) || *v == reference));
-        let end = col + quote.len() + value.len();
         let separator_end = if let Some(v) = annotation {
             line.len() - suffix.len() + suffix.find(v)?
         } else {
@@ -118,6 +145,10 @@ enum Position {
     Steps,
     Step,
     Uses,
+    Container,
+    Services,
+    Service,
+    Image,
     Other,
 }
 
@@ -166,6 +197,10 @@ pub(super) fn scan(source: &str, kind: Kind) -> Result<Scan<'_>, ScanError> {
                         (Kind::Workflow, Root, Event::Scalar(key, ..)) if key == "jobs" => Jobs,
                         (Kind::Action, Root, Event::Scalar(key, ..)) if key == "runs" => Runs,
                         (_, Jobs, Event::Scalar(..)) => Job,
+                        (_, Job, Event::Scalar(key, ..)) if key == "container" => Container,
+                        (_, Job, Event::Scalar(key, ..)) if key == "services" => Services,
+                        (_, Services, Event::Scalar(..)) => Service,
+                        (_, Container | Service, Event::Scalar(key, ..)) if key == "image" => Image,
                         (_, Job | Runs, Event::Scalar(key, ..)) if key == "steps" => Steps,
                         (_, Runs, Event::Scalar(key, ..)) if key == "using" => Using,
                         (_, Job | Step, Event::Scalar(key, ..)) if key == "uses" => Uses,
@@ -186,8 +221,28 @@ pub(super) fn scan(source: &str, kind: Kind) -> Result<Scan<'_>, ScanError> {
                 if let Some(&(start, line)) = lines.get(span.start.line() - 1)
                     && let Some(site) = Site::parse(line, start, span.start, &value, style)
                 {
-                    found.push(site);
+                    found.push(Reference::Uses(site));
                 }
+            }
+            Event::Scalar(..) | Event::Alias(..) if matches!(pos, Container | Image) => {
+                let mark = span.start;
+                let scalar = if let Event::Scalar(value, style, 0, None) = event
+                    && let Some(&(offset, line)) = lines.get(mark.line() - 1)
+                    && let Some((range, _)) = scalar_range(line, mark, &value, style)
+                {
+                    Some((&line[range.clone()], offset + range.start))
+                } else {
+                    None
+                };
+                found.push(Reference::Image(ImageSite {
+                    line: mark.line(),
+                    field: if matches!(pos, Container) {
+                        "container"
+                    } else {
+                        "image"
+                    },
+                    scalar,
+                }));
             }
             // GitHub のランナーと同じく、大文字と小文字を区別しない。
             Event::Scalar(value, ..) if matches!(pos, Using) => {

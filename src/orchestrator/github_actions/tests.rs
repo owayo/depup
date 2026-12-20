@@ -90,6 +90,7 @@ async fn execute_at(root: &Path, api: &str, options: &[&str]) -> OrchestratorRes
         &filter,
         "2026-01-08T00:00:00Z".parse().unwrap(),
         &GitHubTagsAdapter::for_test(api.to_owned()),
+        DockerHub::for_test(&runner.client, api),
     )
     .await
 }
@@ -169,6 +170,200 @@ async fn refreshes_pins_without_reformatting_or_touching_script_text() {
     assert_eq!(again.summary.total_skips(), 2);
     assert!(!again.summary.has_changes());
     assert_eq!(fs::read_to_string(path).unwrap(), expected);
+}
+
+const NODE_TAG: &str = "/v2/namespaces/library/repositories/node/tags/22";
+const INDEX: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NODE: &str = r#"{
+    "name":"22", "tag_last_pushed":"2026-01-01T00:00:00Z",
+    "digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "images":[{"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
+}"#;
+
+#[tokio::test]
+async fn pins_workflow_images_and_actions_without_changing_yaml_layout() {
+    let source = "\u{feff}jobs:\r\n  test:\r\n    container: 'node:22'  # 維持\r\n    steps:\r\n      - uses: o/r@v4\r\n    services:\r\n      db: {image: \"node:22\", env: {image: other}}\r\n  build:\r\n    container:\r\n      image: node:22";
+    let (dir, path) = project(source);
+    let api = serve_routes(vec![
+        (NODE_TAG, JSON, NODE),
+        ("/repos/o/r/tags?per_page=100", JSON, TAGS),
+        ("/repos/o/r/releases/tags/v4.11.0", JSON, TOO_NEW),
+        ("/repos/o/r/releases/tags/v4.10.0", JSON, AT_LIMIT),
+        (COMMIT_PATH, JSON, COMMIT),
+    ]);
+    let preview = execute(&dir, &api, &["--dry-run"]).await;
+    assert_eq!(preview.summary.total_updates(), 4);
+    assert_eq!(preview.summary.files_modified(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    let pin = format!("node:22@{INDEX}");
+    for (json, diff) in [(false, false), (true, false), (false, true)] {
+        let mut bytes = Vec::new();
+        create_formatter(OutputConfig::from_cli(json, diff, false, false, true))
+            .format(&preview, &mut bytes)
+            .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(&pin) && text.contains(SHA), "{text}");
+        if diff {
+            assert!(text.contains(&format!("-container: node:22\n+container: {pin}")));
+            assert!(text.contains(&format!("+image: {pin}")));
+            assert!(text.contains(&format!("+uses: o/r@{SHA} # v4.10.0")));
+        }
+        if json {
+            let output: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let actions = &output["github_actions"][0]["actions"];
+            assert_eq!(actions[0]["line"], 3);
+            assert_eq!(actions[0]["image_field"], "container");
+            assert_eq!(actions[0]["from"], "node:22");
+            assert_eq!(actions[0]["to"], pin);
+            assert_eq!(actions[0]["reference"], "22");
+            assert!(actions[1].get("image_field").is_none());
+            assert_eq!(actions[2]["image_field"], "image");
+        }
+    }
+    let result = execute(&dir, &api, &[]).await;
+    assert_eq!(result.summary.total_updates(), 4);
+    let expected = source
+        .replace("node:22", &pin)
+        .replace("o/r@v4", &format!("o/r@{SHA} # v4.10.0"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    let again = execute(&dir, &api, &[]).await;
+    assert_eq!(again.summary.total_skips(), 4);
+    assert!(!again.summary.has_changes());
+    assert_eq!(fs::read_to_string(path).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn refreshes_only_the_digest_and_shares_tag_lookups_across_workflows() {
+    let old = format!("sha256:{}", "b".repeat(64));
+    let source =
+        format!("jobs:\n  build:\n    container: docker.io/library/node:22@{old} # keep\n");
+    let (dir, path) = project(&source);
+    let other = write(
+        &dir,
+        ".github/workflows/x.yml",
+        "jobs: {x: {container: node:22}}",
+    );
+    let (api, server) = serve_responses(vec![(
+        "GET /v2/namespaces/library/repositories/node/tags/22 ",
+        JSON,
+        NODE,
+    )]);
+    let result = execute(&dir, &api, &["--max-change", "major"]).await;
+    assert_eq!(result.summary.total_updates(), 2);
+    assert_eq!(result.summary.files_modified(), 2);
+    server.join().unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        source.replace(&old, INDEX)
+    );
+    assert_eq!(
+        fs::read_to_string(other).unwrap(),
+        format!("jobs: {{x: {{container: node:22@{INDEX}}}}}")
+    );
+}
+
+#[tokio::test]
+async fn respects_image_push_time_on_both_initial_pin_and_refresh() {
+    let old = format!("sha256:{}", "b".repeat(64));
+    let source = format!(
+        "jobs:\n  x:\n    container: node:22\n    services:\n      db:\n        image: node:22@{old}\n"
+    );
+    let (dir, path) = project(&source);
+    let api = serve_routes(vec![(NODE_TAG, JSON, NODE)]);
+    fs::write(dir.path().join(".npmrc"), "minimum-release-age=14d\n").unwrap();
+    let strict = execute(&dir, &api, &["--no-age"]).await;
+    assert_eq!(strict.summary.total_skips(), 2);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    fs::remove_file(dir.path().join(".npmrc")).unwrap();
+    let undated = serve_routes(vec![(
+        NODE_TAG,
+        JSON,
+        r#"{"name":"22","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+    )]);
+    let result = execute(&dir, &undated, &[]).await;
+    assert_eq!(result.summary.total_skips(), 2);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    assert_eq!(
+        execute(&dir, &undated, &["--no-age"])
+            .await
+            .summary
+            .total_updates(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn skips_dynamic_and_unsupported_images_and_ignores_unrelated_keys() {
+    let source = r#"env:
+  image: node:22
+jobs:
+  build:
+    container: node:${{ matrix.version }}
+    services:
+      db:
+        image: ghcr.io/example/db:16
+      other:
+        image: localhost:5000/test:next
+      invalid:
+        image: node:22@sha256:bad
+      anchored:
+        image: &base node:22
+      alias:
+        image: *base
+    steps:
+      - uses: docker://node:22
+        with:
+          image: node:22
+      - run: |
+          container: node:22
+"#;
+    let (dir, path) = project(source);
+    write(
+        &dir,
+        "action.yml",
+        "runs:\n  using: docker\n  image: node:22\n",
+    );
+    let api = serve_routes(vec![(NODE_TAG, JSON, NODE)]);
+    let result = execute(&dir, &api, &[]).await;
+    assert_eq!(result.summary.total_skips(), 6);
+    assert_eq!(result.summary.total_dependencies(), 6);
+    let mut bytes = Vec::new();
+    create_formatter(OutputConfig::from_cli(false, true, false, false, false))
+        .format(&result, &mut bytes)
+        .unwrap();
+    let diff = String::from_utf8(bytes).unwrap();
+    assert!(
+        diff.contains("expression") && diff.contains("unsupported registry"),
+        "{diff}"
+    );
+    assert!(!diff.contains("matrix.version"));
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[tokio::test]
+async fn never_pins_invalid_or_missing_tags_and_filters_before_lookup() {
+    let source = "jobs:\n  x:\n    container: missing:1\n    services:\n      a: {image: node:22}\n      b: {image: team/db:16}\n      c: {image: redis}\n";
+    let (dir, path) = project(source);
+    let api = serve_routes(vec![
+        (NODE_TAG, JSON, r#"{"name":"22","digest":"sha256:bad"}"#),
+        ("/v2/namespaces/team/repositories/db/tags/16", JSON, NODE),
+        (
+            "/v2/namespaces/library/repositories/redis/tags/latest",
+            JSON,
+            r#"{"name":"latest","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        ),
+    ]);
+    let failed = execute(&dir, &api, &["--no-age", "--exclude", "redis"]).await;
+    assert_eq!(failed.summary.total_failed(), 3);
+    assert_eq!(failed.summary.total_dependencies(), 3);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    let only = execute(&dir, &api, &["--no-age", "--only", "redis"]).await;
+    assert_eq!(only.summary.total_updates(), 1);
+    assert_eq!(only.summary.total_dependencies(), 1);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        source.replace("redis", &format!("redis:latest@{INDEX}"))
+    );
 }
 
 #[tokio::test]
@@ -304,7 +499,15 @@ async fn global_major_does_not_opt_in_and_patch_limits_minor_updates() {
     let mut args = CliArgs::parse_from(["depup", "--github-actions", "--no-age"]);
     args.path = dir.path().to_owned();
     let filter = UpdateFilter::new().with_max_change(ChangeLevel::Major);
-    let result = run(&args, &filter, Utc::now(), &github).await;
+    let client = crate::registry::HttpClient::default();
+    let result = run(
+        &args,
+        &filter,
+        Utc::now(),
+        &github,
+        DockerHub::for_test(&client, &api),
+    )
+    .await;
     assert_eq!(result.summary.total_updates(), 1);
     assert!(fs::read_to_string(&path).unwrap().contains("# v4.11.0"));
     fs::write(&path, source).unwrap();
@@ -445,7 +648,15 @@ runs:
     let references = |kind| -> Vec<&str> {
         let scan = sites::scan(source, kind).unwrap();
         assert!(scan.skip.is_none());
-        scan.sites.iter().map(|site| site.reference).collect()
+        scan.sites
+            .into_iter()
+            .map(|item| {
+                let Reference::Uses(site) = item else {
+                    panic!("unexpected image")
+                };
+                site.reference
+            })
+            .collect()
     };
     // using は steps の後ろでも、引用符と大文字を含んでもよい
     assert_eq!(references(Kind::Action), ["v3"]);
@@ -627,7 +838,10 @@ jobs:
 "#;
     let sites = sites::scan(source, Kind::Workflow).unwrap().sites;
     assert_eq!(sites.len(), 1);
-    let (range, edit) = sites[0].edit(SHA, "v4.2.2");
+    let Reference::Uses(site) = &sites[0] else {
+        panic!("unexpected image")
+    };
+    let (range, edit) = site.edit(SHA, "v4.2.2");
     let mut output = source.to_owned();
     output.replace_range(range, &edit);
     assert!(output.ends_with(&format!("\"o/r@{SHA}\" }} # v4.2.2\n")));
@@ -655,7 +869,8 @@ async fn only_the_configured_full_tag_bypasses_age_and_reports_why() {
         &args,
         &filter,
         "2026-01-08T00:00:00Z".parse().unwrap(),
-        &GitHubTagsAdapter::for_test(api),
+        &GitHubTagsAdapter::for_test(api.clone()),
+        DockerHub::for_test(&runner.client, &api),
     )
     .await;
     server.join().unwrap();
@@ -694,7 +909,8 @@ async fn verified_owner_applies_to_all_actions_in_that_repository() {
         &args,
         &filter,
         "2026-01-08T00:00:00Z".parse().unwrap(),
-        &GitHubTagsAdapter::for_test(api),
+        &GitHubTagsAdapter::for_test(api.clone()),
+        DockerHub::for_test(&runner.client, &api),
     )
     .await;
     server.join().unwrap();

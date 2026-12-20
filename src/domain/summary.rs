@@ -150,6 +150,9 @@ pub struct WorkflowResult {
 pub struct ActionResult {
     pub line: usize,
     pub action: String,
+    /// イメージ参照なら YAML キー (container / image)。既存の uses の JSON は変えない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_field: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_exemption: Option<crate::update::AgeExemption>,
     #[serde(flatten)]

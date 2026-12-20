@@ -124,7 +124,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub mise: bool,
 
-    /// GitHub Actions の uses だけを age を満たす SHA に固定・更新する（メジャー更新には --max-change major を指定）
+    /// GitHub Actions の uses と Docker Hub の公開イメージを age に従って固定・更新する（uses のメジャー更新には --max-change major を指定）
     #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "mise", "install", "submodules"])]
     pub github_actions: bool,
 

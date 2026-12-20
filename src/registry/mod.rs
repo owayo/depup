@@ -10,6 +10,7 @@
 
 mod client;
 mod crates_io;
+pub(crate) mod docker_hub;
 mod git_remote;
 mod github_tags;
 mod go_proxy;
