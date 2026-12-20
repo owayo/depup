@@ -1,6 +1,37 @@
 # 開発
 
-depup をソースからビルドする人と、メンテナンスする人向けの説明です。準備と標準の `make` ターゲットは、README の「[開発](../README.ja.md#開発)」にあります。
+[README](../README.ja.md)
+
+## 準備と検査
+
+<!-- standard:dev:start -->
+[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
+
+```bash
+make setup   # ツールチェーン (mise) と依存を取得する
+make ci      # CI と同じ検査 (書き換えない)
+```
+
+| コマンド | 説明 |
+|---|---|
+| `make setup` | ツールチェーン (mise) と依存を取得する |
+| `make build` | デバッグ版をビルドする |
+| `make release` | リリース版をビルドする |
+| `make run` | デバッグ版を実行する (引数は ARGS="...") |
+| `make test` | テストを実行する |
+| `make lint` | clippy を警告ゼロで通す |
+| `make fmt` | コードを整形する (書き換える) |
+| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
+| `make check` | 整形と静的検査 (書き換えない) |
+| `make ci` | CI と同じ検査 (書き換えない) |
+| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
+| `make uninstall` | INSTALL_PATH から取り除く |
+| `make clean` | ビルド成果物を消す |
+
+`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
+<!-- standard:dev:end -->
+
+[JSON](../benchmarks/json-manifest/README.ja.md) と [Cargo](../benchmarks/cargo-manifest/README.ja.md) の測定記録には、メモリ上でマニフェストを更新したときの所要時間、メモリ確保回数、生データを掲載しています。
 
 ## 検査と CI
 
@@ -78,8 +109,8 @@ npm と PyPI の取得は `benchmarks/http-compression/measure.sh` で同じよ�
 
 dry_run を付けずに実行すると、次の順に処理します。
 
-1. `Cargo.toml` の版を上げ、`Cargo.lock` は depup 自身の項目だけを同期します（`cargo update --workspace`。依存は解決し直しません）。変更をコミットし、`v<版>` のタグを付けて両方を push します。同じタグがすでにあれば、ここで止まります
-2. 6 つのターゲット（Linux x86_64 と ARM64 の各 GNU 版と musl 版、macOS Apple Silicon、Windows x86_64）をビルドし、アーカイブと `SHA256SUMS-<版>.txt` を添えて GitHub Release を作成します
+1. `Cargo.toml` の版を上げ、`Cargo.lock` は depup 自身の項目だけを同期します（`cargo update --workspace`。依存は解決し直しません）。変更をコミットし、`v<バージョン>` のタグを付けて両方を push します。同じタグがすでにあれば、ここで止まります
+2. 6 つのターゲット（Linux x86_64 と ARM64 の各 GNU 版と musl 版、macOS Apple Silicon、Windows x86_64）をビルドし、アーカイブと `SHA256SUMS-<バージョン>.txt` を添えて GitHub Release を作成します
 3. tap 用の GitHub App が設定されていれば、Homebrew tap（[owayo/homebrew-depup](https://github.com/owayo/homebrew-depup)）を更新します
 4. winget のトークンが設定され、`owayo.depup` が winget-pkgs に登録済みであれば、新しい版を winget-pkgs に提出します。条件を満たさないときは、この手順を飛ばします
 5. 各ジョブの結果を、実行のサマリーに書き出します

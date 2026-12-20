@@ -53,7 +53,7 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
 | モノレポ | `.depup`、Cargo・pnpm・Go の workspace、Gradle のマルチプロジェクト、ネストした install、Tauri プロジェクトに対応します。 |
 | 出力形式 | 公開日を色付きのテキストで表示し、JSON や diff でも出力できます。 |
 
-### 対応言語・ツール
+## 対応言語・ツール
 
 <p align="center">
   <img src="https://img.shields.io/badge/Node.js-339933?logo=nodedotjs&amp;logoColor=white" alt="Node.js">
@@ -70,22 +70,26 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
 
 | 言語 | マニフェスト | レジストリ | ロックファイル |
 |------|-------------|----------|---------------|
-| <img src="https://img.shields.io/badge/-339933?logo=nodedotjs&logoColor=white" height="16"> Node.js | package.json（Bun catalogs を含む） | npm | package-lock.json、pnpm-lock.yaml、yarn.lock、bun.lock、bun.lockb |
-| <img src="https://img.shields.io/badge/-3776AB?logo=python&logoColor=white" height="16"> Python | pyproject.toml | PyPI | uv.lock、requirements.lock、poetry.lock |
-| <img src="https://img.shields.io/badge/-000000?logo=rust&logoColor=white" height="16"> Rust | Cargo.toml | crates.io、[Git](docs/ecosystems.ja.md#rust) | Cargo.lock |
-| <img src="https://img.shields.io/badge/-00ADD8?logo=go&logoColor=white" height="16"> Go | go.mod（go.work のメンバーも自動検出） | Go Proxy | go.sum |
-| <img src="https://img.shields.io/badge/-CC342D?logo=ruby&logoColor=white" height="16"> Ruby | Gemfile | RubyGems | Gemfile.lock |
-| <img src="https://img.shields.io/badge/-777BB4?logo=php&logoColor=white" height="16"> PHP | composer.json | Packagist | composer.lock |
-| <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16"> Java | build.gradle、build.gradle.kts、gradle/*.versions.toml（settings.gradle のサブプロジェクトも自動検出） | Maven Central | gradle.lockfile |
-| <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16"> Swift | Package.swift | GitHub Tags | Package.resolved |
-| <img src="docs/images/badge-mise-icon.svg" height="16"> mise | mise.toml、.mise.toml、.config/mise/config.toml、.tool-versions など | `mise ls-remote` | mise.lock |
-| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16"> GitHub Actions | `.github/workflows/*.yml`、`*.yaml`、ルート直下と `.github/actions/` 以下の `action.yml`、`action.yaml` | GitHub API、Docker Hub API | — |
+| <img src="https://img.shields.io/badge/-339933?logo=nodedotjs&logoColor=white" height="16" alt="Node.js のロゴ" aria-hidden="true"> Node.js | package.json（Bun catalogs を含む） | npm | package-lock.json、pnpm-lock.yaml、yarn.lock、bun.lock、bun.lockb |
+| <img src="https://img.shields.io/badge/-3776AB?logo=python&logoColor=white" height="16" alt="Python のロゴ" aria-hidden="true"> Python | pyproject.toml | PyPI | uv.lock、requirements.lock、poetry.lock |
+| <img src="https://img.shields.io/badge/-000000?logo=rust&logoColor=white" height="16" alt="Rust のロゴ" aria-hidden="true"> Rust | Cargo.toml | crates.io、[Git](docs/ecosystems.ja.md#rust) | Cargo.lock |
+| <img src="https://img.shields.io/badge/-00ADD8?logo=go&logoColor=white" height="16" alt="Go のロゴ" aria-hidden="true"> Go | go.mod（go.work のメンバーも自動検出） | Go Proxy | go.sum |
+| <img src="https://img.shields.io/badge/-CC342D?logo=ruby&logoColor=white" height="16" alt="Ruby のロゴ" aria-hidden="true"> Ruby | Gemfile | RubyGems | Gemfile.lock |
+| <img src="https://img.shields.io/badge/-777BB4?logo=php&logoColor=white" height="16" alt="PHP のロゴ" aria-hidden="true"> PHP | composer.json | Packagist | composer.lock |
+| <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16" alt="OpenJDK のロゴ" aria-hidden="true"> Java | build.gradle、build.gradle.kts、gradle/*.versions.toml（settings.gradle のサブプロジェクトも自動検出） | Maven Central | gradle.lockfile |
+| <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16" alt="Swift のロゴ" aria-hidden="true"> Swift | Package.swift | GitHub Tags | Package.resolved |
+| <img src="docs/images/badge-mise-icon.svg" height="16" alt="mise のロゴ" aria-hidden="true"> mise | mise.toml、.mise.toml、.config/mise/config.toml、.tool-versions など | `mise ls-remote` | mise.lock |
+| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16" alt="GitHub Actions のロゴ" aria-hidden="true"> GitHub Actions | `.github/workflows/*.yml`、`*.yaml`、ルート直下と `.github/actions/` 以下の `action.yml`、`action.yaml` | GitHub API、Docker Hub API | — |
 
 ## 動作環境
+
+配布対象は macOS (Apple Silicon)、Linux (x86_64, ARM64)、Windows (x64) です。
 
 - **mise**: 実行時には、mise のツールバージョンを更新する場合にのみ必要です（バージョン一覧を `mise ls-remote` から取得するため）。mise がない環境では mise の設定ファイルを読み飛ばし、警告を 1 回表示して他の言語の更新を続けます。
 - **パッケージマネージャー**: `--install` は各プロジェクトのパッケージマネージャー（npm、pnpm、uv、Cargo、Bundler、Composer、Gradle など）を実行するため、それらが入っている必要があります。入っていないパッケージマネージャーは install の失敗として扱います。
 - **ネットワーク接続**: バージョンは公開レジストリから取得し、脆弱性チェックでは OSV.dev の API に問い合わせます。
+
+ビルドとテストの手順は[開発ガイド](docs/development.ja.md)にあります。
 
 ## インストール
 
@@ -112,16 +116,16 @@ cargo install --git https://github.com/owayo/depup --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/depup/releases/latest) から自分の環境のアーカイブを取得して展開し、`depup` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[Releases](https://github.com/owayo/depup/releases/latest) から自分の環境のアーカイブを取得して展開し、`depup` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| Linux (x86_64, GNU) | `depup-<版>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `depup-<版>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64, GNU) | `depup-<版>-aarch64-unknown-linux-gnu.tar.gz` |
-| Linux (ARM64, musl) | `depup-<版>-aarch64-unknown-linux-musl.tar.gz` |
-| macOS (Apple Silicon) | `depup-<版>-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `depup-<版>-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `depup-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `depup-<バージョン>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `depup-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `depup-<バージョン>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `depup-<バージョン>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `depup-<バージョン>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine depup`。
 
@@ -272,39 +276,6 @@ max_change = "minor"
 ```
 
 すべてのキー、`.depup` の書式、不正な値の扱いは [docs/configuration.ja.md](docs/configuration.ja.md) にまとめています。
-
-## 開発
-
-<!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
-
-```bash
-make setup   # ツールチェーン (mise) と依存を取得する
-make ci      # CI と同じ検査 (書き換えない)
-```
-
-| コマンド | 説明 |
-|---|---|
-| `make setup` | ツールチェーン (mise) と依存を取得する |
-| `make build` | デバッグ版をビルドする |
-| `make release` | リリース版をビルドする |
-| `make run` | デバッグ版を実行する (引数は ARGS="...") |
-| `make test` | テストを実行する |
-| `make lint` | clippy を警告ゼロで通す |
-| `make fmt` | コードを整形する (書き換える) |
-| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
-| `make check` | 整形と静的検査 (書き換えない) |
-| `make ci` | CI と同じ検査 (書き換えない) |
-| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
-| `make uninstall` | INSTALL_PATH から取り除く |
-| `make clean` | ビルド成果物を消す |
-
-`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
-<!-- standard:dev:end -->
-
-[開発ガイド](docs/development.ja.md)で、追加のテスト用ターゲット、性能計測、OS ごとの CI、リリースの手順を説明しています。Windows では Git Bash で `make` を実行するか、ガイドにある PowerShell のコマンドを使ってください。
-
-[JSON](benchmarks/json-manifest/README.ja.md) と [Cargo](benchmarks/cargo-manifest/README.ja.md) の測定記録には、メモリ上でマニフェストを更新したときの所要時間、メモリ確保回数、生データを掲載しています。
 
 ## ライセンス
 

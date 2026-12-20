@@ -53,7 +53,7 @@ Add `--install` to run each project's package manager and audit the resolved ver
 | Monorepos | Supports `.depup`, Cargo, pnpm and Go workspaces, Gradle multi-project builds, nested installs, and Tauri projects. |
 | Output formats | Shows release dates in colored text and supports JSON and diffs. |
 
-### Supported Languages and Tools
+## Supported Languages and Tools
 
 <p align="center">
   <img src="https://img.shields.io/badge/Node.js-339933?logo=nodedotjs&amp;logoColor=white" alt="Node.js">
@@ -70,22 +70,26 @@ Add `--install` to run each project's package manager and audit the resolved ver
 
 | Language | Manifest | Registry | Lock Files |
 |----------|----------|----------|------------|
-| <img src="https://img.shields.io/badge/-339933?logo=nodedotjs&logoColor=white" height="16"> Node.js | package.json (including Bun catalogs) | npm | package-lock.json, pnpm-lock.yaml, yarn.lock, bun.lock, bun.lockb |
-| <img src="https://img.shields.io/badge/-3776AB?logo=python&logoColor=white" height="16"> Python | pyproject.toml | PyPI | uv.lock, requirements.lock, poetry.lock |
-| <img src="https://img.shields.io/badge/-000000?logo=rust&logoColor=white" height="16"> Rust | Cargo.toml | crates.io, [Git](docs/ecosystems.md#rust) | Cargo.lock |
-| <img src="https://img.shields.io/badge/-00ADD8?logo=go&logoColor=white" height="16"> Go | go.mod (go.work members auto-detected) | Go Proxy | go.sum |
-| <img src="https://img.shields.io/badge/-CC342D?logo=ruby&logoColor=white" height="16"> Ruby | Gemfile | RubyGems | Gemfile.lock |
-| <img src="https://img.shields.io/badge/-777BB4?logo=php&logoColor=white" height="16"> PHP | composer.json | Packagist | composer.lock |
-| <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16"> Java | build.gradle, build.gradle.kts, gradle/*.versions.toml (settings.gradle subprojects auto-detected) | Maven Central | gradle.lockfile |
-| <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16"> Swift | Package.swift | GitHub Tags | Package.resolved |
-| <img src="docs/images/badge-mise-icon.svg" height="16"> mise | mise.toml, .mise.toml, .config/mise/config.toml, .tool-versions, etc. | `mise ls-remote` | mise.lock |
-| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16"> GitHub Actions | `.github/workflows/*.yml`, `*.yaml`, and `action.yml`, `action.yaml` in the root and under `.github/actions/` | GitHub API, Docker Hub API | — |
+| <img src="https://img.shields.io/badge/-339933?logo=nodedotjs&logoColor=white" height="16" alt="Node.js logo" aria-hidden="true"> Node.js | package.json (including Bun catalogs) | npm | package-lock.json, pnpm-lock.yaml, yarn.lock, bun.lock, bun.lockb |
+| <img src="https://img.shields.io/badge/-3776AB?logo=python&logoColor=white" height="16" alt="Python logo" aria-hidden="true"> Python | pyproject.toml | PyPI | uv.lock, requirements.lock, poetry.lock |
+| <img src="https://img.shields.io/badge/-000000?logo=rust&logoColor=white" height="16" alt="Rust logo" aria-hidden="true"> Rust | Cargo.toml | crates.io, [Git](docs/ecosystems.md#rust) | Cargo.lock |
+| <img src="https://img.shields.io/badge/-00ADD8?logo=go&logoColor=white" height="16" alt="Go logo" aria-hidden="true"> Go | go.mod (go.work members auto-detected) | Go Proxy | go.sum |
+| <img src="https://img.shields.io/badge/-CC342D?logo=ruby&logoColor=white" height="16" alt="Ruby logo" aria-hidden="true"> Ruby | Gemfile | RubyGems | Gemfile.lock |
+| <img src="https://img.shields.io/badge/-777BB4?logo=php&logoColor=white" height="16" alt="PHP logo" aria-hidden="true"> PHP | composer.json | Packagist | composer.lock |
+| <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16" alt="OpenJDK logo" aria-hidden="true"> Java | build.gradle, build.gradle.kts, gradle/*.versions.toml (settings.gradle subprojects auto-detected) | Maven Central | gradle.lockfile |
+| <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16" alt="Swift logo" aria-hidden="true"> Swift | Package.swift | GitHub Tags | Package.resolved |
+| <img src="docs/images/badge-mise-icon.svg" height="16" alt="mise logo" aria-hidden="true"> mise | mise.toml, .mise.toml, .config/mise/config.toml, .tool-versions, etc. | `mise ls-remote` | mise.lock |
+| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16" alt="GitHub Actions logo" aria-hidden="true"> GitHub Actions | `.github/workflows/*.yml`, `*.yaml`, and `action.yml`, `action.yaml` in the root and under `.github/actions/` | GitHub API, Docker Hub API | — |
 
 ## Requirements
+
+Release binaries are available for macOS (Apple Silicon), Linux (x86_64, ARM64), and Windows (x64).
 
 - **mise**: At runtime, only needed to update mise tool versions (version lists come from `mise ls-remote`). Without it, depup ignores mise config files, warns once, and continues with the other languages
 - **Package managers**: `--install` runs the package manager of each project (npm, pnpm, uv, Cargo, Bundler, Composer, Gradle, and so on), so it must be installed; a package manager that is not installed counts as a failed install
 - **Network access**: Versions are looked up in the public registries, and the vulnerability check queries the OSV.dev API
+
+See the [development guide](docs/development.md) for build and test instructions.
 
 ## Installation
 
@@ -272,39 +276,6 @@ max_change = "minor"
 ```
 
 All keys, the `.depup` format, and how invalid values are handled: [docs/configuration.md](docs/configuration.md)
-
-## Development
-
-<!-- standard:dev:start -->
-Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
-
-```bash
-make setup   # Install the toolchain (mise) and dependencies
-make ci      # Run the same checks as CI (no changes)
-```
-
-| Command | Description |
-|---|---|
-| `make setup` | Install the toolchain (mise) and dependencies |
-| `make build` | Build a debug binary |
-| `make release` | Build a release binary |
-| `make run` | Run the debug binary (arguments via ARGS="...") |
-| `make test` | Run the tests |
-| `make lint` | Run clippy with warnings as errors |
-| `make fmt` | Format the code (rewrites files) |
-| `make fmt-check` | Check the formatting (no changes) |
-| `make check` | Run fmt-check and lint (no changes) |
-| `make ci` | Run the same checks as CI (no changes) |
-| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
-| `make uninstall` | Remove the binary from INSTALL_PATH |
-| `make clean` | Remove build artifacts |
-
-Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
-<!-- standard:dev:end -->
-
-The [development guide](docs/development.md) covers additional test targets, benchmarks, CI on each OS, and releases. On Windows, run the `make` targets in Git Bash or use the equivalent PowerShell commands in the guide.
-
-The [JSON](benchmarks/json-manifest/README.md) and [Cargo](benchmarks/cargo-manifest/README.md) benchmark reports include timings, allocation counts, and raw samples for in-memory manifest updates.
 
 ## License
 

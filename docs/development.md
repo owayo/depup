@@ -1,10 +1,41 @@
 # Development
 
-Notes for building and maintaining depup. The setup and the standard `make` targets are in the [Development](../README.md#development) section of the README.
+[README](../README.md)
+
+## Setup and checks
+
+<!-- standard:dev:start -->
+Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
+
+```bash
+make setup   # Install the toolchain (mise) and dependencies
+make ci      # Run the same checks as CI (no changes)
+```
+
+| Command | Description |
+|---|---|
+| `make setup` | Install the toolchain (mise) and dependencies |
+| `make build` | Build a debug binary |
+| `make release` | Build a release binary |
+| `make run` | Run the debug binary (arguments via ARGS="...") |
+| `make test` | Run the tests |
+| `make lint` | Run clippy with warnings as errors |
+| `make fmt` | Format the code (rewrites files) |
+| `make fmt-check` | Check the formatting (no changes) |
+| `make check` | Run fmt-check and lint (no changes) |
+| `make ci` | Run the same checks as CI (no changes) |
+| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
+| `make uninstall` | Remove the binary from INSTALL_PATH |
+| `make clean` | Remove build artifacts |
+
+Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
+<!-- standard:dev:end -->
+
+The [JSON](../benchmarks/json-manifest/README.md) and [Cargo](../benchmarks/cargo-manifest/README.md) benchmark reports include timings, allocation counts, and raw samples for in-memory manifest updates.
 
 ## Checks and CI
 
-The CI quality job runs `make setup` and `make ci` on Linux and macOS, so running `make ci` locally performs the same checks: formatting, clippy, and the full test suite. On Windows, the CI build job runs `cargo test --locked` directly. The build job also builds the five release targets, because a dry run of the release workflow does not build anything.
+The CI quality job runs `make setup` and `make ci` on Linux and macOS, so running `make ci` locally performs the same checks: formatting, clippy, and the full test suite. On Windows, the CI build job runs `cargo test --locked` directly. The build job also builds the six release targets, because a dry run of the release workflow does not build anything.
 
 Both CI jobs cache Cargo dependencies and build artifacts with `cache-bin: false`. Restoring `~/.cargo/bin` can overwrite the rustup executable used by mise and cause macOS to terminate it with SIGKILL.
 
