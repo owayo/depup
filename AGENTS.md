@@ -80,6 +80,7 @@ src/
     packagist.rs     - Packagist
     maven_central.rs - Maven Central
     github_tags.rs   - GitHub Tags (Swift と GitHub Actions の一覧取得・日付検証。Actions は公開日とコミット日時の両方を確認)
+    docker_hub.rs    - GitHub Actions のジョブ・サービスで使う公開イメージ。sites.rs が container 短縮形と container.image、services.<name>.image を拾う。タグ全体の digest と tag_last_pushed を同じ応答から取得し、初回・再更新ともプロジェクトの age を適用する。GitHub の認証情報と age の例外は使わない (#273)
     git_remote.rs    - git ls-remote で branch/tag/HEAD を取得 (Rust git 依存向け)
     git_remote/age.rs - Cargo の Git 依存のコミット・注釈付きタグ・GitHub Release 日時と配布元の例外を照合。orchestrator/git.rs が候補選択と install 後の最終 lock 監査で共用
     mise_registry.rs - mise ls-remote --json でツールのバージョン一覧を取得

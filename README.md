@@ -47,7 +47,7 @@ Add `--install` to run each project's package manager and audit the resolved ver
 | Dependency resolution | `--install` passes a minimum age or cutoff date to pnpm, Bun, uv, and mise. Bun applies it to newly resolved transitive dependencies too. |
 | Lockfile audits | After installation, depup checks direct and transitive versions in `Cargo.lock` and supported npm and pnpm lockfiles. If a newly added version still violates the age policy, depup restores the affected files and returns exit code `2`. |
 | Multi-language updates | Rewrites declarations for eight languages and mise tools in one run, including Bun catalogs in `package.json`. |
-| GitHub Actions | [`--github-actions`](docs/ecosystems.md#github-actions) pins `uses` to the latest release in the same major that meets the cooldown. Run it again to refresh the full commit SHA and version comment. |
+| GitHub Actions | [`--github-actions`](docs/ecosystems.md#github-actions) pins `uses` to a commit in the same major and public Docker Hub job and service images to SHA-256 digests. Run it again to refresh pins after the cooldown. |
 | Git submodules | [`--submodules`](docs/ecosystems.md#git-submodules) follows the tracking branch by default. Add `--submodule-tags` to follow the latest numbered tag. |
 | Version constraints | Keeps intentional pins by default. Preserves range operators and upper bounds, including prerelease and patch qualifiers, and Cargo wildcard notation such as `= 1.*`. |
 | Monorepos | Supports `.depup`, Cargo, pnpm and Go workspaces, Gradle multi-project builds, nested installs, and Tauri projects. |
@@ -79,7 +79,7 @@ Add `--install` to run each project's package manager and audit the resolved ver
 | <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16"> Java | build.gradle, build.gradle.kts, gradle/*.versions.toml (settings.gradle subprojects auto-detected) | Maven Central | gradle.lockfile |
 | <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16"> Swift | Package.swift | GitHub Tags | Package.resolved |
 | <img src="docs/images/badge-mise-icon.svg" height="16"> mise | mise.toml, .mise.toml, .config/mise/config.toml, .tool-versions, etc. | `mise ls-remote` | mise.lock |
-| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16"> GitHub Actions | `.github/workflows/*.yml`, `*.yaml`, and `action.yml`, `action.yaml` in the root and under `.github/actions/` | GitHub API | — |
+| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16"> GitHub Actions | `.github/workflows/*.yml`, `*.yaml`, and `action.yml`, `action.yaml` in the root and under `.github/actions/` | GitHub API, Docker Hub API | — |
 
 ## Requirements
 

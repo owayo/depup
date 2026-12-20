@@ -52,7 +52,7 @@ Both packages are automatically adjusted to the same major.minor version (e.g., 
 
 ## GitHub Actions
 
-Run these commands from the repository root to preview and then pin external actions and reusable workflows in workflows and composite actions. Ordinary dependency updates leave these files untouched.
+Run these commands from the repository root to preview and then pin external actions, reusable workflows and container images. Ordinary dependency updates leave these files untouched.
 
 ```bash
 depup --github-actions --dry-run --diff
@@ -61,9 +61,9 @@ depup --github-actions
 
 depup reads the following files under the given root.
 
-| File | Pinned `uses` |
+| File | References to pin |
 |---|---|
-| `*.yml` and `*.yaml` directly in `.github/workflows/` | `jobs.<id>.uses` and `jobs.<id>.steps[].uses` |
+| `*.yml` and `*.yaml` directly in `.github/workflows/` | `jobs.<id>.uses`, `jobs.<id>.steps[].uses` and [job and service images](#job-and-service-images) |
 | `action.yml` or `action.yaml` in the root | `runs.steps[].uses` of a composite action (`runs.using: composite`) |
 | `action.yml` or `action.yaml` anywhere under `.github/actions/` | Same as above |
 
@@ -73,7 +73,7 @@ For example, if `v4.4.0` is the newest eligible release of `actions/checkout@v4`
 - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 ```
 
-Run the same command again to refresh the SHA and comment. depup checks existing pins against numbered tags. If a tag has moved, the version comment can identify the series. It skips unknown pins without a version, conflicting majors, local actions, Docker references, branches and expressions.
+Run the same command again to refresh the SHA and comment. depup checks existing pins against numbered tags. If a tag has moved, the version comment can identify the series. It skips unknown pins without a version, conflicting majors, local actions, `uses: docker://...`, branches and expressions.
 
 - The default stays within the current major. Use `depup --github-actions --max-change major` to allow a new major for this run. A global `max_change = "major"` alone does not enable it. Use `--max-change patch` to stay within the current minor.
 - Use `--only actions/checkout` or `--exclude actions/checkout` to select by repository, including actions in subdirectories.
@@ -83,6 +83,22 @@ Run the same command again to refresh the SHA and comment. depup checks existing
 - A definition that has `runs.steps` but whose `runs.using` is not `composite` stays unchanged and is reported as `skipped: runs.using is not composite`. JavaScript and Docker action definitions have no references to pin.
 - The usual [age settings](configuration.md) apply. For example, `--age 2w` requires both the release and the commit to be at least two weeks old. When a GitHub Release is absent, depup uses the date of an annotated tag pointing to that commit. An undated lightweight tag cannot pass the age check. If no eligible stable version is available, the reference stays unchanged.
 - Set `GITHUB_TOKEN` or `GH_TOKEN` for authenticated GitHub API requests. This mode skips OSV checks and does not run package managers.
+
+### Job and service images
+
+For public Docker Hub images, depup reads `jobs.<id>.container`, `jobs.<id>.container.image` and `jobs.<id>.services.<name>.image`. Preview the changes with `depup --github-actions --dry-run --diff`. The digests below are abbreviated.
+
+```diff
+-container: node:22
++container: node:22@sha256:…
+-image: postgres:16
++image: postgres:16@sha256:…
+```
+
+- depup keeps the tag and checks it again on each run. It writes the digest of the entire index for multi-platform images. If the digest matches, there is no change. An omitted tag becomes `:latest` on first pin. A digest without a tag stays as written.
+- The cooldown starts at the tag's last push on Docker Hub. If the tag is too recent or its push time is unknown, depup skips both initial pins and refreshes while the cooldown applies. GitHub repository exemptions and `--max-change` do not affect images.
+- Pass the image name as written, without the tag or digest, to `--only` or `--exclude` (for example, `--only node` or `--exclude docker.io/library/postgres`).
+- depup queries the [Docker Hub tag API](https://docs.docker.com/reference/api/hub/latest/operations/GetRepositoryTag/) anonymously. Expressions, aliases and other registries are skipped with a reason. An API failure or invalid digest leaves the affected value unchanged and produces exit code `2`.
 
 ## Git Submodules
 

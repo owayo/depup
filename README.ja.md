@@ -47,7 +47,7 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
 | 依存の解決 | `--install` は pnpm・Bun・uv・mise に待機期間または公開日時の上限を渡します。Bun では新たに解決する推移依存にも適用されます。 |
 | lockfile の監査 | `--install` 後に `Cargo.lock` と対応する npm・pnpm の lockfile で直接依存と推移依存を確認します。新たに加わった版が待機期間を満たせない場合は、影響を受けるファイルを復元し、終了コード `2` を返します。 |
 | 複数言語の更新 | 8 言語の依存と mise のツールを 1 回で更新します。`package.json` の Bun カタログにも対応します。 |
-| GitHub Actions | [`--github-actions`](docs/ecosystems.ja.md#github-actions) で、待機期間を満たす同一メジャーの最新版に `uses` を固定します。40 桁のコミット SHA と版コメントを次回以降も更新できます。 |
+| GitHub Actions | [`--github-actions`](docs/ecosystems.ja.md#github-actions) で、`uses` は同一メジャーのコミット SHA に、ジョブとサービスで使う Docker Hub の公開イメージは SHA-256 ダイジェストに固定します。次回以降も待機期間を満たすものを更新できます。 |
 | Git サブモジュール | [`--submodules`](docs/ecosystems.ja.md#git-サブモジュール) は既定でブランチの先端を追跡します。`--submodule-tags` を加えると最新の番号付きタグを追跡します。 |
 | バージョン制約 | 固定版はデフォルトで維持します。範囲指定の演算子や、プレリリースとパッチの修飾子を含む上限、Cargo の `= 1.*` の形も保ちます。 |
 | モノレポ | `.depup`、Cargo・pnpm・Go の workspace、Gradle のマルチプロジェクト、ネストした install、Tauri プロジェクトに対応します。 |
@@ -79,7 +79,7 @@ Node.js や Python、Rust など、複数言語のマニフェストを 1 回で
 | <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16"> Java | build.gradle、build.gradle.kts、gradle/*.versions.toml（settings.gradle のサブプロジェクトも自動検出） | Maven Central | gradle.lockfile |
 | <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16"> Swift | Package.swift | GitHub Tags | Package.resolved |
 | <img src="docs/images/badge-mise-icon.svg" height="16"> mise | mise.toml、.mise.toml、.config/mise/config.toml、.tool-versions など | `mise ls-remote` | mise.lock |
-| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16"> GitHub Actions | `.github/workflows/*.yml`、`*.yaml`、ルート直下と `.github/actions/` 以下の `action.yml`、`action.yaml` | GitHub API | — |
+| <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16"> GitHub Actions | `.github/workflows/*.yml`、`*.yaml`、ルート直下と `.github/actions/` 以下の `action.yml`、`action.yaml` | GitHub API、Docker Hub API | — |
 
 ## 動作環境
 
@@ -167,7 +167,7 @@ depup --exclude react
 # プロジェクトに待機期間の指定がなければ 2 週間に設定
 depup --age 2w
 
-# GitHub Actions の SHA 固定と更新をプレビューしてから適用
+# GitHub Actions のコミット SHA とイメージのダイジェストを確認してから固定・更新
 depup --github-actions --dry-run --diff
 depup --github-actions
 
