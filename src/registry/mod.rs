@@ -18,6 +18,8 @@ mod gradle_versions;
 mod maven_central;
 mod mise_registry;
 mod npm;
+mod nuget;
+pub use nuget::NuGetAdapter;
 pub(crate) mod owners;
 mod packagist;
 mod pypi;

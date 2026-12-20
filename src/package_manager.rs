@@ -622,6 +622,8 @@ impl SystemPackageManager {
                 pm_if_any_exists(working_dir, &["Cargo.toml"], "cargo")
             }
             Language::Go => pm_if_any_exists(working_dir, &["go.mod"], "go"),
+            // NuGet では MSBuild を起動せず、マニフェストだけを書き換える。
+            Language::NuGet => None,
             Language::Ruby => pm_if_any_exists(working_dir, &["Gemfile"], "bundle"),
             Language::Php => pm_if_any_exists(working_dir, &["composer.json"], "composer"),
             // gradlew が利用可能ならそちらを優先し、なければ gradle にフォールバック

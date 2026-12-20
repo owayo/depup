@@ -40,6 +40,7 @@ impl Source {
             Language::Java if package == crate::manifest::GRADLE_WRAPPER_PACKAGE => Self::Gradle,
             Language::Java => info.maven_source?,
             Language::Swift => Self::Swift,
+            Language::NuGet => return None,
             Language::Mise => Self::Mise,
         })
     }

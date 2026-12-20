@@ -339,6 +339,23 @@ Gradle coordinates declared inside `resolutionStrategy { force ... }`, `constrai
 
 JVM milestone releases are treated as prereleases and are removed from the candidates while the current version is stable: `4.0.0-M1`, the legacy Spring Boot dot form `2.0.0.M1`, and the spelled-out `-milestone1`. Without this, a project on `assertj-core 3.24.2` would be bumped to `4.0.0-M1`, `junit-bom 5.10.0` to `5.13.0-M3`, and `spring-core 5.3.23` to `7.0.0-M6`. Detection is limited to tokens where `m` is immediately followed by digits, so stable JVM qualifiers (`.Final`, `-jre`, `-android`, `.RELEASE`, `.GA`, `-SP1`) and identifiers like `-macos1` are never misclassified. As with other prereleases, a project already on a milestone keeps milestone candidates so it can advance to the next one.
 
+### NuGet
+
+`depup --nuget --dry-run --diff` checks the current directory and directories listed in `.depup`. It reads literal versions on `PackageReference` in `.csproj`, `.fsproj`, `.vbproj` and `.vcxproj`, and on `PackageVersion` in `Directory.Packages.props`. Both a `Version` attribute and a child element work.
+
+```xml
+<!-- Example in a project file -->
+<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+<!-- With central management, put the version in Directory.Packages.props -->
+<PackageVersion Include="Newtonsoft.Json" Version="13.0.3" />
+```
+
+For central management use an unversioned reference in the project. depup updates only the declaration that carries the version. Add nested project and central manifest directories separately to `.depup`. Bare MSBuild versions are minimum versions. Bracket pins such as `[1.2.3]` and legacy `packages.config` entries require `--include-pinned`. Ranges, floating versions, properties, ambiguous or conditional declarations, and overrides are left alone. depup does not run MSBuild or restore NuGet lock files, even with `--install`.
+
+Only public nuget.org packages are supported. depup reads listed versions and publication dates from the V3 registration API. It skips directories with a conventional NuGet.Config in that directory or an ancestor and rejects explicit restore sources in the manifest. It does not evaluate imports, user settings or feed mappings. Avoid scanning projects that rely on those to resolve private dependencies.
+
+For native distribution, an optional depup-specific `DepupSha256` child on a versioned item keeps a checksum list in sync. Each line contains 64 hexadecimal digits, whitespace and a case-sensitive path in the archive. Use `.` for the required archive checksum. On update, depup downloads the selected package, computes the checksums without extracting to disk, and changes them with the version. Both the download and the combined uncompressed files are limited to 64 MiB each. A missing file or a failed download prevents that update. Verify publisher identity separately before distributing binaries.
+
 ### Swift
 
 Only dependencies on GitHub URLs with a version requirement are processed. Non-GitHub URLs and `branch:` / `revision:` requirements are not processed, and neither are Swift Package Registry `id:` dependencies (`.package(id: "scope.name", ...)`), because the registry API adapter is not implemented yet (support is planned).

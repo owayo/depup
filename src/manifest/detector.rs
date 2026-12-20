@@ -105,6 +105,12 @@ pub fn detect_manifests_with_warnings(dir: &Path) -> ManifestDetection {
 
     // 各マニフェストタイプを検出する
     for language in Language::all() {
+        if *language == Language::NuGet {
+            for path in super::nuget::detect(dir, &mut warnings) {
+                push_unique_manifest(&mut manifests, path, Language::NuGet);
+            }
+            continue;
+        }
         let manifest_name = language.manifest_filename();
         let manifest_path = dir.join(manifest_name);
 

@@ -33,7 +33,7 @@
 
 depup helps keep compromised releases out of routine dependency updates. The default one-week cooldown gives maintainers and registries time to flag a malicious release. depup checks update candidates against published vulnerability and malware reports on OSV.dev.
 
-One run finds and updates manifests for Node.js, Python, Rust, Go, Ruby, PHP, Java, Swift, and mise. By default, depup keeps intentional pins. It preserves range operators and upper bounds when rewriting constraints.
+One run finds and updates manifests for Node.js, Python, Rust, Go, Ruby, PHP, Java, Swift, NuGet, and mise. By default, depup keeps intentional pins. It preserves range operators and upper bounds when rewriting constraints.
 
 Add `--install` to run each project's package manager and audit the resolved versions in `Cargo.lock` and supported npm and pnpm lockfiles.
 
@@ -63,6 +63,7 @@ Add `--install` to run each project's package manager and audit the resolved ver
   <img src="https://img.shields.io/badge/Ruby-CC342D?logo=ruby&amp;logoColor=white" alt="Ruby">
   <img src="https://img.shields.io/badge/PHP-777BB4?logo=php&amp;logoColor=white" alt="PHP">
   <img src="https://img.shields.io/badge/Java-ED8B00?logo=openjdk&amp;logoColor=white" alt="Java">
+  <img src="https://img.shields.io/badge/NuGet-004880?logo=nuget&amp;logoColor=white" alt="NuGet">
   <img src="https://img.shields.io/badge/Swift-F05138?logo=swift&amp;logoColor=white" alt="Swift">
   <img src="docs/images/badge-mise.svg" alt="mise">
   <a href="docs/ecosystems.md#github-actions"><img src="https://img.shields.io/badge/GitHub_Actions-2088FF?logo=githubactions&amp;logoColor=white" alt="GitHub Actions"></a>
@@ -78,6 +79,7 @@ Add `--install` to run each project's package manager and audit the resolved ver
 | <img src="https://img.shields.io/badge/-777BB4?logo=php&logoColor=white" height="16" alt="PHP logo" aria-hidden="true"> PHP | composer.json | Packagist | composer.lock |
 | <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16" alt="OpenJDK logo" aria-hidden="true"> Java | build.gradle, build.gradle.kts, gradle/*.versions.toml (settings.gradle subprojects auto-detected) | Maven Central | gradle.lockfile |
 | <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16" alt="Swift logo" aria-hidden="true"> Swift | Package.swift | GitHub Tags | Package.resolved |
+| <img src="https://img.shields.io/badge/-004880?logo=nuget&logoColor=white" height="16" alt="" aria-hidden="true"> NuGet | Directory.Packages.props, *.csproj, *.fsproj, *.vbproj, *.vcxproj, packages.config | nuget.org | No restore |
 | <img src="docs/images/badge-mise-icon.svg" height="16" alt="mise logo" aria-hidden="true"> mise | mise.toml, .mise.toml, .config/mise/config.toml, .tool-versions, etc. | `mise ls-remote` | mise.lock |
 | <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16" alt="GitHub Actions logo" aria-hidden="true"> GitHub Actions | `.github/workflows/*.yml`, `*.yaml`, and `action.yml`, `action.yaml` in the root and under `.github/actions/` | GitHub API, Docker Hub API | — |
 

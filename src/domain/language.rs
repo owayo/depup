@@ -23,6 +23,8 @@ pub enum Language {
     Java,
     /// Swift エコシステム (Package.swift)
     Swift,
+    /// NuGet (MSBuild / packages.config)
+    NuGet,
     /// mise ツールチェーン (mise.toml, .tool-versions)
     Mise,
 }
@@ -39,6 +41,7 @@ impl Language {
             Language::Php => "composer.json",
             Language::Java => "build.gradle",
             Language::Swift => "Package.swift",
+            Language::NuGet => "Directory.Packages.props",
             Language::Mise => "mise.toml",
         }
     }
@@ -60,6 +63,7 @@ impl Language {
             Language::Php => &["composer.lock"],
             Language::Java => &["gradle.lockfile"],
             Language::Swift => &["Package.resolved"],
+            Language::NuGet => &["packages.lock.json"],
             Language::Mise => &["mise.lock"],
         }
     }
@@ -75,6 +79,7 @@ impl Language {
             Language::Php => "PHP",
             Language::Java => "Java",
             Language::Swift => "Swift",
+            Language::NuGet => "NuGet",
             Language::Mise => "mise",
         }
     }
@@ -90,6 +95,7 @@ impl Language {
             Language::Php,
             Language::Java,
             Language::Swift,
+            Language::NuGet,
             Language::Mise,
         ]
     }
@@ -129,6 +135,7 @@ impl Language {
             Language::Ruby => Some("RubyGems"),
             Language::Php => Some("Packagist"),
             Language::Java => Some("Maven"),
+            Language::NuGet => Some("NuGet"),
             Language::Swift | Language::Mise => None,
         }
     }
@@ -168,7 +175,12 @@ impl Language {
             Language::Python => &["uv"],
             Language::Rust => &["cargo"],
             Language::Mise => &["mise"],
-            Language::Go | Language::Ruby | Language::Php | Language::Java | Language::Swift => &[],
+            Language::Go
+            | Language::Ruby
+            | Language::Php
+            | Language::Java
+            | Language::Swift
+            | Language::NuGet => &[],
         }
     }
 
@@ -268,7 +280,8 @@ mod tests {
     #[test]
     fn test_all_languages() {
         let all = Language::all();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 10);
+        assert!(all.contains(&Language::NuGet));
         assert!(all.contains(&Language::Node));
         assert!(all.contains(&Language::Python));
         assert!(all.contains(&Language::Rust));

@@ -126,6 +126,7 @@ tests/
 | PHP | composer.json | Packagist |
 | Java | build.gradle / build.gradle.kts / gradle/*.versions.toml | Maven Central |
 | Swift | Package.swift | GitHub Tags |
+| NuGet | Directory.Packages.props, *.csproj, *.fsproj, *.vbproj, *.vcxproj, packages.config | nuget.org v3 |
 | mise | mise.toml / .mise.toml / mise/config.toml / .mise/config.toml / .config/mise.toml / .config/mise/config.toml / .tool-versions | `mise ls-remote` (子プロセス) |
 
 ## Development Commands

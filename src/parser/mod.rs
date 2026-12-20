@@ -14,6 +14,8 @@ mod go;
 mod java;
 mod mise;
 mod node;
+pub(crate) mod nuget;
+pub use nuget::NuGetVersionParser;
 mod php;
 mod python;
 mod ruby;
@@ -88,6 +90,7 @@ pub fn get_parser(language: Language) -> Box<dyn VersionParser> {
         Language::Rust => Box::new(RustVersionParser),
         Language::Go => Box::new(GoVersionParser),
         Language::Ruby => Box::new(RubyVersionParser),
+        Language::NuGet => Box::new(NuGetVersionParser),
         Language::Php => Box::new(PhpVersionParser),
         Language::Java => Box::new(JavaVersionParser),
         Language::Swift => Box::new(SwiftVersionParser),
