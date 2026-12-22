@@ -118,3 +118,11 @@ Each case updates the last dependency and checks the entire output and TOML vali
 [Before](issue-277/before.csv), [after](issue-277/after.csv), [medians and ranges](issue-277/comparison.csv)
 
 All three Git tag cases and regular dotted keys had lower medians in five of six rounds. A single simple dependency had a higher median in five rounds, with an overall increase of 0.272 µs. The direction varied across rounds for 100 and 1,000 simple dependencies. The ranges overlap in all cases. These measurements cover only the in-memory rewrite. We kept the new boundary check because it protects unrelated declarations even when comments or strings contain braces.
+
+### Longer samples
+
+We repeated the comparison with `manifest_update_bench 5000 7 cargo` using the same binaries, warm-up, affinity and order for two rounds. We repeated any process that overlapped with a detected compiler. These 28 samples per case and implementation are separate from the 1,000-update results.
+
+For 100 dependencies, the time ranges no longer overlapped for inline tables (8.882 → 7.802 µs, down 12.16%) and dotted keys (6.023 → 5.008 µs, down 16.85%). Git tag updates in those formats took 24.26% and 26.50% less time. Simple declarations changed by +1.08%, −1.13% and −2.26% for 1, 100 and 1,000 dependencies. The larger slowdown for one dependency did not recur. Updating a version in a separate table took 3.24% longer (19.936 → 20.582 µs) and was slower in both rounds. Allocation counts and requested bytes were unchanged.
+
+[Before](issue-277/long-before.csv), [after](issue-277/long-after.csv), [medians and ranges](issue-277/long-comparison.csv)
