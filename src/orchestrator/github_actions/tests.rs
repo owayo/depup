@@ -625,6 +625,36 @@ fn stops_at_the_depth_and_entry_limits() {
 }
 
 #[test]
+fn job_and_service_ids_can_share_names_with_workflow_keys() {
+    let source = r#"jobs:
+  uses:
+    uses: o/r/.github/workflows/build.yml@v1
+  steps:
+    services:
+      image:
+        image: postgres:16
+        env:
+          image: ignored:1
+    steps:
+      - uses: o/r@v2
+        with:
+          uses: o/r@v3
+"#;
+    let scan = sites::scan(source, Kind::Workflow).unwrap();
+    let [
+        Reference::Uses(job),
+        Reference::Image(service),
+        Reference::Uses(step),
+    ] = scan.sites.as_slice()
+    else {
+        panic!("想定外の参照: {:?}", scan.sites);
+    };
+    assert_eq!(job.reference, "v1");
+    assert_eq!(service.scalar.unwrap().0, "postgres:16");
+    assert_eq!(step.reference, "v2");
+}
+
+#[test]
 fn action_definitions_yield_only_composite_steps() {
     let source = r#"name: x
 inputs:

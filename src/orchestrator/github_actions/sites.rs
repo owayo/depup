@@ -152,6 +152,26 @@ enum Position {
     Other,
 }
 
+impl Position {
+    /// 親の位置とキーから、次の値の位置を決める。ジョブ名とサービス名は任意の文字列。
+    fn value_for_key(self, kind: Kind, key: &str) -> Self {
+        use Position::*;
+        match (self, key) {
+            (Root, "jobs") if kind == Kind::Workflow => Jobs,
+            (Root, "runs") if kind == Kind::Action => Runs,
+            (Jobs, _) => Job,
+            (Job, "container") => Container,
+            (Job, "services") => Services,
+            (Services, _) => Service,
+            (Container | Service, "image") => Image,
+            (Job | Runs, "steps") => Steps,
+            (Runs, "using") => Using,
+            (Job | Step, "uses") => Uses,
+            _ => Other,
+        }
+    }
+}
+
 enum Frame {
     Mapping(Position, Option<Position>),
     Sequence(Position),
@@ -192,18 +212,8 @@ pub(super) fn scan(source: &str, kind: Kind) -> Result<Scan<'_>, ScanError> {
             Some(Frame::Mapping(parent, next)) => match next.take() {
                 Some(value) => value,
                 None => {
-                    // Jobs と Job はワークフロー、Runs と Using はアクション定義でだけ現れる。
-                    *next = Some(match (kind, *parent, &event) {
-                        (Kind::Workflow, Root, Event::Scalar(key, ..)) if key == "jobs" => Jobs,
-                        (Kind::Action, Root, Event::Scalar(key, ..)) if key == "runs" => Runs,
-                        (_, Jobs, Event::Scalar(..)) => Job,
-                        (_, Job, Event::Scalar(key, ..)) if key == "container" => Container,
-                        (_, Job, Event::Scalar(key, ..)) if key == "services" => Services,
-                        (_, Services, Event::Scalar(..)) => Service,
-                        (_, Container | Service, Event::Scalar(key, ..)) if key == "image" => Image,
-                        (_, Job | Runs, Event::Scalar(key, ..)) if key == "steps" => Steps,
-                        (_, Runs, Event::Scalar(key, ..)) if key == "using" => Using,
-                        (_, Job | Step, Event::Scalar(key, ..)) if key == "uses" => Uses,
+                    *next = Some(match &event {
+                        Event::Scalar(key, ..) => parent.value_for_key(kind, key),
                         _ => Other,
                     });
                     Other
