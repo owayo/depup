@@ -46,7 +46,7 @@ Add `--install` to run each project's package manager and audit the resolved ver
 | Registry sources | Checks supported Node.js and Composer project settings to avoid replacing private dependencies with same-named public packages. |
 | Dependency resolution | `--install` passes a minimum age or cutoff date to pnpm, Bun, uv, and mise. Bun applies it to newly resolved transitive dependencies too. |
 | Lockfile audits | After installation, depup checks direct and transitive versions in `Cargo.lock` and supported npm and pnpm lockfiles. If a newly added version still violates the age policy, depup restores the affected files and returns exit code `2`. |
-| Multi-language updates | Rewrites declarations for eight languages and mise tools in one run, including Bun catalogs in `package.json`. |
+| Multi-language updates | Updates dependencies across ecosystems in one run, including NuGet packages, Bun catalogs in `package.json`, and mise tools. |
 | GitHub Actions | [`--github-actions`](docs/ecosystems.md#github-actions) pins `uses` to a commit in the same major and public Docker Hub job and service images to SHA-256 digests. Run it again to refresh pins after the cooldown. |
 | Git submodules | [`--submodules`](docs/ecosystems.md#git-submodules) follows the tracking branch by default. Add `--submodule-tags` to follow the latest numbered tag. |
 | Version constraints | Keeps intentional pins by default. Preserves range operators and upper bounds, including prerelease and patch qualifiers, and Cargo wildcard notation such as `= 1.*`. |

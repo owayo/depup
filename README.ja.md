@@ -46,7 +46,7 @@ Node.js や Python、Rust、NuGet など、複数言語のマニフェストを 
 | 取得元の確認 | Node.js と Composer の対応するプロジェクト設定を調べ、私設の依存を同名の公開パッケージで置き換えるリスクを減らします。 |
 | 依存の解決 | `--install` は pnpm・Bun・uv・mise に待機期間または公開日時の上限を渡します。Bun では新たに解決する推移依存にも適用されます。 |
 | lockfile の監査 | `--install` 後に `Cargo.lock` と対応する npm・pnpm の lockfile で直接依存と推移依存を確認します。新たに加わった版が待機期間を満たせない場合は、影響を受けるファイルを復元し、終了コード `2` を返します。 |
-| 複数言語の更新 | 8 言語の依存と mise のツールを 1 回で更新します。`package.json` の Bun カタログにも対応します。 |
+| 複数言語の更新 | 複数言語の依存と mise のツールを 1 回で更新します。NuGet パッケージや `package.json` の Bun カタログにも対応します。 |
 | GitHub Actions | [`--github-actions`](docs/ecosystems.ja.md#github-actions) で、`uses` は同一メジャーのコミット SHA に、ジョブとサービスで使う Docker Hub の公開イメージは SHA-256 ダイジェストに固定します。次回以降も待機期間を満たすものを更新できます。 |
 | Git サブモジュール | [`--submodules`](docs/ecosystems.ja.md#git-サブモジュール) は既定でブランチの先端を追跡します。`--submodule-tags` を加えると最新の番号付きタグを追跡します。 |
 | バージョン制約 | 固定版はデフォルトで維持します。範囲指定の演算子や、プレリリースとパッチの修飾子を含む上限、Cargo の `= 1.*` の形も保ちます。 |
