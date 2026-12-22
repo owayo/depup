@@ -204,7 +204,7 @@ PEP 440 のプレリリースは、区切り文字なしで書かれた場合（
 
 `Cargo.toml` で書き換えるのは、`[dependencies]`、`[dev-dependencies]`、`[build-dependencies]`、`[workspace.dependencies]`、ターゲット固有の依存テーブルだけで、メタデータのテーブルは変更しません。
 
-inline table は複数行に分けて書いてもかまいません（`features` の配列を改行した形や、TOML 1.1 で書ける改行を含む inline table）。その場合も `version` と git の `tag` を書き換えます。
+inline table は複数行に分けて書いてもかまいません（`features` の配列を改行した形や、TOML 1.1 で書ける改行を含む inline table）。その場合も `version` と git の `tag` を書き換えます。コメントや文字列の中にある `}` では表を閉じません。`version` という名前の依存を更新しても、別の依存の `version` フィールドはそのまま残します。
 
 `alias = { package = "actual-crate", version = "1" }` のような Cargo のリネーム依存は、実際のパッケージ名でバージョンを取得し、マニフェスト上のキーへ書き戻します。`--only` / `--exclude` はどちらの名前でも指定できます。
 
