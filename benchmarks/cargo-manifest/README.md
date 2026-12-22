@@ -94,3 +94,27 @@ Measured on 2026-11-13 after the Cargo.toml writer was rebuilt to match declarat
 | Git tag multi-line table, 100 dependencies | 159.743 | 27.024 | -83.08% | 1,256 → 34 | 401,858 → 11,473 |
 
 Version updates are slower by the cost of reading quoted and dotted keys as TOML (+7–22%; the ranges overlap for simple 1 and 100 and for inline tables), and the allocation count stays constant regardless of the number of dependencies. The first rewrite (turning every line's key into strings and stacking inline-table nesting in a `Vec`) was 2–4 times slower at 100 dependencies with allocations proportional to their number, so the three points above were added. Git tag updates are faster because they no longer parse TOML, but remain slower than before #160 (5–12 µs in the table above). Every case stays at tens of microseconds per update, small next to registry queries (hundreds of milliseconds), so correctness takes priority.
+
+## Finding the end of Cargo inline tables (#277)
+
+On 2026-12-23 we compared the writer at `4f661ea`, which counted opening and closing braces on every line, with PR #278. Counting a brace inside a comment or string could change a different dependency or cause a panic when replacing the same span twice. The new writer skips the per-line table check in files without `{`. It uses the TOML scanner when a table could continue on another line.
+
+Both binaries used Windows x86_64, a Ryzen 7 5700X, rustc 1.100.1 (MSVC), the same Cargo.lock and release profile, and `mise exec -- cargo build --release --locked --example manifest_update_bench`. We ran `manifest_update_bench 1000 7 cargo` in six rounds, each ordered before a → after a → after b → before b. We set affinity to logical CPU 10 after launch and excluded rounds where we detected rustc or Clippy running. Each case had 100 warm-up updates and seven timed samples of 1,000 updates per process. Each implementation ran in 12 processes for 84 samples per case.
+
+Each case updates the last dependency and checks the entire output and TOML validity. Times are medians per update. Negative changes indicate shorter times. The number of allocations and the requested bytes were identical before and after in every case. Both were measured separately for one update and include reallocations. The benchmark excludes network and file I/O.
+
+| Case | Before µs | After µs | Time change | Allocations | Bytes requested |
+|---|---:|---:|---:|---:|---:|
+| cargo-simple-1 | 2.239 | 2.511 | 12.17% | 27 | 1494 |
+| cargo-simple-100 | 9.227 | 9.747 | 5.63% | 27 | 3771 |
+| cargo-simple-1000 | 72.381 | 74.696 | 3.20% | 27 | 24471 |
+| cargo-inline-100 | 10.858 | 10.600 | -2.38% | 27 | 7171 |
+| cargo-dotted-100 | 7.320 | 6.266 | -14.39% | 28 | 4578 |
+| cargo-table-100 | 24.114 | 24.512 | 1.65% | 35 | 8482 |
+| cargo-git-inline-100 | 12.385 | 9.737 | -21.39% | 20 | 9901 |
+| cargo-git-dotted-100 | 13.232 | 9.853 | -25.54% | 27 | 8645 |
+| cargo-git-table-100 | 30.504 | 26.541 | -12.99% | 34 | 11473 |
+
+[Before](issue-277/before.csv), [after](issue-277/after.csv), [medians and ranges](issue-277/comparison.csv)
+
+All three Git tag cases and regular dotted keys had lower medians in five of six rounds. A single simple dependency had a higher median in five rounds, with an overall increase of 0.272 µs. The direction varied across rounds for 100 and 1,000 simple dependencies. The ranges overlap in all cases. These measurements cover only the in-memory rewrite. We kept the new boundary check because it protects unrelated declarations even when comments or strings contain braces.
