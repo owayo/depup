@@ -204,7 +204,7 @@ PEP 440 prerelease versions are detected and removed from the candidates by defa
 
 In `Cargo.toml`, dependency updates are limited to dependency tables such as `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, `[workspace.dependencies]`, and target-specific dependency tables; metadata tables are left untouched.
 
-An inline table may span several lines, for example when its `features` array is split across lines or when it uses the newlines that TOML 1.1 allows inside inline tables. depup still rewrites its `version` and its git `tag`.
+An inline table may span several lines, for example when its `features` array is split across lines or when it uses the newlines that TOML 1.1 allows inside inline tables. depup still rewrites its `version` and its git `tag`. A closing brace inside a comment or string does not end the table. If a dependency is named `version`, updating it leaves the `version` fields of other dependencies intact.
 
 Cargo renamed dependencies such as `alias = { package = "actual-crate", version = "1" }` are fetched by the real package name and written back through the manifest key. `--only` and `--exclude` accept either name.
 

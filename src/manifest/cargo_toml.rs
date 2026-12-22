@@ -243,6 +243,7 @@ fn cargo_sites(content: &str, package: &str) -> Vec<CargoSite> {
     let mut section: Option<Vec<String>> = None;
     // 複数行の文字列は、ファイルに区切りが無ければ行ごとに探さない
     let may_have_multiline_strings = content.contains("\"\"\"") || content.contains("'''");
+    let may_have_inline_tables = content.contains('{');
     let mut multiline_delim: Option<&str> = None;
     let mut skip_until = 0usize;
     let mut line_start = 0usize;
@@ -265,20 +266,19 @@ fn cargo_sites(content: &str, package: &str) -> Vec<CargoSite> {
             section = None;
             continue;
         }
-        if may_have_multiline_strings && let Some(delim) = opens_unclosed_multiline_string(line) {
-            multiline_delim = Some(delim);
-            continue;
-        }
-        // 複数行の inline table の内側の行を読み飛ばすため、`{` が `}` より多い行 (行の中で
-        // 閉じない inline table を開いた行) は値の形を見る。文字列の中の `}` で数が釣り合う形は
-        // 1 行で閉じるものとみなす (正確に調べると、inline table の多いファイルで書き換えが
-        // 2 倍以上遅くなる)
-        if count_byte(line, b'{') > count_byte(line, b'}')
+        // 表の先頭行で複数行文字列が始まることもある。表全体を先に扱い、内部の行を
+        // 独立した依存宣言として読み直さない (#277)。
+        if may_have_inline_tables
+            && may_open_multiline_table(line, may_have_multiline_strings)
             && let Some(value_offset) = assignment_value_offset(line)
-            && content[start + value_offset..].starts_with('{')
             && let Some(end) = toml_inline_table_end(content, start + value_offset)
         {
             skip_until = line_end_after(content, end);
+        } else if may_have_multiline_strings
+            && let Some(delim) = opens_unclosed_multiline_string(line)
+        {
+            multiline_delim = Some(delim);
+            continue;
         }
         // キーを読むのは、パッケージ名を書いた行と、パッケージ名を書いた見出しの本文の行だけ
         // (`[dependencies.<pkg>]` の本文は名前を書かない)。全部の行のキーを文字列にすると、
@@ -301,8 +301,17 @@ fn cargo_sites(content: &str, package: &str) -> Vec<CargoSite> {
     sites
 }
 
-fn count_byte(line: &str, byte: u8) -> usize {
-    line.bytes().filter(|&candidate| candidate == byte).count()
+/// 1 行で閉じることが明らかな表では、キーと値の解析を省く。
+/// 単一行の文字列なら末尾は引用符になる。末尾の閉じ括弧がコメント、複数行文字列、
+/// 入れ子の表の一部になり得るときは toml_inline_table_end に任せる。
+fn may_open_multiline_table(line: &str, may_have_multiline_strings: bool) -> bool {
+    let Some((_, rest)) = line.split_once('{') else {
+        return false;
+    };
+    may_have_multiline_strings
+        || !rest.ends_with('}')
+        || rest.as_bytes().contains(&b'#')
+        || rest.as_bytes().contains(&b'{')
 }
 
 /// 範囲 (start, end) を新しい文字列へ置き換えた全体を返す。置き換えが無ければ `None`
@@ -756,6 +765,48 @@ mod tests {
 
     fn parse(content: &str) -> Result<Vec<Dependency>, ManifestError> {
         CargoTomlParser.parse(content)
+    }
+
+    #[test]
+    fn multiline_inline_fields_are_not_sibling_dependencies() {
+        for first_line in [
+            "other = { # }",
+            "other = { features = ['}'],",
+            "other = { features = [\"\"\"}\nline\"\"\"],",
+            "other = { features = [\"}\"], # { }",
+        ] {
+            let content = format!(
+                "[dependencies]\r\nversion = '1.0.0'\r\n{first_line}\r\n  version = '2.0.0',\r\n  path = '../other',\r\n}}\r\nafter = '4.0.0'"
+            );
+            let deps = parse(&content).unwrap();
+            assert!(deps.iter().any(|dep| dep.name == "version"));
+            assert!(!deps.iter().any(|dep| dep.name == "other"));
+            for (name, old) in [("version", "1.0.0"), ("after", "4.0.0")] {
+                let updated = CargoTomlParser
+                    .update_version(&content, name, "3.0.0")
+                    .unwrap();
+                assert_eq!(updated, content.replace(old, "3.0.0"), "{first_line}");
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_inline_version_is_replaced_only_once() {
+        let content = "[dependencies]\nversion = { # }\n  version = '1.0.0',\n}\n";
+        let updated = CargoTomlParser
+            .update_version(content, "version", "2.0.0")
+            .unwrap();
+        assert_eq!(updated, content.replace("1.0.0", "2.0.0"));
+    }
+
+    #[test]
+    fn multiline_inline_git_tag_is_replaced_only_once() {
+        let content =
+            "[dependencies]\ntag = { git = 'https://example.com/repo', # }\n  tag = 'v1.0.0',\n}\n";
+        let updated = CargoTomlParser
+            .update_git_tag(content, "tag", "v2.0.0")
+            .unwrap();
+        assert_eq!(updated, content.replace("v1.0.0", "v2.0.0"));
     }
 
     /// Issue #98: 複数行に分けた inline table の依存も書き換える。parse (toml クレート) は
