@@ -17,25 +17,22 @@ use crate::registry::{HttpClient, RegistryAdapter};
 use crate::update::{VersionInfo, compare_semver_versions};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use futures::stream::{self, StreamExt, TryStreamExt};
+use reqwest::header::LAST_MODIFIED;
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// Go Module Proxy のベース URL
 const GO_PROXY_URL: &str = "https://proxy.golang.org";
-
-/// `@v/{version}.info` を同時に取得する本数。
-///
-/// Go proxy はバージョン一覧しか一括で返さず、リリース時刻は版ごとに 1 リクエスト
-/// 必要になる。版数が多いモジュール (`github.com/aws/aws-sdk-go` で 1865 件) を
-/// 直列に引くと 1 依存だけで数分かかるため並列化する。マニフェスト側の並列度
-/// (依存数に応じて最大 4) と掛け合わさるので、控えめな値にしている。
-const INFO_FETCH_CONCURRENCY: usize = 8;
 
 /// Go Module Proxy アダプタ
 pub struct GoProxyAdapter {
     client: HttpClient,
     /// proxy の起点の URL (テストではローカルのサーバー)
     base_url: String,
+    /// retract と +incompatible のために読んだ .mod の URL と Last-Modified。
+    /// 最新版が更新候補になったときに同じファイルを取り直さない。
+    mod_dates: Mutex<HashMap<String, Option<DateTime<Utc>>>>,
 }
 
 /// バージョン情報レスポンス
@@ -61,15 +58,35 @@ impl GoProxyAdapter {
         Self {
             client,
             base_url: GO_PROXY_URL.to_string(),
+            mod_dates: Mutex::new(HashMap::new()),
         }
     }
 
     #[cfg(test)]
-    fn with_base_url(client: HttpClient, base_url: &str) -> Self {
+    pub(crate) fn with_base_url(client: HttpClient, base_url: &str) -> Self {
         Self {
-            client,
             base_url: base_url.to_string(),
+            ..Self::new(client)
         }
+    }
+
+    async fn fetch_go_mod(&self, module: &str, version: &str) -> Result<String, RegistryError> {
+        let url = self.build_mod_url(module, version);
+        let response = self
+            .client
+            .get_with_context(&url, module, self.registry_name())
+            .await?;
+        let modified = last_modified(&response);
+        let content = response
+            .text()
+            .await
+            .map_err(|error| RegistryError::InvalidResponse {
+                package: module.to_string(),
+                registry: self.registry_name().to_string(),
+                message: format!("failed to read go.mod for {version}: {error}"),
+            })?;
+        self.mod_dates.lock().unwrap().insert(url, modified);
+        Ok(content)
     }
 
     /// バージョン一覧用の URL を構築
@@ -408,15 +425,22 @@ fn is_retracted(version: &str, retractions: &[Retraction]) -> bool {
     })
 }
 
-/// Go Proxy の `.info` 応答を共通のバージョン情報へ変換する。
-///
-/// `Time` はプロキシ仕様上省略可能。欠落または不正値なら日時不明として保持する。
-fn into_version_info(info: VersionInfoResponse) -> VersionInfo {
-    let released_at = info
-        .time
-        .as_deref()
-        .and_then(|time| time.parse::<DateTime<Utc>>().ok());
-    VersionInfo::with_released_at(info.version, released_at)
+fn last_modified(response: &reqwest::Response) -> Option<DateTime<Utc>> {
+    let value = response.headers().get(LAST_MODIFIED)?.to_str().ok()?;
+    Some(
+        DateTime::parse_from_rfc2822(value)
+            .ok()?
+            .with_timezone(&Utc),
+    )
+}
+
+impl VersionInfoResponse {
+    /// Time はコミット時刻で、タグの公開より古いことがある。
+    /// proxy の .mod の日時も確かめ、どちらかが不明なら age を通さない。
+    fn release_date(&self, modified: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        let committed = self.time.as_deref()?.parse::<DateTime<Utc>>().ok()?;
+        Some(committed.max(modified?))
+    }
 }
 
 #[async_trait]
@@ -449,16 +473,15 @@ impl RegistryAdapter for GoProxyAdapter {
                 .client
                 .get_json::<VersionInfoResponse>(&latest_url, module, self.registry_name())
                 .await?;
-            let mod_url = self.build_mod_url(module, &latest.version);
-            let latest_go_mod = self
-                .client
-                .get_text(&mod_url, module, self.registry_name())
-                .await?;
+            let latest_go_mod = self.fetch_go_mod(module, &latest.version).await?;
             let retractions = parse_retractions(&latest_go_mod);
             return if is_retracted(&latest.version, &retractions) {
                 Ok(Vec::new())
             } else {
-                Ok(vec![into_version_info(latest)])
+                let url = self.build_mod_url(module, &latest.version);
+                let modified = self.mod_dates.lock().unwrap().get(&url).copied().flatten();
+                let date = latest.release_date(modified);
+                Ok(vec![VersionInfo::with_released_at(latest.version, date)])
             };
         }
 
@@ -468,12 +491,7 @@ impl RegistryAdapter for GoProxyAdapter {
         let mut cached_go_mod: Option<(&str, String)> = None;
         let mut last_compatible_has_go_mod = false;
         if let Some(last_compatible) = last_compatible_before_incompatible(&version_strings) {
-            let mod_url = self.build_mod_url(module, last_compatible);
-            match self
-                .client
-                .get_text(&mod_url, module, self.registry_name())
-                .await
-            {
+            match self.fetch_go_mod(module, last_compatible).await {
                 Ok(go_mod) => {
                     last_compatible_has_go_mod = !is_synthesized_go_mod(&go_mod, module);
                     cached_go_mod = Some((last_compatible, go_mod));
@@ -502,58 +520,66 @@ impl RegistryAdapter for GoProxyAdapter {
             })?;
         let latest_go_mod = match cached_go_mod {
             Some((version, go_mod)) if version == latest_version => go_mod,
-            _ => {
-                let mod_url = self.build_mod_url(module, latest_version);
-                self.client
-                    .get_text(&mod_url, module, self.registry_name())
-                    .await?
-            }
+            _ => self.fetch_go_mod(module, latest_version).await?,
         };
         let retractions = parse_retractions(&latest_go_mod);
 
-        // 各バージョンについて、リリース時刻を取得するために情報をフェッチする。
-        //
-        // `@v/list` は数千件になりうる (`github.com/aws/aws-sdk-go` で 1865 件)。
-        // 1 件ずつ await すると 1 依存の解決だけで数分の無音待ちになり、利用者からは
-        // ハングと区別がつかない。しかも取得失敗時は 1 件ごとにリトライの
-        // 総デッドラインまで待たされる。結果は最後にソートし直すので取得順に
-        // 意味は無く、`buffer_unordered` で並列化する。
-        // URL は事前に組み立てて所有値で持つ。ストリームへ `&str` を流すと
-        // クロージャが特定のライフタイムに束縛され、`buffer_unordered` が要求する
-        // 高階ライフタイム境界 (どのライフタイムでも成立する `FnMut`) を満たせない。
-        let info_urls: Vec<String> = candidates
+        // 一覧は数千件になりうる。公開日が要る版は judge が絞った後で問い合わせる。
+        let mut versions: Vec<_> = candidates
             .into_iter()
             .filter(|version| !is_retracted(version, &retractions))
-            .map(|version| self.build_info_url(module, version))
+            .map(VersionInfo::undated)
             .collect();
-
-        // 同じ理由で `self` も async ブロックへ持ち込まず、必要な参照だけ取り出す。
-        let client = &self.client;
-        let registry_name = self.registry_name();
-
-        // `.info` がない (404) 版は proxy が持たない版なので飛ばす。それ以外の失敗 (再試行の切れた
-        // 429 / 5xx・タイムアウト) を飛ばすと、新しい版だけが欠けた一覧で「更新なし」や古い版への
-        // 更新に見えるので、部分的な一覧で判定せずに依存の取得の失敗にする (#95)。
-        let fetched: Vec<Option<VersionInfo>> = stream::iter(info_urls)
-            .map(|info_url| async move {
-                match client
-                    .get_json::<VersionInfoResponse>(&info_url, module, registry_name)
-                    .await
-                {
-                    Ok(info) => Ok(Some(into_version_info(info))),
-                    Err(RegistryError::PackageNotFound { .. }) => Ok(None),
-                    Err(error) => Err(error),
-                }
-            })
-            .buffer_unordered(INFO_FETCH_CONCURRENCY)
-            .try_collect()
-            .await?;
-        let mut versions: Vec<VersionInfo> = fetched.into_iter().flatten().collect();
 
         // バージョンでソート
         versions.sort();
 
         Ok(versions)
+    }
+
+    async fn fetch_release_date(
+        &self,
+        module: &str,
+        version: &str,
+    ) -> Result<Option<DateTime<Utc>>, RegistryError> {
+        let registry = self.registry_name();
+        let mod_url = self.build_mod_url(module, version);
+        let cached = self.mod_dates.lock().unwrap().get(&mod_url).copied();
+        if cached == Some(None) {
+            // 一覧取得時に Last-Modified が無いと分かっていれば、.info を読んでも確定できない。
+            return Ok(None);
+        }
+        let url = self.build_info_url(module, version);
+        // 404 の版だけを候補から外す。通信やレート制限の失敗は隠さない (#95)。
+        let info = match self
+            .client
+            .get_json::<VersionInfoResponse>(&url, module, registry)
+            .await
+        {
+            Ok(info) => info,
+            Err(RegistryError::PackageNotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if info.version != version {
+            return Err(RegistryError::InvalidResponse {
+                package: module.to_string(),
+                registry: registry.to_string(),
+                message: format!("unexpected version {} for {version}", info.version),
+            });
+        }
+        let modified = match cached {
+            Some(date) => date,
+            None => match self
+                .client
+                .get_with_context(&mod_url, module, registry)
+                .await
+            {
+                Ok(response) => last_modified(&response),
+                Err(RegistryError::PackageNotFound { .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            },
+        };
+        Ok(info.release_date(modified))
     }
 }
 
@@ -594,24 +620,102 @@ mod tests {
         );
     }
 
-    /// `v1.0.0` と `v1.1.0` を持ち、`v1.1.0` の `.info` に `status` を返す proxy
+    /// `v1.1.0` の `.info` に `status` を返す proxy
     fn proxy_with_info_status(status: &'static str) -> GoProxyAdapter {
         use crate::test_support::http::serve_routes;
-        let base = serve_routes(vec![
-            ("/example.com/mod/@v/list", "200 OK\r\n", "v1.0.0\nv1.1.0\n"),
+        let base = serve_routes(vec![("/example.com/mod/@v/v1.1.0.info", status, "")]);
+        GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base)
+    }
+
+    #[tokio::test]
+    async fn listing_does_not_fetch_info_and_keeps_retract_and_incompatible_filters() {
+        let (base, requests) = crate::test_support::http::serve_responses(vec![
             (
-                "/example.com/mod/@v/v1.1.0.mod",
+                "GET /example.com/mod/@v/list ",
+                "200 OK\r\n",
+                "v1.0.0\nv1.1.0\nv1.2.0\nv2.0.0+incompatible\n",
+            ),
+            (
+                "GET /example.com/mod/@v/v1.2.0.mod ",
+                "200 OK\r\n",
+                "module example.com/mod\nretract v1.1.0\n",
+            ),
+        ]);
+        let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+        let versions = adapter.fetch_versions("example.com/mod").await.unwrap();
+        assert_eq!(
+            versions
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            ["v1.0.0", "v1.2.0"]
+        );
+        assert!(versions.iter().all(|v| v.released_at.is_none()));
+        requests.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn latest_fallback_does_not_trust_commit_time_alone() {
+        let base = crate::test_support::http::serve_routes(vec![
+            ("/example.com/mod/@v/list", "200 OK\r\n", ""),
+            (
+                "/example.com/mod/@latest",
+                "200 OK\r\n",
+                r#"{"Version":"v0.0.0-20260101000000-abcdef123456","Time":"2026-01-01T00:00:00Z"}"#,
+            ),
+            (
+                "/example.com/mod/@v/v0.0.0-20260101000000-abcdef123456.mod",
                 "200 OK\r\n",
                 "module example.com/mod\n",
             ),
-            (
-                "/example.com/mod/@v/v1.0.0.info",
-                "200 OK\r\n",
-                r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#,
-            ),
-            ("/example.com/mod/@v/v1.1.0.info", status, ""),
         ]);
-        GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base)
+        let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+        let versions = adapter.fetch_versions("example.com/mod").await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].released_at, None);
+    }
+
+    #[tokio::test]
+    async fn release_date_needs_last_modified_and_never_predates_the_commit() {
+        for (headers, expected) in [
+            (
+                "200 OK\r\nLast-Modified: Fri, 02 Jan 2026 00:00:00 GMT\r\n",
+                Some("2026-01-02T00:00:00Z"),
+            ),
+            (
+                "200 OK\r\nLast-Modified: Wed, 31 Dec 2025 00:00:00 GMT\r\n",
+                Some("2026-01-01T00:00:00Z"),
+            ),
+            ("200 OK\r\n", None),
+            ("200 OK\r\nLast-Modified: bad date\r\n", None),
+            (
+                "404 Not Found\r\nLast-Modified: Fri, 02 Jan 2026 00:00:00 GMT\r\n",
+                None,
+            ),
+        ] {
+            let base = crate::test_support::http::serve_routes(vec![
+                (
+                    "/example.com/mod/@v/v1.0.0.info",
+                    "200 OK\r\n",
+                    r#"{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}"#,
+                ),
+                (
+                    "/example.com/mod/@v/v1.0.0.mod",
+                    headers,
+                    "module example.com/mod\n",
+                ),
+            ]);
+            let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+            let date = adapter
+                .fetch_release_date("example.com/mod", "v1.0.0")
+                .await
+                .unwrap();
+            assert_eq!(
+                date,
+                expected.map(|d| d.parse::<DateTime<Utc>>().unwrap()),
+                "{headers}"
+            );
+        }
     }
 
     /// Issue #95: 404 以外の理由で `.info` を取れない版があれば、部分的な一覧で判定せず、
@@ -619,20 +723,26 @@ mod tests {
     #[tokio::test]
     async fn a_failed_info_request_fails_the_whole_lookup() {
         let adapter = proxy_with_info_status("403 Forbidden\r\n");
-        let result = adapter.fetch_versions("example.com/mod").await;
+        let result = adapter
+            .fetch_release_date("example.com/mod", "v1.1.0")
+            .await;
         assert!(
             matches!(result, Err(RegistryError::NetworkError { .. })),
             "{result:?}"
         );
     }
 
-    /// `.info` がない (404) 版は proxy が持たない版なので、一覧から外して続ける。
+    /// `.info` がない (404) 版は公開日不明として次の候補へ進む。
     #[tokio::test]
     async fn a_missing_info_skips_only_that_version() {
         let adapter = proxy_with_info_status("404 Not Found\r\n");
-        let versions = adapter.fetch_versions("example.com/mod").await.unwrap();
-        let names: Vec<_> = versions.iter().map(|v| v.version.as_str()).collect();
-        assert_eq!(names, ["v1.0.0"]);
+        assert_eq!(
+            adapter
+                .fetch_release_date("example.com/mod", "v1.1.0")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -716,10 +826,7 @@ mod tests {
     fn test_info_without_time_has_unknown_release_date() {
         let response: VersionInfoResponse =
             serde_json::from_str(r#"{"Version":"v0.0.0-20240101000000-abcdef123456"}"#).unwrap();
-        let info = into_version_info(response);
-
-        assert_eq!(info.version, "v0.0.0-20240101000000-abcdef123456");
-        assert_eq!(info.released_at, None);
+        assert_eq!(response.release_date(Some(DateTime::UNIX_EPOCH)), None);
     }
 
     #[test]
@@ -728,9 +835,7 @@ mod tests {
             version: "v1.0.0".to_string(),
             time: Some("not-a-date".to_string()),
         };
-        let info = into_version_info(response);
-
-        assert_eq!(info.released_at, None);
+        assert_eq!(response.release_date(Some(DateTime::UNIX_EPOCH)), None);
     }
 
     #[test]
