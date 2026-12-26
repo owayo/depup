@@ -478,16 +478,127 @@ async fn unknown_or_conflicting_sha_and_failed_requests_leave_references_intact(
 
 #[test]
 fn moving_aliases_do_not_bypass_the_specific_release_date() {
-    let tags = Tag::candidates(
+    let tags = ActionTags::new(
         ["v4", "v4.3", "v4.3.1", "v4.4", "v5", "v4.5.0-rc.1"]
             .into_iter()
             .map(|tag| (tag.to_string(), SHA.to_string()))
             .collect(),
     );
     assert_eq!(
-        tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        tags.candidates
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
         ["v5", "v4.4", "v4.3.1"]
     );
+}
+
+#[tokio::test]
+async fn patch_uses_the_full_tag_at_the_floating_refs_commit() {
+    let source = "jobs:\n  test:\n    steps:\n      - uses: o/r@v4\n      - uses: o/r@4.3\n";
+    let (dir, path) = project(source);
+    let api = serve_routes(vec![(
+        "/repos/o/r/tags?per_page=100",
+        JSON,
+        r#"[
+            {"name":"v4","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+            {"name":"4.3","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+            {"name":"v4.0.0","commit":{"sha":"cccccccccccccccccccccccccccccccccccccccc"}},
+            {"name":"v4.3.1","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+            {"name":"v4.3.2","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"v4.4.0","commit":{"sha":"dddddddddddddddddddddddddddddddddddddddd"}}
+        ]"#,
+    )]);
+    let result = execute(&dir, &api, &["--max-change", "patch", "--no-age"]).await;
+    assert_eq!(result.summary.total_updates(), 2);
+    let expected = format!("o/r@{SHA} # v4.3.2");
+    assert_eq!(
+        fs::read_to_string(path).unwrap().matches(&expected).count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn patch_pins_each_floating_tag_to_its_commit_when_full_tags_disagree() {
+    let source = "jobs:\n  test:\n    steps:\n      - uses: o/r@v4\n      - uses: o/r@v4.3\n";
+    let (dir, path) = project(source);
+    let api = serve_routes(vec![(
+        "/repos/o/r/tags?per_page=100",
+        JSON,
+        r#"[
+            {"name":"v4","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"v4.3","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+            {"name":"v4.3.1","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"4.3.1","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+        ]"#,
+    )]);
+    let result = execute(&dir, &api, &["--max-change", "patch", "--no-age"]).await;
+    assert_eq!(result.summary.total_updates(), 2);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!(
+            "jobs:\n  test:\n    steps:\n      - uses: o/r@{SHA} # v4.3.1\n      - uses: o/r@{OLD} # 4.3.1\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn global_patch_skips_floating_refs_without_a_unique_matching_version() {
+    let source = "jobs:\n  test:\n    steps:\n      - uses: o/r@v4\n      - uses: o/r@4\n      - uses: o/r@v4.0\n      - uses: o/r@v5\n";
+    let (dir, path) = project(source);
+    // v4 は同じコミットに 2 版、4 はタグなし、v4.0 は別のマイナー、v5 は短いタグだけ。
+    let api = serve_routes(vec![(
+        "/repos/o/r/tags?per_page=100",
+        JSON,
+        r#"[
+            {"name":"v4","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"v4.0","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"v4.0.0","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+            {"name":"v4.3.1","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"v4.4.0","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"v5","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+        ]"#,
+    )]);
+    let mut args = CliArgs::parse_from(["depup", "--github-actions", "--no-age"]);
+    args.path = dir.path().to_owned();
+    let result = run(
+        &args,
+        &UpdateFilter::new().with_max_change(ChangeLevel::Patch),
+        Utc::now(),
+        &GitHubTagsAdapter::for_test(api.clone()),
+        DockerHub::for_test(&crate::registry::HttpClient::default(), &api),
+    )
+    .await;
+    assert_eq!(result.summary.total_skips(), 4);
+    for action in &result.summary.github_actions.unwrap()[0].actions {
+        assert!(
+            matches!(&action.outcome, ReferenceOutcome::Skipped { reason } if reason.contains("floating tag"))
+        );
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[tokio::test]
+async fn patch_does_not_downgrade_a_floating_ref_when_its_release_is_too_recent() {
+    let source = "jobs:\n  test:\n    steps:\n      - uses: o/r@v4\n";
+    let (dir, path) = project(source);
+    let api = serve_routes(vec![
+        (
+            "/repos/o/r/tags?per_page=100",
+            JSON,
+            r#"[
+                {"name":"v4","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+                {"name":"v4.0.1","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+                {"name":"v4.0.0","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+            ]"#,
+        ),
+        ("/repos/o/r/releases/tags/v4.0.1", JSON, TOO_NEW),
+        ("/repos/o/r/releases/tags/v4.0.0", JSON, AT_LIMIT),
+        (COMMIT_PATH, JSON, COMMIT),
+    ]);
+    let result = execute(&dir, &api, &["--max-change", "patch", "--age", "1w"]).await;
+    assert_eq!(result.summary.total_skips(), 1);
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
 }
 
 #[tokio::test]
