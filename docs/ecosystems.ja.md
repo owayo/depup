@@ -14,6 +14,8 @@ depup は `pnpm-workspace.yaml` を検出し、すべてのワークスペース
 
 pnpm の実効 override が直接依存を制御している場合、depup は設定を変更せず、理由を表示してその依存の更新をスキップします。固定版とレンジの両方が対象で、`--include-pinned` を付けても更新しません。版付きのセレクターは安全のため保護します。`parent>child` は、無関係な直接依存 `child` の更新を妨げません。スコープ付きの名前と npm alias にも対応します。設定は依存解決の単位ごとに `pnpm config get overrides --json` で一度取得するため、pnpm が必要です。コマンドの失敗や不正な出力で設定を確認できない場合は、その単位の処理を停止します。コマンドが成功し、標準エラーが空の場合は、空または空白だけの標準出力、JSON の `null`、pnpm 10.11.0 などが返す引用符なしの `undefined` を未設定として扱います。旧設定 `package.json` の `pnpm.overrides` と、Yarn 互換の `resolutions` (pnpm は override に合流させ、`pnpm.overrides` を優先します) は、実際に利用する pnpm が 11 未満の場合だけ有効とみなします。`pnpm config get overrides` はどちらも返しません。
 
+この照会では pnpm の自動取得と版の切り替えを抑えます。旧設定が有効かどうかは `packageManager` に固定した pnpm の版で判断し、指定がない場合だけ手元の `pnpm --version` を使います。
+
 pnpm の `--install` 後は、更新した本番・開発・任意依存が、最終 lock の該当 workspace と宣言キーで更新先以上の版に解決されたか確認します。`--refresh-lock` と `--no-age` でも確認します。解決結果の欠落・曖昧さ・不正な版・読み取り失敗はエラーです。別の alias、workspace、推移依存の版では代用しません。peerDependencies だけの要件には、ローカルへのインストールを求めません。確認に失敗した更新は通常テキスト・quiet・diff・JSON の各出力で失敗として表示し、成功件数から除いて終了コード 2 を返します。通常の install では確認用にマニフェストと lock の変更を残し、refresh では既存の復旧処理を使います。パッケージマネージャ自体の実行失敗は、従来どおり終了コード 1 です。
 
 ### Cargo ワークスペース
@@ -297,6 +299,7 @@ Gemfile の依存宣言は、一般的な Ruby DSL 形式（`gem "rack", "~> 3.0
 
 Gemfile の次の宣言は対象外です。
 
+- `gem "rake", Pins::RAKE` や `gem "rack", rack_version` のように、Ruby の定数や変数などの式でバージョンを指定した gem。
 - バージョンを書かずに `git:` / `github:` / `bitbucket:` / `gist:` / `path:` / `source:` を指定した gem。RubyGems のレジストリ依存ではないためです。オプションキーは、hash-rocket 形式（`:git => '...'`）も同じように認識します。
 - `git ... do` / `github ... do` / `path ... do` / `source ... do` ブロック内の gem。理由は同じです。
 - 引数が次の行へ続く宣言（`gem "devise",`）。その行だけではバージョンを決められないためです。
@@ -333,7 +336,9 @@ Gradle の宣言ラッパー `platform(...)` / `enforcedPlatform(...)` / `testFi
 
 `ext.<name> = '...'` / `project.ext.<name> = "..."` のドット代入も `ext { ... }` ブロックと同じく変数として解決し、`${Versions.retrofit}` のような修飾付きの参照は最後のセグメントで解決します。同じ変数名が異なる値で複数定義されている場合は変数を解決せず、その変数を参照する依存は対象外になります。別オブジェクトの値を拾う誤更新を避けるためです。
 
-`gradle/*.versions.toml` にある Gradle version catalog は、Java のマニフェストとして検出します。depup は `[libraries]` の `alias = "group:name:version"`、`module = "group:name"`、`group` / `name` / `version`、`version.ref` を解析し、参照先の `[versions]` もその場で更新します。`strictly` / `require` / `prefer` / `reject` / `rejectAll` を含む rich version table は、Gradle のビルドファイルと同じ規則で候補を選びます。`[plugins]` は plugin marker artifact（`<id>:<id>.gradle.plugin`）から版を取得し、インライン版または `version.ref` の形を保って更新します。同じ `version.ref` を使うすべての依存が同じ更新先を選んだときだけ参照先を 1 回書き換え、候補が食い違う場合は書き込みを拒否します。
+`gradle/*.versions.toml` にある Gradle version catalog は、Java のマニフェストとして検出します。depup は `[libraries]` の `alias = "group:name:version"`、`module = "group:name"`、`group` / `name` / `version`、`version.ref` を解析し、参照先の `[versions]` もその場で更新します。`strictly` / `require` / `prefer` / `reject` / `rejectAll` を含む rich version table は、Gradle のビルドファイルと同じ規則で候補を選びます。`[plugins]` は plugin marker artifact（`<id>:<id>.gradle.plugin`）から版を取得し、インライン版または `version.ref` の形を保って更新します。
+
+同じ Maven 座標と同じ `version.ref` を使う別名の宣言は、1 つの依存として扱います。ライブラリとプラグインの両方で同じプラグインマーカーを宣言した場合も同様です。共有する `[versions]` の項目は、参照するすべての依存を同じ版に更新できるときだけ 1 回書き換えます。同じ座標が異なる参照先を使う場合は、そのどれも書き換えず、別の依存からの更新も拒否します。
 
 `gradle/wrapper/gradle-wrapper.properties` の配布 URL は、Gradle の公式版一覧を使って更新します。RC とマイルストーンは、ほかのプレリリースと同じく、Wrapper がすでにプレリリースを指しているときだけ選びます。そのため RC を指す Wrapper は、正式リリースが出ればそこへ更新します。スナップショット・ナイトリー・壊れた版は使いません。`-bin` / `-all` と改行形式を保持します。Wrapper を更新して `--install` を実行する場合、依存の処理より前に `./gradlew wrapper --gradle-version <version>` を 2 回実行し、スクリプトと JAR を揃えます（Windows では `gradlew.bat`）。独自の配布 URL は更新対象から外します。公式 URL を使う Wrapper に `distributionSha256Sum` が設定されている場合は、チェックサムを理由にスキップと表示します。`--include-pinned` を付けた場合も同じで、終了コードには影響しません。Wrapper として読むのは `gradle/wrapper/gradle-wrapper.properties` だけです。build スクリプトの `wrapper` タスクなどにある `distributionUrl` の設定は Wrapper として扱わず、そのスクリプトの依存も通常どおり検出します。Android Gradle Plugin を更新する場合は、[公式の対応表](https://developer.android.com/build/releases/about-agp)で選んだ Gradle Wrapper が必要最小版を満たすことを確認してください。
 
@@ -374,6 +379,7 @@ Swift で対象になるのは、GitHub の URL で指定し、バージョン�
 
 - URL は、HTTPS、scp 形式の SSH（`git@github.com:owner/repo.git`）、標準の SSH（`ssh://git@github.com/owner/repo.git`）、GitHub の SSH over 443（`ssh://git@ssh.github.com:443/owner/repo.git`）を解析します。
 - GitHub のタグは `v1.2.3` と `V1.2.3` の両方を認識します。`Package.swift` の version requirement 文字列は、厳格な SemVer（`X.Y.Z`、先頭ゼロなし）として検証します。
+- Swift パッケージごとに GitHub のタグを 1 ページ 100 件、最大 50 ページまで取得します。スナップショットのタグが数千件並んだ後にあるリリースも見つけられます。50 ページ目に続きがある場合は `GitHub tag list truncated` と報告し、その依存は更新しません。
 - タグの一覧には日付がないので、age フィルターはタグの GitHub Release の `published_at` を取得します。Release の無いタグは、注釈付きタグの作成日時を使います。軽量タグには日付がありません。同じ版を表すタグが複数ある場合 (`1.2`、`v1.2.0`、`1.2.0`) は、SwiftPM が選ぶタグ (`.` で区切った数が多いもの、同じなら `v` の無いもの) を使います。それでも順位が同じタグが残る場合 (`1.2.0` と `V1.2.0`) は、その版を日付なしとします。[age フィルター](usage.ja.md#age-フィルター)を参照してください。
 - SwiftPM が Semantic Versioning 2.0.0 に従うのに合わせて、プレリリース識別子（`1.0.0-beta.1`）、ビルドメタデータ（`1.0.0+build.123`）、その両方を含む形式（`1.0.0-rc.1+sha.abc`）も解析・更新します。
 - `.package(...)` の末尾に `traits: [...]`（SPM 6.1 の Package Traits）や `moduleAliases: [...]` のような引数があっても、version requirement だけを置き換え、ほかの引数は保ちます。
@@ -399,6 +405,8 @@ depup は mise の確認を自動で承認せず、`MISE_YES` も設定しませ
 | 前方一致 | `node = "26"` / `"26.7"` | セグメント数を保って更新（`26` → `27`、`26.7` → `26.8`） |
 | 明示セレクター | `go = "prefix:1.19"` | `prefix:` を保持して更新（`prefix:1.24`） |
 | ベンダー付き | `java = "temurin-21.0.5"` | 同じベンダー内で更新（`temurin-21.0.9`） |
+| `v` 付きのタグ | `shellcheck = "v0.10.0"` | バックエンドが返す版の `v` の有無にかかわらず、元の表記を保持（`v0.11.0`） |
+| OTP 別ビルド | `elixir = "1.20.5-otp-28"` | 同じ OTP 向け（`-otp-28`）の版だけを候補にする。接尾辞がない場合は接尾辞なしの版だけを選ぶ |
 | inline table | `python = { version = "3.13", virtualenv = ".venv" }` | `version` だけ更新し、他のオプションは保持。複数行に分けてもよい |
 | テーブル形式 | `[tools.terraform]` + `version = "1.15.0"` | 同上 |
 | 浮動指定 | `latest` / `lts` / `system` | 固定のバージョンがなく、更新するものがないため対象外 |
