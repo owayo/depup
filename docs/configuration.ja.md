@@ -104,7 +104,7 @@ packages = ["pnpm"]
 packages = ["@team/widget"]
 ```
 
-- `owners` は現在のオーナーが1人以上いて、**全員**がその配布元のリストに入っている場合だけ許可します。共同所有者が増えた場合は次回の確認で判定が変わります。所有者が不明、一覧が空、応答が不完全な場合は通常の待機期間を守ります。
+- `owners` は現在のオーナーが1人以上いて、**全員**がその配布元のリストに入っている場合だけ許可します。PyPI と RubyGems では、メンテナーも新しい版を公開できるため、現在のメンテナー全員をリストに含める必要があります。共同所有者やメンテナーが増えた場合は次回の確認で判定が変わります。所有者が不明、一覧が空、応答が不完全な場合は通常の待機期間を守ります。
 - `packages` は独立した許可です。例ではオーナーにかかわらず `foo` の全版と `bar` の `1.2.3` を許可します。将来の所有者の版も含みます。`owners` による許可を特定の版に絞る場合は、後述のプロジェクト設定を使います。
 - 現在の所有者と過去の版を公開した人は異なることがあります。公開者の確認が必要なら、該当パッケージには[公開者の設定](#確認済みの公開者による-age-の例外)だけを使います。すべての例外は age だけに作用し、OSV、ピン留め、版の制約、プロジェクトで明示した待機期間は維持します。
 
@@ -129,10 +129,10 @@ packages = ["https://git.example.org/team/lib.git"]
 
 | 配布元 | `owners` に指定する名前 |
 |---|---|
-| `pypi` | [PyPI](https://docs.pypi.org/api/json/#ownership) の `Owner` のユーザー名。所有組織は `org:pypa` の形式で別に指定。`Maintainer` は対象外 |
+| `pypi` | [PyPI](https://docs.pypi.org/api/json/#ownership) の `Owner` と `Maintainer` 全員のユーザー名。所有組織は `org:pypa` の形式で別に指定 |
 | `crates-io` | [所有者一覧](https://doc.rust-lang.org/cargo/reference/registry-web-api.html#owners-list)のログイン名。チームは `github:org:team` の完全な名前 |
 | `npm` | [npm owner](https://docs.npmjs.com/cli/commands/npm-owner/) のアカウント名。レジストリが返すパッケージ全体の `maintainers` を使用 |
-| `rubygems` | [RubyGems](https://guides.rubygems.org/rubygems-org-api/) の `owner` 権限を持つアカウントの `handle` |
+| `rubygems` | [RubyGems](https://guides.rubygems.org/rubygems-org-api/) の `owner` と `maintainer` 全員の `handle` |
 | `packagist` | [Packagist](https://packagist.org/apidoc) のパッケージの全 `maintainers` のユーザー名 |
 | `go`、`swift`、`github-actions`、`github` | [GitHub API](https://docs.github.com/en/rest/repos/repos#get-a-repository) で取得元と一致した現在の所有者。Go は `github.com/owner/repo` 配下のモジュールが対象 |
 | `mise` | `github:owner/repo` と `ubi:owner/repo` の GitHub 所有者。`npm:`、`cargo:`、`pipx:`、`gem:`、`go:` は対応する配布元の `owners` を使用 |

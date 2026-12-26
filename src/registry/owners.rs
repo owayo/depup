@@ -19,27 +19,43 @@ pub(super) fn npm(name: &str, returned: &Value, maintainers: &Value) -> Option<V
     accounts(maintainers, "name")
 }
 
-pub(super) fn pypi(ownership: &Value) -> Option<Vec<String>> {
-    let mut owners = vec![];
-    match ownership.get("organization")? {
-        Value::Null => (),
-        Value::String(slug) if segment(slug) => owners.push(format!("org:{slug}")),
-        _ => return None,
-    }
-    for role in ownership["roles"].as_array()? {
-        match role["role"].as_str()? {
-            "Owner" => {
-                let login = role["user"].as_str()?;
-                if !segment(login) {
-                    return None;
-                }
-                owners.push(login.to_owned());
-            }
-            "Maintainer" => (),
-            _ => return None,
+/// 公開できる Maintainer も全員照合する。所有者も所有組織もない一覧には例外を与えない。
+fn publishing_accounts(
+    roles: &Value,
+    login_field: &str,
+    [owner, maintainer]: [&str; 2],
+    organization: Option<String>,
+) -> Option<Vec<String>> {
+    let mut has_owner = organization.is_some();
+    let mut names: Vec<_> = organization.into_iter().collect();
+    for entry in roles.as_array()? {
+        let role = entry["role"].as_str()?;
+        if role == owner {
+            has_owner = true;
+        } else if role != maintainer {
+            return None;
         }
+        let login = entry[login_field].as_str()?;
+        if !segment(login) {
+            return None;
+        }
+        names.push(login.to_owned());
     }
-    Some(owners)
+    has_owner.then_some(names)
+}
+
+pub(super) fn pypi(ownership: &Value) -> Option<Vec<String>> {
+    let organization = match ownership.get("organization")? {
+        Value::Null => None,
+        Value::String(slug) if segment(slug) => Some(format!("org:{slug}")),
+        _ => return None,
+    };
+    publishing_accounts(
+        &ownership["roles"],
+        "user",
+        ["Owner", "Maintainer"],
+        organization,
+    )
 }
 
 fn crates(data: &Value) -> Option<Vec<String>> {
@@ -58,15 +74,7 @@ fn crates(data: &Value) -> Option<Vec<String>> {
 }
 
 fn gems(data: &Value) -> Option<Vec<String>> {
-    let mut owners = Vec::new();
-    for account in data.as_array()? {
-        match account["role"].as_str()? {
-            "owner" => owners.push(account["handle"].as_str()?.to_owned()),
-            "maintainer" => (),
-            _ => return None,
-        }
-    }
-    Some(owners)
+    publishing_accounts(data, "handle", ["owner", "maintainer"], None)
 }
 
 pub(super) async fn crate_owners(
@@ -232,6 +240,63 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn recent_releases_require_trust_in_owners_and_maintainers() {
+        use crate::domain::Language;
+        use crate::registry::{PypiRelease, PypiReleases};
+        use crate::update::VersionInfo;
+
+        let config: crate::global_config::GlobalConfig = toml::from_str(
+            "[age_exempt.pypi]\nowners=['alice','bob']\n[age_exempt.rubygems]\nowners=['alice','bob']",
+        )
+        .unwrap();
+        let mut rules = config.age_exempt;
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        let published = "2026-01-02T00:00:00Z".parse().unwrap();
+        let version = VersionInfo::new("1.0.0", published);
+        for (name, maintainer, allowed) in [("mixed", "eve", false), ("trusted", "bob", true)] {
+            let release = PypiRelease {
+                files: [("sample.whl".into(), ("abc".into(), published))].into(),
+                publisher: None,
+            };
+            rules.pypi.insert(
+                name.into(),
+                PypiReleases([(version.version.clone(), release)].into()).into(),
+            );
+            rules.verified.record(
+                Source::Pypi,
+                name,
+                pypi(&json!({
+                    "organization":null, "roles":[
+                        {"role":"Owner","user":"Alice"},
+                        {"role":"Maintainer","user":maintainer}
+                    ]
+                })),
+            );
+            rules.verified.record(
+                Source::Rubygems,
+                name,
+                gems(&json!([
+                    {"role":"owner","handle":"alice"},
+                    {"role":"maintainer","handle":maintainer}
+                ])),
+            );
+            for (language, source) in [(Language::Python, "pypi"), (Language::Ruby, "rubygems")] {
+                assert_eq!(
+                    rules.admits(language, name, &version, cutoff),
+                    allowed,
+                    "{source}/{name}"
+                );
+                if allowed {
+                    assert_eq!(
+                        rules.exemption(language, name, &version).unwrap().identity,
+                        format!("{source}:alice,bob")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pypi_requires_all_current_owners_and_keeps_organizations_separate() {
         let config: crate::global_config::GlobalConfig =
             toml::from_str("[age_exempt.pypi]\nowners=['Alice','org:team']").unwrap();
@@ -240,10 +305,11 @@ mod tests {
         let other = json!({"role":"Owner","user":"bob"});
         let maintainer = json!({"role":"Maintainer","user":"bob"});
         for (name, data, allowed) in [
+            ("sole", json!({"organization":null,"roles":[alice]}), true),
             (
-                "sole",
-                json!({"organization":null,"roles":[alice,maintainer]}),
-                true,
+                "org-with-maintainer",
+                json!({"organization":"team","roles":[alice,maintainer]}),
+                false,
             ),
             (
                 "joint",
@@ -251,11 +317,17 @@ mod tests {
                 false,
             ),
             ("org", json!({"organization":"team","roles":[alice]}), true),
+            ("org-only", json!({"organization":"team","roles":[]}), true),
             ("someone", json!({"organization":"alice","roles":[]}), false),
             ("missing", json!({"roles":[alice]}), false),
             (
-                "empty",
-                json!({"organization":null,"roles":[maintainer]}),
+                "no-owner",
+                json!({"organization":null,"roles":[{"role":"Maintainer","user":"alice"}]}),
+                false,
+            ),
+            (
+                "missing-user",
+                json!({"organization":null,"roles":[alice,{"role":"Maintainer"}]}),
                 false,
             ),
             (
@@ -296,8 +368,16 @@ mod tests {
         assert_eq!(
             gems(&json!([{"handle":"alice","role":"owner"},{"handle":"bob","role":"maintainer"}]))
                 .unwrap(),
-            ["alice"]
+            ["alice", "bob"]
         );
+        assert!(gems(&json!([{"role":"maintainer","handle":"alice"}])).is_none());
+        for invalid in [
+            json!({"role":"maintainer"}),
+            json!({"role":"maintainer","handle":""}),
+            json!({"role":"other","handle":"bob"}),
+        ] {
+            assert!(gems(&json!([{"role":"owner","handle":"alice"},invalid])).is_none());
+        }
         assert!(
             gems(&json!([{"handle":"alice","role":"owner"},{"role":"owner","handle":null}]))
                 .is_none()
