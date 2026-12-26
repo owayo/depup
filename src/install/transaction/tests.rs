@@ -1668,6 +1668,46 @@ fn mise_multiple_versions_keep_their_backend_options_and_platform_requirements()
 }
 
 #[test]
+fn npm_scripts_wait_for_the_audited_resolution() {
+    for reject in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let mut result = result();
+        node(&mut result, directory);
+        let lock = directory.join("package-lock.json");
+        fs::write(&lock, "original").unwrap();
+        let plan = plan(vec![job(
+            directory,
+            Language::Node,
+            &[directory.join("package.json")],
+        )]);
+        let mut tx = InstallTransactions::begin(&plan, &result, directory);
+        tx.stage_npm();
+        tx.execute(|command| {
+            assert!(command.argv.iter().any(|arg| arg == "--package-lock-only"));
+            assert!(command.argv.iter().any(|arg| arg == "--ignore-scripts"));
+            fs::write(&lock, "resolved").unwrap();
+            success(command)
+        });
+        if reject {
+            tx.fail_holder(&lock, "audit rejected".into());
+        }
+        let mut installed = false;
+        tx.materialize_npm(&mut |command| {
+            assert_eq!(command.argv, ["npm", "ci"]);
+            installed = true;
+            success(command)
+        });
+        tx.rollback();
+        assert_eq!(installed, !reject);
+        assert_eq!(
+            fs::read_to_string(lock).unwrap(),
+            if reject { "original" } else { "resolved" }
+        );
+    }
+}
+
+#[test]
 fn failed_node_install_restores_unchanged_partial_deleted_and_new_locks() {
     for change in ["unchanged", "partial", "deleted", "new"] {
         let temp = tempfile::tempdir().unwrap();

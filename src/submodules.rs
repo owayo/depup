@@ -8,7 +8,7 @@ use crate::update::{UpdateFilter, compare_semver_versions};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -462,7 +462,19 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<Output> {
         .env_remove("GIT_PREFIX")
         .env_remove("GIT_CONFIG")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .kill_on_drop(true);
+    if matches!(args[0], "fetch" | "ls-remote") {
+        let override_ssh =
+            Box::pin(git_output(dir, &["config", "--get", "core.sshCommand"])).await?;
+        if let Some(ssh) = crate::registry::batch_ssh_command(
+            std::env::var_os("GIT_SSH").as_deref(),
+            std::env::var_os("GIT_SSH_COMMAND").as_deref(),
+            override_ssh.status.success() && !override_ssh.stdout.trim_ascii().is_empty(),
+        ) {
+            command.env("GIT_SSH_COMMAND", ssh);
+        }
+    }
     if !matches!(args[0], "checkout" | "fetch") {
         command.env("GIT_NO_LAZY_FETCH", "1");
     }

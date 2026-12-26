@@ -61,26 +61,15 @@ depup --no-age
 
 age フィルターを適用するのは、depup がマニフェストに書き込むバージョンです。`--install` で解決される推移的依存の扱いは、[推移的依存と age フィルター](#推移的依存と-age-フィルター)を参照してください。[Cargo の Git 依存](ecosystems.ja.md#rust)では、固定ハッシュを含めてコミット日時を確認します。
 
-Swift パッケージの版は GitHub Tags API から取得しますが、タグの一覧には日付がありません。age フィルターが有効なとき、depup は選ぶ順 (新しい順) に候補の公開日を取得し、期間を満たす版に当たった時点で止めます。タグの公開日は、そのタグの GitHub Release の `published_at` です。Release の無いタグは、注釈付きタグの作成日時 (`tagger.date`) をタグを作った時期の近似として使います。軽量タグには日付がありません。指すコミットの日時は、タグを打った日より古いことがあるためです。SwiftPM の順位が同じタグ (`1.2.0` と `V1.2.0` など) で表される版も、SwiftPM がどちらのタグを使うか分からないので日付なしとします。取得は 1 依存につき 5 回までで、この実行で既に分かった公開日は数えません (未認証の GitHub API は 1 時間に 60 回までです。`GITHUB_TOKEN` か `GH_TOKEN` を設定すると上限が上がります)。期間を満たす版が見つかる前に上限に達したら、古い版へは更新せず、まだ確かめていない最も新しい版を `release date lookup limit reached; <version> and older not checked` と示してスキップします。`--max-change` の範囲内に期間を満たす版が無いときは、範囲外の版も現在版に近い順に確かめます。期間を満たす版があれば、ほかのエコシステムと同じく `max-change=<LEVEL>` と報告するためです。レート制限の応答など取得の失敗は、公開日不明ではなく `fetch failed` と報告します。age が無効なときと、`[age_exempt]` で例外にした owner では、公開日を取得しません。
+Swift パッケージの版は GitHub Tags API から取得しますが、タグの一覧には日付がありません。age フィルターが有効なとき、depup は安定版を優先して、安定版とプレリリースのそれぞれで新しい順に候補の公開日を取得し、期間を満たす版に当たった時点で止めます。タグの公開日は、そのタグの GitHub Release の `published_at` です。Release の無いタグは、注釈付きタグの作成日時 (`tagger.date`) をタグを作った時期の近似として使います。軽量タグには日付がありません。指すコミットの日時は、タグを打った日より古いことがあるためです。SwiftPM の順位が同じタグ (`1.2.0` と `V1.2.0` など) で表される版も、SwiftPM がどちらのタグを使うか分からないので日付なしとします。取得は 1 依存につき 5 回までで、この実行で既に分かった公開日は数えません (未認証の GitHub API は 1 時間に 60 回までです。`GITHUB_TOKEN` か `GH_TOKEN` を設定すると上限が上がります)。期間を満たす版が見つかる前に上限に達したら、まだ確かめていない先頭の候補を `release date lookup limit reached; <version> and older not checked` と示してスキップします。`--max-change` の範囲内に期間を満たす版が無いときは、範囲外の版も現在版に近い順に確かめます。期間を満たす版があれば、ほかのエコシステムと同じく `max-change=<LEVEL>` と報告するためです。レート制限の応答など取得の失敗は、公開日不明ではなく `fetch failed` と報告します。age が無効なときと、`[age_exempt]` で例外にした owner では、公開日を取得しません。
 
 取得できない公開日を「古い日付」として扱いません。age フィルターが有効なとき、通常は公開日を返すレジストリで日時が欠けた版は候補から外します。これにより更新できない場合は `release date unavailable for <version>` と表示します。age が無効なら日時不明の版も候補になります。公開日を確かめられない Swift のタグも同じ扱いです。一部の mise ツールのように、全版で日時を返さないバックエンドは age が有効でも候補に残します。更新行には `release date unknown` と表示され、その版の age は検証できません。
 
 #### 適用される age の優先順位
 
-プロジェクトに書かれた最小公開期間（pnpm・Bun の `minimumReleaseAge`、mise の `minimum_release_age`）は**プロジェクトポリシー**として扱い、CLI の `--age` やグローバル設定ファイルの値より優先します。マニフェストごとに適用される age は、次の順で決まります（上ほど優先）。
+利用者側の期間は `--age`、グローバル設定の `age`、既定値 `1w` の順に決まります。プロジェクトの設定と比べ、**長い方**をマニフェストごとに適用します。たとえば `--age 2w` を指定すると、プロジェクトが 0 日でも 14 日待ち、30 日なら 30 日待ちます。
 
-1. プロジェクトポリシー（pnpm・Bun・mise の設定。読み取るファイルと、複数ある場合の扱いは下記）
-2. CLI の `--age <DURATION>` または `--no-age`（両者は同時に指定できません。`--no-age` が効くのは、プロジェクトポリシーがない場合だけです）
-3. `~/.config/depup/config.toml` の `age`（[グローバル設定ファイル](configuration.ja.md#グローバル設定ファイル)を参照）
-4. 組み込みデフォルトの `1w`
-
-プロジェクトポリシーが CLI の指定を上書きした場合、depup は実際に使われた設定ファイルを黄色の警告で表示します。
-
-```text
-⚠ --age ignored: project's minimumReleaseAge (14 days from pnpm-workspace.yaml) takes precedence
-```
-
-プロジェクトポリシーは `--age` でも `--no-age` でも上書きできません。別の値を使いたい場合は、プロジェクトのファイル側で値を変更または削除してください。
+`--no-age` は利用者側の期間だけを外します。プロジェクトやパッケージマネージャーの制約は残ります。JSON の各マニフェストには、実効期間 `age_seconds`（無効なら `null`）と設定元 `age_source` が入ります。
 
 本来 `latest` と報告するケースで、確認できた現在版の公開日が適用される age の境界より新しい場合は、`newer than --age` と表示します。デフォルト、グローバル設定、プロジェクトの最小公開期間にも同じ判定を適用します。公開者の確認済み免除に該当する場合は、この理由を表示しません。マニフェストはそのまま維持し、現在版を古い版へ差し戻すことはありません。
 
@@ -88,10 +77,10 @@ Swift パッケージの版は GitHub Tags API から取得しますが、タグ
 
 #### `minimumReleaseAge` を読み取る設定ファイル
 
-**pnpm**（`.npmrc` → `pnpm-workspace.yaml` → `package.json` の順に探し、最初に見つかった値を使用）
+**pnpm**（以下のファイルに明示された期間のうち最も長いものを使用。YAML は直下の設定だけを読みます）
 - `.npmrc`（`minimum-release-age=10d`）
 - `pnpm-workspace.yaml`（`minimumReleaseAge: 14400`、分単位）
-- `package.json`（`pnpm.minimumReleaseAge` または `pnpm.settings.minimumReleaseAge`）
+- `package.json`（`pnpm.minimumReleaseAge` または `pnpm.settings.minimumReleaseAge`）。depup 独自の対応です。pnpm がこの値を読まない場合も、ほかの設定より長ければ採用します。
 
 `.npmrc` は npm・pnpm と同じ ini の規則で読みます。引用符で囲んでいない値の `;` / `#` から後ろはコメント、同じキーは後の行が勝ち、`[section]` の見出しの後ろのキーはトップレベルの設定ではありません。読めない・解釈できない値は、それを受け継ぐマニフェストを言語に関係なく、更新先を選ぶ前に止めます（終了コード 2）。順位の低いファイルの値や、より弱い age へは切り替えません。
 
@@ -168,9 +157,9 @@ depup --no-osv
 - Cargo の git 依存も照会しません。
 - OSV への送信失敗、HTTP 429、5xx は最大 3 回再試行します。最初の候補を照会できない場合は、従来どおり `✓ OSV` を付けずにその版を残します。候補を除外した後で照会に失敗した場合は、検査済みで保留中のリスク低減候補があればそれを採用し、なければ更新を見送ります。失敗は `Warnings:` 欄（JSON では `errors` 配列）に表示され、終了コードは変わりません。
 
-OSV で更新可能な版をすべて除外した場合、スキップ理由は `no eligible update without known vulnerabilities` になります。通常のテキスト出力にも、除外した版と、マニフェストの比較基準となる版の脆弱性 ID を表示します。比較基準の版は lockfile に入った版を表すものではありません。公開済みの版と対応付けられない場合や、OSV への問い合わせに失敗した場合は、未確認であることを示します。
+OSV で更新可能な版をすべて除外した場合、スキップ理由は `no eligible update without known vulnerabilities` になります。候補を除外した後は次の候補を最大 100 件ずつまとめて照会し、ID と更新日時が同じ勧告の詳細を再利用します。通常表示では除外した版の数、最新の除外版、比較基準の版に対する勧告の件数を表示します。全件は `--verbose` と JSON に残します。比較基準の版は lockfile に入った版を表すものではありません。公開済みの版と対応付けられない場合や、OSV への問い合わせに失敗した場合は、未確認であることを示します。
 
-この場合、`--age` だけで除外された新しい版も、新しい順に最大 5 件調べます。既知の脆弱性がない版が見つかれば、その版と、適用される age を満たす UTC の日時を表示します。範囲の上限、プレリリースの除外、reject、`--max-change` は引き続き守り、待機期間が終わる前には採用しません。問い合わせの失敗や上限による未確認も表示します。JSON には `--verbose` がなくても該当のスキップを出し、理由を `known_vulnerabilities` とします。`osv` オブジェクトに除外した版 (`skipped_versions`)、比較基準の版 (`current_version`)、脆弱性の有無と ID (`current_vulnerable` / `current_advisories`)、問い合わせのエラーを記録します。age 待ちの安全な版が見つかれば、`safe_after_age` に `version` と `eligible_at` も記録します。
+この場合、`--age` だけで除外された新しい版も、更新先を選ぶのと同じ順で最大 5 件調べます。既知の脆弱性がない版が見つかれば、その版と、適用される age を満たす UTC の日時を表示します。範囲の上限、プレリリースの除外、reject、`--max-change` は引き続き守り、待機期間が終わる前には採用しません。問い合わせの失敗や上限による未確認も表示します。JSON には `--verbose` がなくても該当のスキップを出し、理由を `known_vulnerabilities` とします。`osv` オブジェクトに除外した版 (`skipped_versions`)、比較基準の版 (`current_version`)、脆弱性の有無と ID (`current_vulnerable` / `current_advisories`)、問い合わせのエラーを記録します。age 待ちの安全な版が見つかれば、`safe_after_age` に `version` と `eligible_at` も記録します。
 
 通常の `--install` と `--install --refresh-lock` では、age 検証の後に Cargo と対応する npm／pnpm の lock を再検査します。変更した公開レジストリのパッケージは、実行前後それぞれに共存する全バージョンをまとめて比較します。同じ修正を複数の追加版で使い回せず、別の版に残る問題は解消と数えません。最終結果を許可または確認できない場合は、影響する install 単位を実行前に戻し、終了コード2にします。変更のないパッケージの安全性を保証する検査ではありません。
 
@@ -227,7 +216,7 @@ depup --max-change minor
 depup --max-change major
 ```
 
-新しい候補がすべて上限を超える場合は、`max-change=<LEVEL>` という理由でスキップします。上限内に新しい候補があれば、その中の最新へ更新します。上限内の最新では書き換えが要らない指定（`4.x`、RubyGems の `~> 7.1`、mise の `node = "22"` など）でも、上限を超える新しい版があれば `max-change=<LEVEL>` と報告します。タグを追う Cargo の git 依存は扱いが異なり、最新の安定タグが上限を超えていれば、日時の確認に進まず `max-change=<LEVEL>` としてスキップします。
+新しい候補がすべて上限を超える場合は、`max-change=<LEVEL>` という理由でスキップします。上限内に新しい候補が複数あれば、その中で最新の安定版を優先します。上限内の最新では書き換えが要らない指定（`4.x`、RubyGems の `~> 7.1`、mise の `node = "22"` など）でも、上限を超える新しい版があれば `max-change=<LEVEL>` と報告します。タグを追う Cargo の git 依存は扱いが異なり、最新の安定タグが上限を超えていれば、日時の確認に進まず `max-change=<LEVEL>` としてスキップします。
 
 **優先順位（高い順）**
 1. CLI の `--max-change <LEVEL>`
@@ -390,7 +379,7 @@ npm には `!=` という比較演算子がないため、npm の制約に `!=` 
 
 数値セグメントは桁数の上限なしで比べるため、巨大な数値でも桁あふれしません。
 
-現在のバージョンが安定版の間は、プレリリース（alpha・beta・rc・canary・dev など）を候補から外します。現在のバージョンがすでにプレリリースなら、次のプレリリースや安定版へ進めるよう、プレリリースも候補に残します。安定版の依存にプレリリースを提案させるオプションはありません。非推奨を示す接尾辞の付いたバージョンも同じ扱いで、`serde_yaml 0.9.33` を `0.9.34-deprecated` へは更新しません。
+現在のバージョンが安定版の間は、プレリリース（alpha・beta・rc・canary・dev など）を候補から外します。現在のバージョンがプレリリースなら、現在より新しく、すべての条件を満たす安定版のうち最新のものを優先します。たとえば `7.1.0-beta` からは、`7.2.0-dev.1` が出ていても `7.1.2` へ更新します。該当する安定版がないときは、より新しいプレリリースへ更新できます。安定版の依存にプレリリースを提案させるオプションはありません。非推奨を示す接尾辞の付いたバージョンも同じ扱いで、`serde_yaml 0.9.33` を `0.9.34-deprecated` へは更新しません。
 
 ### 書き込みの共通原則
 
@@ -492,12 +481,12 @@ pnpm の更新先の不一致 (override や解決の結果、直接依存が別�
 | Node.js | `pnpm-lock.yaml` | `pnpm install --no-frozen-lockfile` |
 | | `yarn.lock` | `yarn install`（`YARN_ENABLE_IMMUTABLE_INSTALLS=false` を付ける） |
 | | `bun.lock` / `bun.lockb` | `bun install` |
-| | `npm-shrinkwrap.json` / `package-lock.json` | `npm install` |
+| | `npm-shrinkwrap.json` / `package-lock.json` | `npm install` ¹ |
 | | lockfile がない場合: `package.json` の `packageManager`（`npm@…` / `pnpm@…` / `yarn@…` / `bun@…`） | 上記の該当するコマンド |
 | | lockfile と認識できる `packageManager` がない場合: `pnpm-workspace.yaml` | `pnpm install --no-frozen-lockfile` |
 | | 上記以外で `package.json` と `.yarnrc.yml` がある場合 | `yarn install`（`YARN_ENABLE_IMMUTABLE_INSTALLS=false` を付ける） |
 | | 上記以外で `package.json` と `bunfig.toml` がある場合 | `bun install` |
-| | 上記以外で `package.json` のみ | `npm install` |
+| | 上記以外で `package.json` のみ | `npm install` ¹ |
 | Python | `uv.lock` | `uv sync` |
 | | `poetry.lock` | `poetry lock` の後に `poetry install`（下記） |
 | | `requirements.lock` / `requirements-dev.lock` | `rye sync` |
@@ -512,6 +501,10 @@ pnpm の更新先の不一致 (override や解決の結果、直接依存が別�
 | NuGet | [NuGet](ecosystems.ja.md#nuget) | マニフェストのみ更新。復元は実行しない |
 | Swift | `Package.swift` | `swift package resolve` |
 | mise | [mise の設定ファイル](ecosystems.ja.md#対象ファイル)のいずれか | `mise install` |
+
+¹ npm で age または OSV の監査が有効な場合は、先に `npm install --package-lock-only --ignore-scripts` を実行します。監査で復元対象になった単位を除き、`npm ci` が既存の node_modules を作り直します。
+
+解決時にも待機期間を渡します。Cargo 1.100 以降の対象限定更新では秒、Yarn 4.10 以降では分に切り上げます。npm には `npm_config_before`、pip には `PIP_UPLOADED_PRIOR_TO` で締切を渡します。未対応の版では効かない場合があります。個別例外を表せない場合と、既存の版が下がるおそれのある Cargo の全体再解決では追加の指定を省きます。解決後の監査は引き続き行います。
 
 Node の lockfile は、`packageManager` や設定ファイルと食い違っていても優先します。lockfile がない場合の上記の判定は、通常の install・`--only`・`--refresh-lock` で共通です。`packageManager` が未対応または不正な場合は、設定ファイルの判定へ進みます。`mise.toml` のツール一覧は Node のパッケージマネージャーの判定には使いません。`--verbose` では、install の開始前に判定に使ったファイルやフィールドを表示します（例: `pnpm (detected from pnpm-workspace.yaml)`）。
 

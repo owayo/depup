@@ -139,16 +139,11 @@ impl InstallPlan {
                         .iter()
                         .filter(|manifest| {
                             manifest.language == language
-                                && if language == Language::Node {
-                                    node_resolution_directory(&manifest.path) == directory
-                                } else {
-                                    monorepo_dirs.as_ref().map_or_else(
-                                        || default_path.to_path_buf(),
-                                        |dirs| {
-                                            nearest_monorepo_dir(&manifest.path, dirs, default_path)
-                                        },
-                                    ) == directory
-                                }
+                                && install_directory(
+                                    manifest,
+                                    monorepo_dirs.as_deref(),
+                                    default_path,
+                                ) == directory
                         })
                         .map(|manifest| manifest.path.clone())
                         .collect(),
@@ -563,6 +558,65 @@ fn node_jobs<'a>(
     .collect()
 }
 
+/// ジョブ作成と復元用ファイルの対応付けで同じ解決単位を使う。
+fn install_directory(
+    manifest: &crate::domain::ManifestUpdateResult,
+    dirs: Option<&[PathBuf]>,
+    default_path: &Path,
+) -> PathBuf {
+    let parent = manifest.path.parent().unwrap_or(default_path);
+    match manifest.language {
+        Language::Node => return node_resolution_directory(&manifest.path),
+        // go mod tidy は go.work のディレクトリではなく各モジュールで実行する。
+        Language::Go => return parent.to_owned(),
+        Language::Python => {
+            let boundary = parent
+                .ancestors()
+                .find(|p| p.join(".git").exists() || p.join(".depup").is_file());
+            for root in parent
+                .ancestors()
+                .take_while(|dir| boundary.is_none_or(|root| dir.starts_with(root)))
+            {
+                let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else {
+                    continue;
+                };
+                let Ok(data) =
+                    toml::from_str::<toml::Value>(crate::manifest::split_utf8_bom(&text).1)
+                else {
+                    continue;
+                };
+                let Some(workspace) = data
+                    .get("tool")
+                    .and_then(|v| v.get("uv"))
+                    .and_then(|v| v.get("workspace"))
+                else {
+                    continue;
+                };
+                let matches = |key: &str| {
+                    workspace
+                        .get(key)
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|patterns| {
+                            crate::node_scope::workspace_member(
+                                root,
+                                parent,
+                                patterns.iter().filter_map(|v| v.as_str()),
+                            )
+                        })
+                };
+                if root == parent || (matches("members") && !matches("exclude")) {
+                    return root.to_owned();
+                }
+            }
+        }
+        _ => {}
+    }
+    dirs.map_or_else(
+        || default_path.to_owned(),
+        |dirs| nearest_monorepo_dir(&manifest.path, dirs, default_path),
+    )
+}
+
 fn build_install_map(
     result: &OrchestratorResult,
     monorepo_dirs: &Option<Vec<PathBuf>>,
@@ -578,14 +632,7 @@ fn build_install_map(
         {
             continue;
         }
-        let directory = if manifest.language == Language::Node {
-            node_resolution_directory(&manifest.path)
-        } else {
-            match monorepo_dirs {
-                Some(dirs) => nearest_monorepo_dir(&manifest.path, dirs, default_path),
-                None => default_path.to_path_buf(),
-            }
-        };
+        let directory = install_directory(manifest, monorepo_dirs.as_deref(), default_path);
         let languages = dir_langs.entry(directory).or_default();
         if !languages.contains(&manifest.language) {
             languages.push(manifest.language);

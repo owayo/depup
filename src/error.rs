@@ -61,7 +61,7 @@ pub enum ManifestError {
 }
 
 /// パッケージレジストリ通信に関するエラー
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
 pub enum RegistryError {
     /// レジストリにパッケージが見つからない
     #[error("package '{package}' not found in {registry} registry")]
@@ -94,6 +94,10 @@ pub enum RegistryError {
     /// 認証エラー
     #[error("authentication failed for {registry}: {message}")]
     AuthenticationError { registry: String, message: String },
+
+    /// mise がプロジェクトの設定を信頼しておらず、どのツールの版も確認できない
+    #[error("mise configuration is not trusted")]
+    MiseConfigUntrusted,
 
     /// 無効なパッケージ名形式
     #[error("invalid package name '{name}' for {registry}: {reason}")]

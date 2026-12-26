@@ -49,7 +49,7 @@ fn central_and_project_references_are_updated_at_their_declarations() {
 }
 
 #[test]
-fn detects_project_types_and_respects_custom_feed_boundaries() {
+fn detects_project_types_even_when_sources_need_verification() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     fs::create_dir(&project).unwrap();
@@ -65,5 +65,5 @@ fn detects_project_types_and_respects_custom_feed_boundaries() {
     }
     assert_eq!(detect_manifests(&project).len(), 4);
     fs::write(dir.path().join("NuGet.Config"), "<configuration/>").unwrap();
-    assert!(detect_manifests(&project).is_empty());
+    assert_eq!(detect_manifests(&project).len(), 4);
 }

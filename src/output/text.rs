@@ -185,7 +185,7 @@ impl TextFormatter {
             SkipReason::Excluded => "excluded".to_string(),
             SkipReason::NotInOnlyList => "not in --only".to_string(),
             SkipReason::PnpmOverride(message) => message.clone(),
-            SkipReason::GradleWrapperChecksum => reason.to_string(),
+            SkipReason::GradleWrapperChecksum | SkipReason::NuGetLegacy => reason.to_string(),
             SkipReason::NonPublicSource(origin) => format!("non-public source ({origin})"),
             SkipReason::SourceUnverified(reason) => {
                 format!("source could not be verified ({reason})")
@@ -787,13 +787,29 @@ impl TextFormatter {
                 "  {} manifest baseline remains at {}: OSV excluded {}",
                 dependency.name,
                 dependency.version_spec.display_version(),
-                diagnostic.skipped_versions.join(", ")
+                if self.verbosity == Verbosity::Verbose {
+                    diagnostic.skipped_versions.join(", ")
+                } else {
+                    let newest = diagnostic
+                        .skipped_versions
+                        .first()
+                        .and_then(|v| v.split_whitespace().next())
+                        .unwrap_or("unknown");
+                    format!(
+                        "{} candidate versions, newest {newest}",
+                        diagnostic.skipped_versions.len()
+                    )
+                }
             )?;
             if diagnostic.current_vulnerable {
                 let ids = if diagnostic.current_advisories.is_empty() {
                     "no advisory IDs".to_string()
                 } else {
-                    diagnostic.current_advisories.join(", ")
+                    if self.verbosity == Verbosity::Verbose {
+                        diagnostic.current_advisories.join(", ")
+                    } else {
+                        format!("{} advisories", diagnostic.current_advisories.len())
+                    }
                 };
                 writeln!(
                     writer,

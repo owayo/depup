@@ -255,7 +255,7 @@ fn ls_remote_command(url: &str, ssh_command: Option<&str>) -> Command {
 /// `git ls-remote` に渡す `GIT_SSH_COMMAND`。利用者が ssh の起動方法を決めていれば
 /// (環境変数の `GIT_SSH` / `GIT_SSH_COMMAND` か git の設定の `core.sshCommand`)、それを
 /// 尊重して `None`。空の環境変数は Go の cmd/go と同じく決めていないものとして扱う。
-fn batch_ssh_command(
+pub(crate) fn batch_ssh_command(
     git_ssh: Option<&OsStr>,
     git_ssh_command: Option<&OsStr>,
     core_ssh_command: bool,

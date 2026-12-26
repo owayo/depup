@@ -12,7 +12,7 @@
 
 /// ワークスペースのパターン 1 つ (除外の `!` を外した形)。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WorkspaceGlob {
+pub(crate) struct WorkspaceGlob {
     segments: Vec<Segment>,
 }
 
@@ -43,7 +43,7 @@ impl WorkspaceGlob {
     ///
     /// 先頭の `./`、途中の `.`、重複した `/`、末尾の `/` は畳む (pnpm も末尾の `/` を外して
     /// `/package.json` を付ける)。プロジェクトの外を指す絶対パスと `..` は扱わない。
-    pub(super) fn parse(pattern: &str) -> Result<Self, &'static str> {
+    pub(crate) fn parse(pattern: &str) -> Result<Self, &'static str> {
         if let Some((_, reason)) = UNSUPPORTED_SYNTAX
             .iter()
             .find(|(symbol, _)| pattern.contains(*symbol))
@@ -76,7 +76,7 @@ impl WorkspaceGlob {
     /// pnpm はパターンに `/package.json` を付けて照合するので、`packages/test/**` は
     /// `packages/test` 自身にも一致する (`**` は 0 個の要素にも一致する)。`dot` が false なら、
     /// `*` と `**` は `.` で始まる名前に一致しない (明示した `.cache` は一致する)。
-    pub(super) fn matches(&self, path: &[&str], dot: bool) -> bool {
+    pub(crate) fn matches(&self, path: &[&str], dot: bool) -> bool {
         matches_from(&self.segments, path, dot)
     }
 }

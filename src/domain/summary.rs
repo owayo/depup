@@ -13,6 +13,11 @@ pub struct ManifestUpdateResult {
     pub path: PathBuf,
     /// このマニフェストの言語
     pub language: Language,
+    /// 候補選択に適用した待機期間（秒）と、その値を決めた設定。
+    #[serde(default)]
+    pub age_seconds: Option<u64>,
+    #[serde(default)]
+    pub age_source: Option<String>,
     /// 個別の依存関係更新結果
     pub results: Vec<UpdateResult>,
     /// ファイルが実際に変更されたかどうか
@@ -25,6 +30,8 @@ impl ManifestUpdateResult {
         Self {
             path: path.into(),
             language,
+            age_seconds: None,
+            age_source: None,
             results: Vec::new(),
             modified: false,
         }

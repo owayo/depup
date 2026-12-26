@@ -419,6 +419,7 @@ mod tests {
             program: "uv".into(),
             env: vec![("UV_MALWARE_CHECK".into(), "1".into())],
             path_prefix: None,
+            resolution_cutoff: None,
         };
         let mut plan =
             Normalization::prepare("uv.lock".into(), &mut command, Default::default()).unwrap();

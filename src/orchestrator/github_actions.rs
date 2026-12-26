@@ -1,6 +1,7 @@
 //! --github-actions で指定されたルートのワークフローとアクション定義だけを更新する。
 //! targets.rs がファイルを列挙し、sites.rs が `uses` とコンテナイメージの位置を特定する。
 
+mod inspect;
 mod sites;
 mod targets;
 #[cfg(test)]
@@ -17,10 +18,11 @@ use crate::registry::docker_hub::{DockerHub, Image};
 use crate::update::UpdateFilter;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, stream};
 use semver::Version;
 use sites::{Reference, Site};
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use targets::{Limits, Target};
 
 fn is_sha(reference: &str) -> bool {
@@ -100,6 +102,8 @@ impl Tag {
     }
 }
 
+type SharedTags = Arc<tokio::sync::Mutex<Option<Result<Vec<Tag>, String>>>>;
+
 struct Resolver<'a> {
     github: &'a GitHubTagsAdapter,
     hub: DockerHub<'a>,
@@ -107,7 +111,8 @@ struct Resolver<'a> {
     cutoff: Option<DateTime<Utc>>,
     max_change: ChangeLevel,
     // 同じアクションが複数の行やファイルにあっても同じ一覧と判定を使う。
-    repos: HashMap<String, Result<Vec<Tag>, String>>,
+    repos: Mutex<HashMap<String, SharedTags>>,
+    pins: std::collections::BTreeSet<inspect::Pin>,
 }
 
 fn skip(reason: &str) -> ReferenceOutcome {
@@ -175,7 +180,7 @@ impl Resolver<'_> {
             .package_or_owner(crate::update::Source::GithubActions, repo, tag)
     }
 
-    async fn resolve(&mut self, site: &Site<'_>) -> Result<ReferenceOutcome, String> {
+    async fn resolve(&self, site: &Site<'_>) -> Result<ReferenceOutcome, String> {
         let source = crate::update::Source::GithubActions;
         if self.cutoff.is_some() && self.exemptions.wants_owners(source, site.repo) {
             crate::registry::owners::github(
@@ -188,19 +193,50 @@ impl Resolver<'_> {
             .await;
         }
         let repo = site.repo.to_ascii_lowercase();
-        let tags = match self.repos.entry(repo) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(
+        let shared = self.repos.lock().unwrap().entry(repo).or_default().clone();
+        let mut cached = shared.lock().await;
+        if cached.is_none() {
+            *cached = Some(
                 self.github
                     .action_tags(site.repo)
                     .await
                     .map(Tag::candidates)
                     .map_err(|e| e.to_string()),
-            ),
+            );
         }
-        .as_mut()
-        .map_err(|e| e.clone())?;
+        let tags = cached.as_mut().unwrap().as_mut().map_err(|e| e.clone())?;
         let pinned = is_sha(site.reference);
+        if pinned {
+            if let Some(annotation) = site.annotation.filter(|tag| tag.matches('.').count() == 2)
+                && !tags.iter().any(|tag| {
+                    tag.name == annotation && tag.sha.eq_ignore_ascii_case(site.reference)
+                })
+            {
+                eprintln!(
+                    "warning: {}@{} does not match the version comment {annotation}",
+                    site.action, site.reference
+                );
+            }
+            if !tags
+                .iter()
+                .any(|tag| tag.sha.eq_ignore_ascii_case(site.reference))
+            {
+                let verified = match tags.first() {
+                    Some(head) => {
+                        self.github
+                            .reachable(site.repo, site.reference, &head.sha)
+                            .await
+                    }
+                    None => false,
+                };
+                if !verified {
+                    eprintln!(
+                        "warning: cannot verify that {}@{} is reachable from a release tag",
+                        site.action, site.reference
+                    );
+                }
+            }
+        }
         let current = if pinned {
             let mut matching = tags
                 .iter()
@@ -233,7 +269,7 @@ impl Resolver<'_> {
             }
             if pinned
                 && tag.sha.eq_ignore_ascii_case(site.reference)
-                && site.annotation == Some(tag.name.as_str())
+                && (site.annotation == Some(tag.name.as_str()) || site.is_inline())
             {
                 return Ok(skip("already pinned"));
             }
@@ -274,9 +310,38 @@ async fn update_file(
     let mut actions = Vec::new();
     let mut edits = Vec::new();
     let scan = sites::scan(source, target.kind)?;
-    for item in scan.sites {
+    // 異なるリポジトリを並行して照会し、書き換えと結果の順序は入力にそろえる。
+    let shared = &*resolver;
+    let resolved = stream::iter(scan.sites.iter().map(|item| async move {
+        match item {
+            Reference::Uses(site) if filter.should_process_package(site.repo) => {
+                Some(match scan.skip {
+                    Some(reason) => skip(reason),
+                    None => shared
+                        .resolve(site)
+                        .await
+                        .unwrap_or_else(|error| ReferenceOutcome::Failed { error }),
+                })
+            }
+            _ => None,
+        }
+    }))
+    .buffered(4)
+    .collect::<Vec<_>>()
+    .await;
+    for (item, outcome) in scan.sites.into_iter().zip(resolved) {
         let site = match item {
             Reference::Uses(site) => site,
+            Reference::UnsupportedUses(line) => {
+                actions.push(ActionResult {
+                    line,
+                    action: "uses".into(),
+                    image_field: None,
+                    age_exemption: None,
+                    outcome: skip("unsupported YAML scalar or alias in uses"),
+                });
+                continue;
+            }
             Reference::Image(site) => {
                 let Some(result) = resolver.check_image(&site, filter).await else {
                     continue;
@@ -290,16 +355,14 @@ async fn update_file(
                 continue;
             }
         };
-        if !filter.should_process_package(site.repo) {
-            continue;
-        }
-        let outcome = match scan.skip {
-            Some(reason) => skip(reason),
-            None => resolver
-                .resolve(&site)
-                .await
-                .unwrap_or_else(|error| ReferenceOutcome::Failed { error }),
+        let Some(outcome) = outcome else { continue };
+        let selected = match &outcome {
+            ReferenceOutcome::Updated { to, .. } => to.as_str(),
+            _ => site.reference,
         };
+        if let Some(pin) = inspect::Pin::new(site.action, selected) {
+            resolver.pins.insert(pin);
+        }
         if let ReferenceOutcome::Updated { to, reference, .. } = &outcome {
             edits.push(site.edit(to, reference));
         }
@@ -361,7 +424,8 @@ pub(super) async fn run(
             (None, Some(ChangeLevel::Patch)) => ChangeLevel::Patch,
             _ => ChangeLevel::Minor,
         },
-        repos: HashMap::new(),
+        repos: Mutex::default(),
+        pins: Default::default(),
     };
     let mut results = Vec::new();
     let mut errors = Vec::new();
@@ -388,6 +452,7 @@ pub(super) async fn run(
         }
     }
     let mut summary = UpdateSummary::new(args.dry_run);
+    inspect::inspect(github, resolver.pins).await;
     summary.github_actions = Some(results);
     OrchestratorResult {
         summary,

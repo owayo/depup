@@ -15,6 +15,7 @@ use std::path::Path;
 
 mod composer;
 mod node;
+mod nuget;
 
 pub(crate) use composer::ComposerSources;
 pub(crate) use node::NodeSources;
@@ -23,6 +24,7 @@ pub(crate) use node::NodeSources;
 pub(crate) enum RegistrySources {
     Node(NodeSources),
     Composer(ComposerSources),
+    NuGet(Verdict),
     /// 取得元をプロジェクトの設定で変えない言語
     None,
 }
@@ -34,6 +36,7 @@ impl RegistrySources {
         match info.language {
             Language::Node => Self::Node(NodeSources::load(directory, root)),
             Language::Php => Self::Composer(ComposerSources::read(&info.path)),
+            Language::NuGet => Self::NuGet(nuget::sources(&info.path, root)),
             _ => Self::None,
         }
     }
@@ -43,6 +46,7 @@ impl RegistrySources {
         match self {
             Self::Node(sources) => sources.verdict(package).skip_reason(),
             Self::Composer(sources) => sources.verdict(package).skip_reason(),
+            Self::NuGet(verdict) => verdict.clone().skip_reason(),
             Self::None => None,
         }
     }

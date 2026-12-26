@@ -208,6 +208,9 @@ pub(crate) async fn run_with(
     let baselines = node_baselines(plan, result, &mut tx, checks, false).await;
     let osv_baselines = node_baselines(plan, result, &mut tx, checks, true).await;
     tx.prepare_uv(orchestrator).await;
+    if !baselines.is_empty() || !osv_baselines.is_empty() {
+        tx.stage_npm();
+    }
     tx.execute(&mut install);
     let mut audit_plan = plan.rust_audit_plan(orchestrator, result);
     // Cargo.lock を受け持つ単位がすでに失敗していれば、その lock は復元されるので監査しない。
@@ -229,6 +232,7 @@ pub(crate) async fn run_with(
     let mut audit_failed = !failures.is_empty() || !canceled.is_empty();
     let security = audit_osv(args, plan, &audit_plan, &osv_baselines, &mut tx, checks).await;
     audit_failed |= security.failed;
+    tx.materialize_npm(&mut install);
     let recovery = tx.rollback();
     let report_error = recovery.print(&mut std::io::stderr(), args.verbose).err();
     recovery.mark_result(result);

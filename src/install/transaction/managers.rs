@@ -75,6 +75,7 @@ pub(super) fn probe(directory: &Path, arguments: &[&str]) -> PreparedInstall {
         env: vec![("MISE_QUIET".into(), "1".into())],
         program: resolve_program("mise", directory),
         path_prefix: None,
+        resolution_cutoff: None,
     }
 }
 

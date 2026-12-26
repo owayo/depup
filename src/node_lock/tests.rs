@@ -639,6 +639,42 @@ fn fake_pnpm(directory: &Path, script: &str) -> std::path::PathBuf {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn config_list_checks_scopes_once_even_with_project_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = fake_pnpm(
+        dir.path(),
+        r#"
+        echo "$2" >> calls
+        echo 'npm warn Unknown project config "auto-install-peers".' >&2
+        echo '{"registry":"https://registry.npmjs.org/","@example:registry":"https://registry.example.com/"}'
+    "#,
+    );
+    let mut snapshot = parse_pnpm_snapshot(&json!([{"dependencies":{
+        "@example/one":package("@example/one","1.0.0"),"@other/two":package("@other/two","1.0.0")
+    }}]))
+    .unwrap();
+    verify_pnpm_registry_sources(
+        dir.path(),
+        &program,
+        &mut snapshot,
+        Instant::now() + Duration::from_secs(4),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "list\n"
+    );
+    assert_eq!(snapshot.packages.len(), 1);
+    assert!(
+        snapshot
+            .packages
+            .contains(&("@other/two".into(), "1.0.0".into()))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn pnpm_plain_registry_output_checks_unscoped_and_scoped_packages() {
     let directory = tempfile::tempdir().unwrap();
     let program = fake_pnpm(

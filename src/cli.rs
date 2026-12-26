@@ -71,6 +71,10 @@ pub struct CliArgs {
     pub directory: Option<PathBuf>,
 
     // 一般オプション
+    /// 更新せずに Cargo と npm・pnpm の解決済みの版を OSV で監査する
+    #[arg(long, conflicts_with_all=["install","github_actions","submodules","no_osv","diff","only","exclude","python","go","php","ruby","mise","java","swift","nuget"])]
+    pub audit_lock: bool,
+
     /// ドライランモード（変更せずに更新予定を表示する）
     #[arg(short = 'n', long)]
     pub dry_run: bool,

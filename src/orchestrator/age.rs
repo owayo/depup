@@ -11,7 +11,7 @@ use std::time::Duration;
 pub(super) struct ResolvedAge {
     pub policy: AgePolicy,
     project: Option<ProjectAge>,
-    cli_label: Option<&'static str>,
+    pub source: String,
     suppressed_exemptions: bool,
 }
 
@@ -64,22 +64,23 @@ pub(super) fn resolve(
         }
     }
     let suppressed_exemptions = project.is_some() && !exemptions.is_empty();
-    let min_age = if let Some(project) = &project {
-        Some(project.duration)
-    } else if args.no_age {
-        None
+    let (user, user_source) = if args.no_age {
+        (None, "--no-age")
+    } else if let Some(age) = args.age {
+        (Some(age), "--age")
+    } else if let Some(age) = config.and_then(GlobalConfig::age_duration) {
+        (Some(age), "global")
     } else {
-        Some(
-            args.age
-                .or_else(|| config.and_then(GlobalConfig::age_duration))
-                .unwrap_or(DEFAULT_AGE),
-        )
+        (Some(DEFAULT_AGE), "default")
     };
-    let cli_label = if args.no_age {
-        Some("--no-age")
-    } else {
-        args.age.map(|_| "--age")
-    };
+    let mut min_age = user;
+    let mut source = user_source.to_owned();
+    if let Some(project) = &project
+        && Some(project.duration) >= user
+    {
+        min_age = Some(project.duration);
+        source = crate::user_path::display(&project.source).to_string();
+    }
     ResolvedAge {
         policy: AgePolicy {
             min_age,
@@ -91,7 +92,7 @@ pub(super) fn resolve(
             },
         },
         project,
-        cli_label,
+        source,
         suppressed_exemptions,
     }
 }
@@ -113,12 +114,8 @@ impl ResolvedAge {
             // 正規化したパスなので、Windows の `\\?\` を外して見せる (#126)
             let source = crate::user_path::for_display(&project.source);
             let source = source.display();
-            notices.push(match self.cli_label {
-                Some(cli) => format!("⚠ {cli} ignored: project's minimumReleaseAge ({duration} from {source}) takes precedence").yellow().to_string(),
-                None => format!("ℹ Using project's minimumReleaseAge ({duration} from {source})")
-                    .cyan()
-                    .to_string(),
-            });
+            let effective = self.policy.min_age.unwrap_or_default().as_secs();
+            notices.push(format!("ℹ Project minimumReleaseAge: {duration} from {source}. Effective age: {effective}s from {}", self.source).cyan().to_string());
         }
         if self.suppressed_exemptions {
             notices.push(
@@ -127,6 +124,44 @@ impl ResolvedAge {
         }
         notices
     }
+}
+
+/// 不正値を「設定なし」と区別する。特定の言語を選んだ場合もプロジェクト全体に効く。
+pub(super) fn validate_scope(dir: &Path) -> Result<(), String> {
+    PnpmSettings::checked_minimum_release_age_with_source(dir)?;
+    for file in
+        std::iter::once("bunfig.toml").chain(crate::manifest::MISE_CONFIG_FILENAMES.iter().copied())
+    {
+        let path = dir.join(file);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                continue;
+            }
+            Err(error) => return Err(format!("cannot read {file}: {error}")),
+        };
+        let doc: toml::Value =
+            toml::from_str(&text).map_err(|_| format!("invalid TOML in {file}"))?;
+        let (section, key) = if file == "bunfig.toml" {
+            ("install", "minimumReleaseAge")
+        } else {
+            ("settings", "minimum_release_age")
+        };
+        let Some(value) = doc.get(section).and_then(|v| v.get(key)) else {
+            continue;
+        };
+        let age = if file == "bunfig.toml" {
+            BunSettings::parse(&text).minimum_release_age
+        } else if value.as_bool() == Some(false) {
+            continue;
+        } else {
+            MiseSettings::parse(&text).minimum_release_age
+        };
+        if age.is_none() {
+            return Err(format!("invalid {key} in {file}"));
+        }
+    }
+    Ok(())
 }
 
 fn project_ages(dir: &Path, ignored_mise_global: Option<&Path>) -> Vec<ProjectAge> {
@@ -339,6 +374,55 @@ mod tests {
                 .policy
                 .min_age,
             Some(Duration::from_secs(40 * 86400))
+        );
+    }
+
+    #[test]
+    fn invalid_project_ages_are_distinct_from_missing_settings() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(validate_scope(root.path()).is_ok());
+        for (file, text) in [
+            (".npmrc", "minimum-release-age=30 days"),
+            ("bunfig.toml", "install.minimumReleaseAge = '30 dayz'"),
+            ("mise.toml", "settings.minimum_release_age = '30 dayz'"),
+        ] {
+            let path = root.path().join(file);
+            std::fs::write(&path, text).unwrap();
+            assert!(validate_scope(root.path()).unwrap_err().contains(file));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn zero_project_age_cannot_disable_user_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bunfig.toml"),
+            "[install]\nminimumReleaseAge = 0\n",
+        )
+        .unwrap();
+        for (flags, days, source) in [
+            (vec!["depup"], 7, "default"),
+            (vec!["depup", "--age", "2w"], 14, "--age"),
+            (vec!["depup", "--no-age"], 0, "bunfig.toml"),
+        ] {
+            let mut args = CliArgs::parse_from(flags);
+            args.path = dir.path().into();
+            let result = resolve(&args, None, dir.path(), Utc::now());
+            assert_eq!(
+                result.policy.min_age,
+                Some(Duration::from_secs(days * 86400))
+            );
+            assert!(result.source.ends_with(source));
+        }
+        let config = toml::from_str("age='3w'").unwrap();
+        let mut args = CliArgs::parse_from(["depup"]);
+        args.path = dir.path().into();
+        let resolved = resolve(&args, Some(&config), dir.path(), Utc::now());
+        assert_eq!(resolved.source, "global");
+        assert_eq!(
+            resolved.policy.min_age,
+            Some(Duration::from_secs(21 * 86400))
         );
     }
 

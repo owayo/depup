@@ -18,6 +18,7 @@ depup [OPTIONS] [PATH]
 | `--dry-run` | `-n` | Show what would be updated without making changes |
 | `--verbose` | | Enable verbose output |
 | `--quiet` | `-q` | Minimal output |
+| `--audit-lock` | | Check installed versions in Cargo, npm and pnpm lockfiles against OSV without updating files. |
 | `--node` | | Update only Node.js dependencies |
 | `--python` | | Update only Python dependencies |
 | `--python-group <PATH>` | | Select Python and limit its updates to [one dependency group or section](ecosystems.md#python), e.g. `dependency-groups.dev`. |
@@ -230,3 +231,13 @@ These lookup problems leave the exit code unchanged:
 There is no dedicated code for "updates available"; use `--json` to inspect the result in CI.
 
 Errors are listed in the `Errors:` section of the text output and in the `errors` array of the JSON output. With `--diff`, or with `--quiet` in text output, the list is not printed unless `--verbose` is also given (it then goes to stderr), so check the exit code to detect failures.
+
+## Lockfile audit
+
+`depup --audit-lock [PATH] --json` checks each distinct public package and version in Cargo.lock (crates.io), npm lock formats 2 and 3, and pnpm locks (public npm). Without a supported lock it checks the declared baseline of each direct dependency with a complete SemVer version. A range baseline may differ from the installed version.
+
+The JSON report gives the number of successful queries in `checked`, advisories in `findings`, and incomplete checks in `errors`. An advisory ID or alias starting with `MAL-` sets `malware: true`. Malware or an audit error results in exit code 2. Other findings return 0. Run the audit separately from updates and `--install`.
+
+Regular update JSON also reports the declaration name in `manifest_name`, release date in `released_at`, OSV verification in `osv_checked`, and excluded versions in `osv_skipped`. The `diagnostics` array distinguishes warnings from errors.
+
+For Cargo findings, `via` lists direct dependencies identified in the lock graph. The `reported_fixes` field lists newer fixed versions recorded in each advisory. Check compatibility with your constraints before upgrading.

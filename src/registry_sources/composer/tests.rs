@@ -17,6 +17,7 @@ fn non_public(origin: &str) -> Verdict {
 fn without_repositories_or_with_packagist_itself_everything_is_public() {
     for composer in [
         r#"{"require":{"monolog/monolog":"^3.0"}}"#,
+        "\u{feff}{}",
         r#"{"repositories":[]}"#,
         r#"{"repositories":[{"type":"composer","url":"https://repo.packagist.org"}]}"#,
     ] {
@@ -24,6 +25,20 @@ fn without_repositories_or_with_packagist_itself_everything_is_public() {
             verdicts(composer, &["monolog/monolog"]),
             [Verdict::Public],
             "{composer}"
+        );
+    }
+}
+
+#[test]
+fn composer_bom_preserves_source_checks() {
+    let composer = r#"{
+        "require": {"monolog/monolog": "^2.0", "acme/ui": "^1.0"},
+        "repositories": [{"type":"composer","url":"https://satis.example.com","only":["acme/*"]}]
+    }"#;
+    for bom in ["", "\u{feff}"] {
+        assert_eq!(
+            verdicts(&format!("{bom}{composer}"), &["monolog/monolog", "acme/ui"]),
+            [Verdict::Public, non_public("repositories[0] (composer)")]
         );
     }
 }
@@ -107,16 +122,16 @@ fn package_repositories_exclude_the_named_packages() {
 #[test]
 fn path_repositories_exclude_the_local_package_names() {
     let temp = tempfile::tempdir().unwrap();
-    for (directory, name) in [
-        ("packages/ui", "acme/ui"),
-        ("packages/forms", "acme/forms"),
-        ("lib/core", "acme/core"),
+    for (directory, name, bom) in [
+        ("packages/ui", "acme/ui", "\u{feff}"),
+        ("packages/forms", "acme/forms", ""),
+        ("lib/core", "acme/core", ""),
     ] {
         let directory = temp.path().join(directory);
         fs::create_dir_all(&directory).unwrap();
         fs::write(
             directory.join("composer.json"),
-            format!(r#"{{"name":"{name}","provide":{{"{name}-implementation":"1.0"}}}}"#),
+            format!(r#"{bom}{{"name":"{name}","provide":{{"{name}-implementation":"1.0"}}}}"#),
         )
         .unwrap();
     }
@@ -155,6 +170,7 @@ fn malformed_repositories_cannot_be_verified() {
         r#"{"repositories":"https://satis.example.com"}"#,
         r#"{"repositories":["https://satis.example.com"]}"#,
         "{",
+        "\u{feff}{",
     ] {
         assert!(
             matches!(

@@ -61,26 +61,15 @@ depup --no-age
 
 The age filter applies to the versions depup writes into manifests; for transitive dependencies during `--install`, see [Transitive Dependencies and the Age Filter](#transitive-dependencies-and-the-age-filter). For [Cargo Git dependencies](ecosystems.md#rust), depup checks commit dates even for pinned hashes.
 
-Swift packages come from the GitHub Tags API, whose tag list carries no dates. With an active age filter, depup looks up publication dates only for the candidates it would select, newest first, and stops at the first one old enough. A tag's date is the `published_at` of its GitHub Release; a tag without a Release uses the creation time of an annotated tag (`tagger.date`), which approximates when the tag was made. A lightweight tag has no date: the commit it points to can be older than the tag. A version whose tags SwiftPM ranks equally (such as `1.2.0` and `V1.2.0`) has no date either, because it is not known which tag SwiftPM uses. Each dependency gets at most 5 lookups, not counting dates already found earlier in the run (an unauthenticated GitHub API client may send only 60 requests per hour; set `GITHUB_TOKEN` or `GH_TOKEN` to raise the limit). If the lookups run out before a version passes, the dependency is skipped with `release date lookup limit reached; <version> and older not checked`, naming the newest version left unchecked, rather than updated to an older one. When no version within `--max-change` passes, depup also checks the versions beyond it, nearest first, so that an old enough one is reported as `max-change=<LEVEL>` as for other ecosystems. A failed lookup, such as a rate-limit response, is reported as `fetch failed`, not as an unknown date. Without an age filter, or for an owner exempted in `[age_exempt]`, depup does not look up dates.
+Swift packages come from the GitHub Tags API, whose tag list carries no dates. With an active age filter, depup looks up publication dates in candidate order (stable versions first, newest first within each group) and stops at the first one old enough. A tag's date is the `published_at` of its GitHub Release; a tag without a Release uses the creation time of an annotated tag (`tagger.date`), which approximates when the tag was made. A lightweight tag has no date: the commit it points to can be older than the tag. A version whose tags SwiftPM ranks equally (such as `1.2.0` and `V1.2.0`) has no date either, because it is not known which tag SwiftPM uses. Each dependency gets at most 5 lookups, not counting dates already found earlier in the run (an unauthenticated GitHub API client may send only 60 requests per hour; set `GITHUB_TOKEN` or `GH_TOKEN` to raise the limit). If the lookups run out before a version passes, the dependency is skipped with `release date lookup limit reached; <version> and older not checked`, naming the first candidate left unchecked. When no version within `--max-change` passes, depup also checks the versions beyond it, nearest first, so that an old enough one is reported as `max-change=<LEVEL>` as for other ecosystems. A failed lookup, such as a rate-limit response, is reported as `fetch failed`, not as an unknown date. Without an age filter, or for an owner exempted in `[age_exempt]`, depup does not look up dates.
 
 An unavailable release date is never treated as an old date. With an active age filter, depup excludes undated versions from registries that normally provide dates and reports `release date unavailable for <version>` when this prevents an update. Without an age filter, the version remains eligible. Swift tags whose dates cannot be found are treated the same way. Backends that provide no dates at all, including some mise tools, remain eligible with age enabled; their update lines say `release date unknown`, so their age cannot be verified.
 
 #### Resolution Priority
 
-A minimum release age declared in the project (pnpm's or Bun's `minimumReleaseAge`, or mise's `minimum_release_age`) is treated as the **project policy** and takes precedence over the CLI `--age` and the global configuration file. The age for each manifest is resolved in this order (highest first):
+The user cooldown comes from `--age`, then the global `age`, then the built-in default of `1w`. Each manifest uses **the longer of the user and project cooldowns**. With `--age 2w`, a project setting of zero still requires 14 days, while a setting of 30 days requires 30 days.
 
-1. Project policy from pnpm, Bun, or mise settings (see below for the files read and how multiple values are combined)
-2. CLI `--age <DURATION>` or `--no-age` (the two cannot be combined; `--no-age` only takes effect when no project policy is set)
-3. `age` in `~/.config/depup/config.toml` (see [Global Configuration File](configuration.md#global-configuration-file))
-4. Built-in default `1w`
-
-When a project policy overrides the CLI value, depup prints a yellow warning so the active source is visible:
-
-```text
-⚠ --age ignored: project's minimumReleaseAge (14 days from pnpm-workspace.yaml) takes precedence
-```
-
-`--age` and `--no-age` cannot override a project policy. To use a different age, change or remove the setting in the project file.
+`--no-age` removes only the user cooldown. Project and package manager limits still apply. Each manifest in JSON reports the effective `age_seconds` (`null` when disabled) and `age_source`.
 
 When depup would otherwise report `latest` and the current version's confirmed publication date is newer than the effective age cutoff, it reports `newer than --age`. This also applies to the default, global configuration, and project minimum release age. A verified publisher exemption suppresses this age reason. The manifest is kept as it is; this report does not downgrade the current version.
 
@@ -88,10 +77,10 @@ An applicable `max-change` or `release date unavailable` reason is preserved. If
 
 #### Supported `minimumReleaseAge` Sources
 
-**pnpm** (checked in this order; the first value found wins):
+**pnpm** uses the longest duration declared in these files. Only top-level YAML keys count.
 - `.npmrc` (`minimum-release-age=10d`)
 - `pnpm-workspace.yaml` (`minimumReleaseAge: 14400` in minutes)
-- `package.json` (`pnpm.minimumReleaseAge` or `pnpm.settings.minimumReleaseAge`)
+- `package.json` (`pnpm.minimumReleaseAge` or `pnpm.settings.minimumReleaseAge`). This is a depup extension. A value here can extend the waiting period even when pnpm ignores it.
 
 `.npmrc` is read with the same ini rules as npm and pnpm: text after an unquoted `;` or `#` is a comment, a later line for the same key wins, and keys under a `[section]` header are not top-level settings. A value that cannot be read or interpreted stops every manifest that inherits it, whatever its language, before an update is chosen (the run ends with exit code 2); it does not fall back to a lower-priority file or a weaker age.
 
@@ -168,9 +157,9 @@ depup --no-osv
 - Cargo git dependencies are not checked either.
 - depup retries failed sends, HTTP 429 and 5xx responses up to three times. If the first lookup fails, depup keeps the original candidate without the `✓ OSV` mark. If a lookup fails after a candidate has been excluded, depup uses a previously checked risk-reduction candidate if available, or skips the update. The failure appears in `Warnings:` (the `errors` array in JSON) and does not change the exit code.
 
-If OSV removes every eligible update, the skip reason is `no eligible update without known vulnerabilities`, rather than `latest`. The normal text report lists the rejected versions and checks the manifest's baseline version for advisory IDs. This baseline is the version used to compare the manifest constraint; it is not a claim about the version installed in a lockfile. If the baseline cannot be matched to a published version, or its OSV lookup fails, the report says it is unconfirmed.
+If OSV removes every eligible update, the skip reason is `no eligible update without known vulnerabilities`, rather than `latest`. After an exclusion, depup batches up to 100 further candidates and reuses advisory details with matching IDs and modification times. Normal output shows the count and newest excluded version plus the baseline advisory count. Use `--verbose` or JSON for the full list. This baseline is the version used to compare the manifest constraint; it is not a claim about the version installed in a lockfile. If the baseline cannot be matched to a published version, or its OSV lookup fails, the report says it is unconfirmed.
 
-In this case depup also checks up to five newer versions excluded only by `--age`, newest first. If one has no known vulnerabilities, the report shows that version and the exact UTC time when it satisfies the effective age policy. Range bounds, prerelease rules, rejected versions, and `--max-change` still apply. The waiting version is not installed early. Failed or incomplete lookups are reported without calling an unchecked version safe. JSON includes these skips even without `--verbose`, using reason `known_vulnerabilities` and an `osv` object (`skipped_versions`, `current_version`, `current_vulnerable`, `current_advisories`, optional lookup errors, and optional `safe_after_age` with `version` and `eligible_at`).
+In this case depup also checks up to five newer versions excluded only by `--age`, in the same order it uses for updates. If one has no known vulnerabilities, the report shows that version and the exact UTC time when it satisfies the effective age policy. Range bounds, prerelease rules, rejected versions, and `--max-change` still apply. The waiting version is not installed early. Failed or incomplete lookups are reported without calling an unchecked version safe. JSON includes these skips even without `--verbose`, using reason `known_vulnerabilities` and an `osv` object (`skipped_versions`, `current_version`, `current_vulnerable`, `current_advisories`, optional lookup errors, and optional `safe_after_age` with `version` and `eligible_at`).
 
 After ordinary `--install` or `--install --refresh-lock`, Cargo and supported npm/pnpm locks are checked again after age verification. Each changed public-registry package is compared across all its coexisting versions before and after the run, so one fix cannot pay for multiple added versions and an issue remaining in another version is not a fix. A rejected or unconfirmed final result restores the affected install unit and exits with code 2. Unchanged packages are not certified.
 
@@ -227,7 +216,7 @@ depup --max-change minor
 depup --max-change major
 ```
 
-When every newer candidate exceeds the cap, the dependency is skipped with reason `max-change=<LEVEL>`; if some newer candidates are within the cap, depup updates to the newest of them. A specification that needs no rewrite for the newest version within the cap, such as `4.x`, RubyGems' `~> 7.1`, or mise's `node = "22"`, is still reported as `max-change=<LEVEL>` when a newer version exceeds the cap. Cargo git dependencies that track a tag work differently: if the newest stable tag exceeds the cap, the dependency is skipped with `max-change=<LEVEL>`.
+When every newer candidate exceeds the cap, the dependency is skipped with reason `max-change=<LEVEL>`. If several newer candidates are within the cap, depup prefers the newest stable version. A specification that needs no rewrite for the newest version within the cap, such as `4.x`, RubyGems' `~> 7.1`, or mise's `node = "22"`, is still reported as `max-change=<LEVEL>` when a newer version exceeds the cap. Cargo git dependencies that track a tag work differently: if the newest stable tag exceeds the cap, the dependency is skipped with `max-change=<LEVEL>`.
 
 **Priority order (highest first):**
 1. CLI `--max-change <LEVEL>`
@@ -389,7 +378,7 @@ Version candidates are compared with ecosystem-specific rules:
 
 Numeric components are compared without a fixed integer-size limit, so very large numbers do not overflow.
 
-Prereleases (alpha, beta, rc, canary, dev, and similar) are removed from the candidates while the current version is stable. If the current version is already a prerelease, prerelease candidates are kept so it can move on to the next prerelease or to the stable release. There is no option to offer prereleases to a stable dependency. Versions whose suffix marks them as deprecated are treated the same way, so `serde_yaml 0.9.33` is not moved to `0.9.34-deprecated`.
+Prereleases (alpha, beta, rc, canary, dev, and similar) are removed from the candidates while the current version is stable. If the current version is a prerelease, depup prefers the newest stable version that is newer than the current version and passes all filters. For example, `7.1.0-beta` moves to `7.1.2` even when `7.2.0-dev.1` is available. If no stable version qualifies, depup can still select a newer prerelease. There is no option to offer prereleases to a stable dependency. Versions whose suffix marks them as deprecated are treated the same way, so `serde_yaml 0.9.33` is not moved to `0.9.34-deprecated`.
 
 ### Writing Rules
 
@@ -491,12 +480,12 @@ The package manager is detected from files in the directory where the install ru
 | Node.js | `pnpm-lock.yaml` | `pnpm install --no-frozen-lockfile` |
 | | `yarn.lock` | `yarn install` (with `YARN_ENABLE_IMMUTABLE_INSTALLS=false`) |
 | | `bun.lock` / `bun.lockb` | `bun install` |
-| | `npm-shrinkwrap.json` / `package-lock.json` | `npm install` |
+| | `npm-shrinkwrap.json` / `package-lock.json` | `npm install` ¹ |
 | | No lockfile: `package.json` `packageManager` (`npm@…`, `pnpm@…`, `yarn@…`, or `bun@…`) | The declared manager's command above |
 | | No lockfile or recognized `packageManager`: `pnpm-workspace.yaml` | `pnpm install --no-frozen-lockfile` |
 | | Otherwise, `package.json` with `.yarnrc.yml` | `yarn install` (with `YARN_ENABLE_IMMUTABLE_INSTALLS=false`) |
 | | Otherwise, `package.json` with `bunfig.toml` | `bun install` |
-| | Otherwise, `package.json` alone | `npm install` |
+| | Otherwise, `package.json` alone | `npm install` ¹ |
 | Python | `uv.lock` | `uv sync` |
 | | `poetry.lock` | `poetry lock`, then `poetry install` (below) |
 | | `requirements.lock` / `requirements-dev.lock` | `rye sync` |
@@ -511,6 +500,10 @@ The package manager is detected from files in the directory where the install ru
 | NuGet | [NuGet](ecosystems.md#nuget) | Manifest updates only, no restore |
 | Swift | `Package.swift` | `swift package resolve` |
 | mise | any of the [mise config files](ecosystems.md#files) | `mise install` |
+
+¹ For npm with age or OSV checks, depup first runs `npm install --package-lock-only --ignore-scripts`. After verification, `npm ci` replaces the existing node_modules for units that passed the rollback checks.
+
+Scoped updates in Cargo 1.100+ receive the remaining cooldown rounded up to seconds. Yarn 4.10+ receives minutes rounded up. npm and pip receive a cutoff through `npm_config_before` and `PIP_UPLOADED_PRIOR_TO` respectively. Older versions may ignore these settings. depup omits the extra limit when it cannot represent exemptions or a full Cargo refresh could downgrade existing versions. Existing lock checks still run.
 
 Node lockfiles take precedence over `packageManager` and configuration files, even when they disagree. Without a lockfile, the hints above apply to ordinary installs, `--only`, and `--refresh-lock` alike. Unsupported or malformed `packageManager` fields fall through to the configuration files. Tools listed in `mise.toml` do not select the Node package manager. `--verbose` reports the file or field used for the selection before install starts, for example `pnpm (detected from pnpm-workspace.yaml)`.
 

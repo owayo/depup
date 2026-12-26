@@ -51,7 +51,7 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 /// 1 回の /v1/querybatch で送る照会の上限。API の文書に上限は無いが、件数が多いほど
 /// 応答が遅れるので、大きな待ち行列は分けて、空いた枠で並列に送る
 /// (`benchmarks/osv-querybatch/`)。
-const MAX_BATCH_QUERIES: usize = 100;
+pub(crate) const MAX_BATCH_QUERIES: usize = 100;
 
 /// 1 つの照会で読む /v1/query のページの上限。OSV は記録が 1,000 件を超えるか、照会が
 /// 20 秒を超えると続きのページを返す。トークンを返し続ける応答で止まらなくならないよう、
@@ -76,6 +76,7 @@ pub struct OsvChecker {
     /// API の起点 (テストでは手元のサーバへ向ける)
     api_url: Arc<str>,
     cache: Arc<tokio::sync::Mutex<AdvisoryCache>>,
+    records: Arc<tokio::sync::Mutex<RecordCache>>,
     requests: Arc<RequestQueue>,
     #[cfg(test)]
     mock_versions: Option<Arc<MockAdvisories>>,
@@ -173,11 +174,39 @@ struct OsvBatchResponse {
     results: Vec<OsvBatchResult>,
 }
 
-/// querybatch の照会 1 件の結果。記録は ID と更新日時だけなので、中身は読まない
+/// 一括照会だけで安全と判断せず、同じ ID と更新時刻の詳細がそろった版だけを再利用する。
+#[derive(Debug, Default)]
+struct RecordCache {
+    batches: HashMap<LookupKey, Vec<RecordId>>,
+    details: HashMap<RecordId, Arc<OsvVuln>>,
+}
+
+#[derive(Debug, Deserialize, Hash, PartialEq, Eq)]
+struct RecordId {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    modified: String,
+}
+
+impl RecordCache {
+    fn resolve(&self, key: &LookupKey) -> Option<Vec<Advisory>> {
+        let mut records = Vec::new();
+        for id in self.batches.get(key)? {
+            let record = self.details.get(id)?;
+            if record.withdrawn.is_none() && !record.informational(&key.0, &key.1) {
+                records.push(record.as_ref().clone().into_advisory(&key.0, &key.1));
+            }
+        }
+        Some(records)
+    }
+}
+
+/// querybatch の照会 1 件の結果。続きがある版は個別照会で全ページを読む。
 #[derive(Debug, Deserialize)]
 struct OsvBatchResult {
     #[serde(default)]
-    vulns: Vec<serde::de::IgnoredAny>,
+    vulns: Vec<RecordId>,
     #[serde(default)]
     next_page_token: Option<String>,
 }
@@ -189,8 +218,10 @@ impl OsvBatchResult {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct OsvVuln {
+    #[serde(default)]
+    modified: String,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -340,6 +371,7 @@ impl OsvChecker {
             client: HttpClient::from_client(client),
             api_url: OSV_API_URL.into(),
             cache: Arc::new(tokio::sync::Mutex::new(AdvisoryCache::new())),
+            records: Arc::default(),
             requests: Arc::new(RequestQueue::new(MAX_CONCURRENT_REQUESTS)),
             #[cfg(test)]
             mock_versions: None,
@@ -532,11 +564,12 @@ impl OsvChecker {
             let _ = lookup.reply.send(Reply::Done(result));
             return;
         }
-        let replies: Vec<_> = match self.query_batch(&batch).await {
-            Ok(clear) => clear
+        let keys: Vec<_> = batch.iter().map(|lookup| lookup.key.clone()).collect();
+        let replies: Vec<_> = match self.query_batch(&keys).await {
+            Ok(results) => results
                 .into_iter()
-                .map(|clear| {
-                    if clear {
+                .map(|result| {
+                    if result.is_clear() {
                         Reply::Done(Ok(Vec::new()))
                     } else {
                         Reply::Query
@@ -567,13 +600,76 @@ impl OsvChecker {
             .map_err(|e| format!("OSV request failed: {e}"))
     }
 
-    /// 照会をまとめて /v1/querybatch に送り、照会ごとに記録が無いと確定したかを返す。
-    async fn query_batch(&self, batch: &[WaitingLookup]) -> Result<Vec<bool>, BatchError> {
+    /// 勧告に明記された修正版だけを表示用に返す。別のパッケージや Git の範囲は含めない。
+    pub(crate) async fn reported_fixes(
+        &self,
+        ecosystem: &str,
+        name: &str,
+        version: &str,
+        advisories: &[Advisory],
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut fixes = std::collections::BTreeMap::new();
+        let Ok(current) = semver::Version::parse(version) else {
+            return fixes;
+        };
+        let cache = self.records.lock().await;
+        for (key, record) in &cache.details {
+            if !advisories.iter().any(|a| a.id == key.id) || record.withdrawn.is_some() {
+                continue;
+            }
+            let versions = record
+                .affected
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| OsvVuln::is_package(a, ecosystem, name))
+                .flat_map(|a| a["ranges"].as_array().into_iter().flatten())
+                .filter(|range| matches!(range["type"].as_str(), Some("SEMVER" | "ECOSYSTEM")))
+                .flat_map(|range| range["events"].as_array().into_iter().flatten())
+                .filter_map(|event| event["fixed"].as_str())
+                .filter_map(|s| semver::Version::parse(s).ok())
+                .filter(|v| v.cmp_precedence(&current).is_gt())
+                .collect::<std::collections::BTreeSet<_>>();
+            if !versions.is_empty() {
+                fixes.insert(
+                    key.id.clone(),
+                    versions.into_iter().map(|v| v.to_string()).collect(),
+                );
+            }
+        }
+        fixes
+    }
+
+    /// 最初の候補を除外した後だけ、次の候補群をまとめて確認する。
+    /// 一括照会が使えない場合は通常の個別照会で判定する。
+    pub(crate) async fn prepare_fallbacks(&self, ecosystem: &str, name: &str, versions: &[String]) {
+        #[cfg(test)]
+        if self.mock_versions.is_some() {
+            return;
+        }
+        let keys: Vec<_> = versions
+            .iter()
+            .take(MAX_BATCH_QUERIES)
+            .map(|v| (ecosystem.to_owned(), name.to_owned(), v.clone()))
+            .collect();
+        if keys.len() < 2 {
+            return;
+        }
+        let _slot = self.requests.slots.acquire().await;
+        let Ok(results) = self.query_batch(&keys).await else {
+            return;
+        };
+        let mut records = self.records.lock().await;
+        for (key, result) in keys.into_iter().zip(results) {
+            if result.next_page_token.as_deref().is_none_or(str::is_empty) {
+                records.batches.insert(key, result.vulns);
+            }
+        }
+    }
+
+    async fn query_batch(&self, batch: &[LookupKey]) -> Result<Vec<OsvBatchResult>, BatchError> {
         let body = OsvBatchQuery {
-            queries: batch
-                .iter()
-                .map(|lookup| OsvQuery::new(&lookup.key))
-                .collect(),
+            queries: batch.iter().map(OsvQuery::new).collect(),
         };
         let response = self
             .post("querybatch", &body)
@@ -601,11 +697,7 @@ impl OsvChecker {
         if parsed.results.len() != batch.len() {
             return Err(BatchError::Rejected);
         }
-        Ok(parsed
-            .results
-            .iter()
-            .map(OsvBatchResult::is_clear)
-            .collect())
+        Ok(parsed.results)
     }
 
     /// OSV.dev に `name @ version` を問い合わせ、判定に使う脆弱性の一覧を返す。
@@ -620,6 +712,13 @@ impl OsvChecker {
         name: &str,
         version: &str,
     ) -> Result<Vec<Advisory>, String> {
+        if let Some(result) = self.records.lock().await.resolve(&(
+            ecosystem.to_owned(),
+            name.to_owned(),
+            version.to_owned(),
+        )) {
+            return Ok(result);
+        }
         let mut advisories = Vec::new();
         let mut seen_tokens = HashSet::new();
         let mut page_token = None;
@@ -628,6 +727,21 @@ impl OsvChecker {
                 .query_page(ecosystem, name, version, page_token.as_deref())
                 .await?;
             let next = page.next_page_token.take();
+            {
+                let mut records = self.records.lock().await;
+                for record in &page.vulns {
+                    if !record.id.is_empty() && !record.modified.is_empty() {
+                        let key = RecordId {
+                            id: record.id.clone(),
+                            modified: record.modified.clone(),
+                        };
+                        records
+                            .details
+                            .entry(key)
+                            .or_insert_with(|| Arc::new(record.clone()));
+                    }
+                }
+            }
             advisories.extend(page.into_advisories(ecosystem, name));
             let Some(token) = next.filter(|token| !token.is_empty()) else {
                 return Ok(advisories);
@@ -1368,6 +1482,32 @@ mod tests {
     }
 
     /// 待ち行列が上限より長ければ、上限の件数ずつ querybatch で送り、残りは次の枠で送る。
+    #[tokio::test]
+    async fn fallbacks_reuse_only_matching_revisions_and_complete_pages() {
+        let (url, log) = serve_osv(|path, _| {
+            match path {
+            "/v1/querybatch" => ("200 OK", r#"{"results":[{"vulns":[{"id":"A","modified":"1"},{"id":"B","modified":"2"}]}, {}, {"vulns":[{"id":"A","modified":"2"}]}, {"next_page_token":"more"}]}"#.into()),
+            _ => ("200 OK",r#"{"vulns":[{"id":"A","modified":"1"},{"id":"B","modified":"2","withdrawn":"yesterday"}]}"#.into()),
+        }
+        });
+        let checker = OsvChecker::with_api(&url, 1);
+        assert_eq!(ids(checker.advisories("PyPI", "demo", "5").await), ["A"]);
+        checker
+            .prepare_fallbacks(
+                "PyPI",
+                "demo",
+                &["4".into(), "3".into(), "2".into(), "1".into()],
+            )
+            .await;
+        assert_eq!(ids(checker.advisories("PyPI", "demo", "4").await), ["A"]);
+        assert!(ids(checker.advisories("PyPI", "demo", "3").await).is_empty());
+        assert_eq!(log.lock().unwrap().len(), 2);
+        for v in ["2", "1"] {
+            assert_eq!(ids(checker.advisories("PyPI", "demo", v).await), ["A"]);
+        }
+        assert_eq!(log.lock().unwrap().len(), 4);
+    }
+
     #[tokio::test]
     async fn a_long_queue_is_sent_in_querybatches_of_at_most_the_limit() {
         let (url, log) = serve_osv(|path, body| match path {

@@ -23,6 +23,8 @@ pub(super) const NOT_COMPOSITE: &str = "runs.using is not composite";
 #[derive(Debug)]
 pub(super) struct Scan<'a> {
     pub sites: Vec<Reference<'a>>,
+    /// 外部の composite action では数値のタグ以外も警告対象にする。
+    pub nested: Vec<(usize, String)>,
     /// 参照を書き換えない理由。`runs.steps` があるのに `runs.using` が composite でない
     /// アクション定義は GitHub が実行しないので、黙って固定せずに理由を報告する。
     pub skip: Option<&'static str>,
@@ -32,6 +34,7 @@ pub(super) struct Scan<'a> {
 pub(super) enum Reference<'a> {
     Uses(Site<'a>),
     Image(ImageSite<'a>),
+    UnsupportedUses(usize),
 }
 
 #[derive(Debug)]
@@ -74,6 +77,8 @@ pub(super) struct Site<'a> {
     start: usize,
     // 参照の直後から、閉じ引用符と既存の版コメントの "# " まで。
     separator: &'a str,
+    // フロー形式で後続のキーがある場合は版コメントを挿入できない。
+    inline: bool,
 }
 
 impl<'a> Site<'a> {
@@ -98,14 +103,18 @@ impl<'a> Site<'a> {
         let repo = &action[..owner.len() + 1 + repo_name.len()];
         // 行末の閉じ括弧だけならフロー形式も扱える。後続のフィールドをコメントにしない。
         let suffix = rest.trim_start_matches([' ', '\t', '}', ']']);
-        if !suffix.is_empty() && !suffix.starts_with('#') {
+        let inline = suffix.starts_with(',');
+        if !inline && !suffix.is_empty() && !suffix.starts_with('#') {
             return None;
         }
         let word = suffix
             .strip_prefix('#')
             .and_then(|s| s.split_whitespace().next());
-        let annotation =
-            word.filter(|v| version(v).is_some() && (is_sha(reference) || *v == reference));
+        let annotation = word.filter(|v| {
+            (v.starts_with(['v', 'V']) || v.contains('.'))
+                && version(v).is_some()
+                && (is_sha(reference) || *v == reference)
+        });
         let separator_end = if let Some(v) = annotation {
             line.len() - suffix.len() + suffix.find(v)?
         } else {
@@ -119,10 +128,21 @@ impl<'a> Site<'a> {
             annotation,
             start: offset + end - reference.len(),
             separator: line.get(end..separator_end)?,
+            inline,
         })
     }
 
+    pub fn is_inline(&self) -> bool {
+        self.inline
+    }
+
     pub fn edit(&self, sha: &str, tag: &str) -> (Range<usize>, String) {
+        if self.inline {
+            return (
+                self.start..self.start + self.reference.len(),
+                sha.to_owned(),
+            );
+        }
         let end = self.start
             + self.reference.len()
             + self.separator.len()
@@ -193,6 +213,7 @@ pub(super) fn scan(source: &str, kind: Kind) -> Result<Scan<'_>, ScanError> {
     let mut found = Vec::new();
     // `using` と `steps` はどちらが先でもよいので、走査を終えてから判定する。
     let mut composite = false;
+    let mut nested = Vec::new();
     for item in Parser::new_from_str(yaml) {
         let (event, span) = item?;
         match event {
@@ -227,14 +248,28 @@ pub(super) fn scan(source: &str, kind: Kind) -> Result<Scan<'_>, ScanError> {
             } else {
                 Other
             })),
-            Event::Scalar(value, style, 0, None) if matches!(pos, Uses) => {
-                if let Some(&(start, line)) = lines.get(span.start.line() - 1)
+            Event::Scalar(value, style, anchor, tag) if matches!(pos, Uses) => {
+                if kind == Kind::Action {
+                    nested.push((span.start.line(), value.to_string()));
+                }
+                if anchor == 0
+                    && tag.is_none()
+                    && let Some(&(start, line)) = lines.get(span.start.line() - 1)
                     && let Some(site) = Site::parse(line, start, span.start, &value, style)
                 {
                     found.push(Reference::Uses(site));
+                } else if let Some((action, reference)) = value.split_once('@')
+                    && action.contains('/')
+                    && action.split('/').all(is_valid_registry_id_segment)
+                    && (is_sha(reference) || version(reference).is_some())
+                {
+                    found.push(Reference::UnsupportedUses(span.start.line()));
                 }
             }
-            Event::Scalar(..) | Event::Alias(..) if matches!(pos, Container | Image) => {
+            Event::Alias(..) if matches!(pos, Uses) => {
+                found.push(Reference::UnsupportedUses(span.start.line()))
+            }
+            Event::Scalar(..) | Event::Alias(..) if matches!(pos, Container | Service | Image) => {
                 let mark = span.start;
                 let scalar = if let Event::Scalar(value, style, 0, None) = event
                     && let Some(&(offset, line)) = lines.get(mark.line() - 1)
@@ -262,5 +297,12 @@ pub(super) fn scan(source: &str, kind: Kind) -> Result<Scan<'_>, ScanError> {
         }
     }
     let skip = (kind == Kind::Action && !composite && !found.is_empty()).then_some(NOT_COMPOSITE);
-    Ok(Scan { sites: found, skip })
+    if !composite {
+        nested.clear();
+    }
+    Ok(Scan {
+        sites: found,
+        skip,
+        nested,
+    })
 }

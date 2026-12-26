@@ -2,6 +2,7 @@
 
 use super::RegistryAdapter;
 use crate::domain::Language;
+use crate::error::RegistryError;
 use crate::update::VersionInfo;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use tokio::sync::{Mutex, Semaphore};
 
 /// バージョン情報のキャッシュ (言語, パッケージ名) をキーとする。
 pub type VersionCache = Arc<Mutex<HashMap<(Language, String), Vec<VersionInfo>>>>;
-type VersionFetchLocks = Arc<Mutex<HashMap<(Language, String), Arc<Mutex<()>>>>>;
+type VersionFetchLocks = Arc<Mutex<HashMap<(Language, String), Arc<Mutex<Option<RegistryError>>>>>>;
 /// (言語, パッケージのキャッシュキー, 版) → 公開日 (公開日が無いと分かった版は `None`)
 type ReleaseDates = Mutex<HashMap<(Language, String, String), Option<DateTime<Utc>>>>;
 /// crate 名 (小文字) → sparse index に載った各版の依存。取得できなかったときは理由
@@ -66,15 +67,12 @@ impl VersionFetcher {
         &self,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
-    ) -> Result<Vec<VersionInfo>, String> {
+    ) -> Result<Vec<VersionInfo>, RegistryError> {
         // mise は現在ディレクトリと native age により一覧自体が変わる。
         // その一覧を別の age スコープへ再利用しない (mise 自身のリモートキャッシュは使える)。
         if adapter.language() == Language::Mise {
             let _permit = self.general_semaphore.acquire().await.unwrap();
-            return adapter
-                .fetch_versions(package)
-                .await
-                .map_err(|error| error.to_string());
+            return adapter.fetch_versions(package).await;
         }
         let cache_key = Self::cache_key(adapter, package);
 
@@ -89,13 +87,9 @@ impl VersionFetcher {
         // 同一キーの取得だけを直列化する。異なるパッケージの並列性は維持する。
         let fetch_lock = {
             let mut locks = self.fetch_locks.lock().await;
-            Arc::clone(
-                locks
-                    .entry(cache_key.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
+            Arc::clone(locks.entry(cache_key.clone()).or_default())
         };
-        let _fetch_guard = fetch_lock.lock().await;
+        let mut failure = fetch_lock.lock().await;
 
         // キー単位ロックの待機中に先行取得が完了している場合はキャッシュを返す。
         {
@@ -105,6 +99,10 @@ impl VersionFetcher {
             }
         }
 
+        // 再試行を使い切った結果もこの実行の同一スコープだけで共有する。
+        if let Some(error) = failure.as_ref() {
+            return Err(error.clone());
+        }
         // レジストリに応じて適切なセマフォを使用
         let semaphore = if adapter.language() == Language::Rust {
             &self.crates_io_semaphore
@@ -114,10 +112,9 @@ impl VersionFetcher {
 
         let _permit = semaphore.acquire().await.unwrap();
 
-        let result = adapter
-            .fetch_versions(package)
-            .await
-            .map_err(|e| e.to_string())?;
+        let result = adapter.fetch_versions(package).await.inspect_err(|error| {
+            *failure = Some(error.clone());
+        })?;
 
         // キャッシュに保存
         {
@@ -155,11 +152,7 @@ impl VersionFetcher {
         }
         let fetch_lock = {
             let mut locks = self.fetch_locks.lock().await;
-            Arc::clone(
-                locks
-                    .entry(package_key)
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
+            Arc::clone(locks.entry(package_key).or_default())
         };
         let _guard = fetch_lock.lock().await;
         if let Some(date) = self.release_dates.lock().await.get(&key) {
@@ -215,7 +208,7 @@ impl VersionFetcher {
             Arc::clone(
                 locks
                     .entry((Language::Rust, format!("\0index\0{key}")))
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+                    .or_default(),
             )
         };
         let _guard = fetch_lock.lock().await;

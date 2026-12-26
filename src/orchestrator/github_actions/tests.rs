@@ -655,6 +655,41 @@ fn job_and_service_ids_can_share_names_with_workflow_keys() {
 }
 
 #[test]
+fn flow_anchors_and_service_shorthand() {
+    let source = "jobs:\n  a:\n    services:\n      redis: redis:7\n    steps:\n      - {uses: 'o/r@v4', with: {a: 1}}\n      - uses: &ref o/r@v4\n      - uses: *ref\n";
+    let scan = sites::scan(source, Kind::Workflow).unwrap();
+    let [
+        Reference::Image(image),
+        Reference::Uses(site),
+        Reference::UnsupportedUses(_),
+        Reference::UnsupportedUses(_),
+    ] = scan.sites.as_slice()
+    else {
+        panic!("{scan:?}")
+    };
+    assert_eq!(image.scalar.unwrap().0, "redis:7");
+    let (range, edit) = site.edit(SHA, "v4.11.0");
+    let mut written = source.to_owned();
+    written.replace_range(range, &edit);
+    assert!(written.contains(&format!("'o/r@{SHA}', with: {{a: 1}}")));
+    sites::scan(&written, Kind::Workflow).unwrap();
+}
+
+#[test]
+fn numbered_notes_do_not_supply_a_version_or_lose_their_first_word() {
+    let source = format!("jobs:\n  a:\n    steps:\n      - uses: o/r@{OLD} # 3 attempts\n");
+    let scan = sites::scan(&source, Kind::Workflow).unwrap();
+    let Reference::Uses(site) = &scan.sites[0] else {
+        panic!()
+    };
+    assert!(site.annotation.is_none());
+    let (range, edit) = site.edit(SHA, "v4.11.0");
+    let mut written = source.clone();
+    written.replace_range(range, &edit);
+    assert!(written.ends_with("# v4.11.0 # 3 attempts\n"));
+}
+
+#[test]
 fn action_definitions_yield_only_composite_steps() {
     let source = r#"name: x
 inputs:

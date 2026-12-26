@@ -126,6 +126,68 @@ esac
 }
 
 #[test]
+fn untrusted_mise_warns_once_per_manifest() {
+    let project = MiseProject::new();
+    let manifest = project.project.join("mise.toml");
+    let original = "[tools]\nnode = '22.1.0'\npython = '3.14.7'\ngo = '1.22.0'\n";
+    fs::write(&manifest, original).unwrap();
+    support::write_script(
+        &project.bin.join("mise"),
+        r#"#!/bin/sh
+[ "$1" = "ls-remote" ] && [ -z "$MISE_YES" ] || { touch unexpected; exit 1; }
+echo "mise ERROR error parsing config file: $PWD/mise.toml" >&2
+echo "mise ERROR Config files in $PWD are not trusted. Trust them with mise trust" >&2
+exit 1
+"#,
+        0o700,
+    );
+    let output = project
+        .mise_command()
+        .args(["--no-age", "--include-pinned", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("mise trust").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("not trusted") && stderr.contains("mise.toml"),
+        "{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["manifests"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
+    assert!(report.get("errors").is_none(), "{report}");
+    assert_eq!(fs::read_to_string(manifest).unwrap(), original);
+    assert!(!project.project.join("unexpected").exists());
+}
+
+#[test]
+fn other_mise_failures_remain_errors() {
+    let project = MiseProject::new();
+    support::write_script(
+        &project.bin.join("mise"),
+        r#"#!/bin/sh
+echo "mise ERROR error parsing config file: $PWD/mise.toml" >&2
+echo "mise ERROR invalid directive" >&2
+exit 1
+"#,
+        0o700,
+    );
+    let output = project
+        .command()
+        .args(["--no-age", "--include-pinned"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = report["errors"][0].as_str().unwrap();
+    assert!(error.contains("error parsing config file"), "{report}");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("mise trust"));
+}
+
+#[test]
 fn mise_install_targets_a_member_from_the_parent_project() {
     let project = MiseProject::new();
     let member = project.project.join("sub");
