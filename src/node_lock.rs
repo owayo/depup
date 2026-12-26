@@ -898,7 +898,10 @@ fn collect_package(snapshot: &mut LockSnapshot, alias: &str, package: &Value) {
         .and_then(Value::as_str)
         .unwrap_or("<unknown>");
     let resolved = package.get("resolved").and_then(Value::as_str);
-    if resolved.is_some_and(is_non_registry_source) || is_non_registry_source(version) {
+    if resolved.is_some_and(is_non_registry_source)
+        || is_non_registry_source(version)
+        || resolved.is_some_and(is_github_commit_archive)
+    {
         if ![version, resolved.unwrap_or("")].iter().any(|source| {
             ["link:", "workspace:", "file:"]
                 .iter()
@@ -954,6 +957,24 @@ fn is_non_registry_source(source: &str) -> bool {
     ]
     .iter()
     .any(|prefix| source.starts_with(prefix))
+}
+
+/// pnpm は `github:` 依存を通常の版とコミット固定のアーカイブ URL で返す。
+/// URL の正規化で余分なパスなどを見落とさないよう、元の文字列を照合する。
+fn is_github_commit_archive(source: &str) -> bool {
+    let Some((owner, rest)) = source
+        .strip_prefix("https://codeload.github.com/")
+        .and_then(|path| path.split_once('/'))
+    else {
+        return false;
+    };
+    let Some((repo, commit)) = rest.split_once("/tar.gz/") else {
+        return false;
+    };
+    crate::update::age_policy::valid_github_login(owner)
+        && crate::registry::is_valid_registry_id_segment(repo)
+        && commit.len() == 40
+        && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 名前は alias/from ではなく、公開 npm の tarball URL と完全版の一致から決める。

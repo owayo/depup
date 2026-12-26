@@ -79,6 +79,67 @@ fn refresh_snapshot_preserves_external_sources_without_treating_local_links_as_r
     );
 }
 
+const GITHUB_ARCHIVE: &str = "https://codeload.github.com/jonschlinkert/is-number/tar.gz/0123456789abcdef0123456789abcdef01234567";
+
+#[tokio::test]
+async fn pnpm_github_archive_is_protected_while_public_releases_are_checked() {
+    let mut graph = json!([{"dependencies": {
+        "ms": package("ms", "2.1.3"),
+        "is-number": {
+            "version": "7.0.0", "resolved": GITHUB_ARCHIVE,
+            "dependencies": {"child": package("child", "1.0.0")}
+        }
+    }}]);
+    let snapshot = parse_pnpm_snapshot(&graph).unwrap();
+    assert_eq!(snapshot.protected.len(), 1);
+    graph[0]["dependencies"]["is-number"]["resolved"] =
+        json!(GITHUB_ARCHIVE.replace("01234567", "89abcdef"));
+    assert_ne!(
+        snapshot.protected,
+        parse_pnpm_snapshot(&graph).unwrap().protected
+    );
+
+    let provider = FakeDates {
+        dates: HashMap::from([
+            ("ms".into(), dates(&[("2.1.3", "2026-09-01T00:00:00Z")])),
+            ("child".into(), dates(&[("1.0.0", "2026-09-01T00:00:00Z")])),
+        ]),
+        ..Default::default()
+    };
+    let result = check(snapshot, &provider).await;
+    assert_eq!(result.checked, 2);
+    assert!(!result.has_failures(), "{result:?}");
+}
+
+#[test]
+fn pnpm_github_archive_requires_the_exact_source_and_full_commit() {
+    for resolved in [
+        GITHUB_ARCHIVE.replace("https:", "http:"),
+        GITHUB_ARCHIVE.replace(".com/", ".com.example/"),
+        GITHUB_ARCHIVE.replace(".com/", ".com@registry.example/"),
+        GITHUB_ARCHIVE.replace(".com/", ".com:8080/"),
+        GITHUB_ARCHIVE.replace("jonschlinkert", ""),
+        GITHUB_ARCHIVE.replace("jonschlinkert", "-invalid"),
+        GITHUB_ARCHIVE.replace("is-number", ".."),
+        GITHUB_ARCHIVE.replace("is-number", "a/b"),
+        GITHUB_ARCHIVE.replace("is-number", "a%2fb"),
+        GITHUB_ARCHIVE.replace("tar.gz", "zip"),
+        GITHUB_ARCHIVE.replace("01234567", "0123456z"),
+        GITHUB_ARCHIVE.replace("01234567", ""),
+        GITHUB_ARCHIVE.replace("0123456789abcdef0123456789abcdef01234567", "main"),
+        format!("{GITHUB_ARCHIVE}?ref=main"),
+        format!("{GITHUB_ARCHIVE}#main"),
+    ] {
+        let snapshot = parse_pnpm_snapshot(&json!([{"dependencies": {
+            "is-number": {"version": "7.0.0", "resolved": resolved}
+        }}]))
+        .unwrap();
+        assert_eq!(snapshot.unverified.len(), 1, "{resolved}");
+        assert_eq!(snapshot.protected.len(), 1, "{resolved}");
+        assert!(snapshot.packages.is_empty(), "{resolved}");
+    }
+}
+
 #[tokio::test]
 async fn pnpm_snapshot_checks_direct_and_transitive_releases() {
     let mut direct = package("example-parent", "1.0.0");
