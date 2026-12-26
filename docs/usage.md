@@ -115,6 +115,16 @@ Each manifest inherits explicit settings from its directory up to the run root a
 
 For Python and mise, depup also preserves stricter native settings: uv's `exclude-newer` in `uv.toml`, `[tool.uv]`, the user configuration, or `UV_EXCLUDE_NEWER`, including `UV_CONFIG_FILE` and system settings; and mise's global, local, and per-tool `minimum_release_age` or `MISE_MINIMUM_RELEASE_AGE`, including `MISE_CONFIG_FILE` and active `MISE_ENV` overlays. Native project settings inherited above the run root are preserved too. For mise, `--no-age` overrides the user/global minimum release age and `MISE_MINIMUM_RELEASE_AGE`; project, local, per-tool, `MISE_CONFIG_FILE`, and active environment overlay constraints still apply. uv native constraints continue to apply even with `--no-age`. Per-tool mise ages and stricter uv package/index cutoffs are combined into the strictest age for that scope. Such native constraints disable publisher exemptions in that scope. Dates, timestamps, single-unit durations, and fixed ISO 8601 durations are supported; a native setting that cannot be read or interpreted stops that manifest's update instead of being replaced with a weaker value.
 
+#### Additional package manager constraints
+
+For each language, depup also checks the settings below before choosing an update, including in `--dry-run`. It keeps the longer waiting period. An explicit constraint still applies with `--no-age`, disables age exemptions for that scope, and stops updates to the affected manifest if it cannot be read or parsed.
+
+| Language | Settings |
+|---|---|
+| Rust | Cargo's `registry.global-min-publish-age` (for example, `"30 days"`). The override for the registry depup updates is `registries.crates-io.min-publish-age`. For each key, the corresponding environment variable (`CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE` or `CARGO_REGISTRIES_CRATES_IO_MIN_PUBLISH_AGE`) takes priority, followed by the nearest ancestor's `.cargo/config.toml` or `.cargo/config`, then Cargo home. |
+| Node.js | npm's `.npmrc` accepts `min-release-age=30` in **days**. An ISO date or timestamp in `before` takes priority in the same file. Yarn's `.yarnrc.yml` accepts `npmMinimalAgeGate` in minutes or with a unit such as `14d`. depup checks the manifest directory and its ancestors, taking the strictest value including Yarn scope settings. |
+| Python | pip's `PIP_UPLOADED_PRIOR_TO` or `uploaded-prior-to` under `[global]` or `[install]` in `pip.conf` (`pip.ini` on Windows). Use `P30D` for 30 days or an ISO timestamp (local time without an offset). depup checks ancestor, system, user, active virtual environment and `PIP_CONFIG_FILE` settings together with uv's limits. |
+
 The cutoff is fixed when the run starts. Candidate selection, Tauri synchronization, and the Cargo audit use that same instant. During installation, uv and mise receive an absolute cutoff. depup rounds the required age up to whole minutes for pnpm and whole seconds for Bun.
 
 ### Vulnerability Check (OSV.dev)

@@ -81,6 +81,38 @@ require (
 }
 
 #[test]
+fn invalid_package_manager_ages_stop_updates_even_with_no_age() {
+    let dir = create_test_project();
+    fs::write(dir.path().join(".npmrc"), "min-release-age=invalid\n").unwrap();
+    let output = Command::new(get_binary_path())
+        .current_dir(dir.path())
+        .env("CARGO_HOME", dir.path().join("cargo-home"))
+        .env("CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE", "invalid")
+        .env_remove("CARGO_REGISTRIES_CRATES_IO_MIN_PUBLISH_AGE")
+        .env("PIP_UPLOADED_PRIOR_TO", "invalid")
+        .args([
+            "--dry-run",
+            "--no-age",
+            "--no-osv",
+            "--rust",
+            "--node",
+            "--python",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+    for key in [
+        "min-publish-age",
+        "min-release-age",
+        "PIP_UPLOADED_PRIOR_TO",
+    ] {
+        assert!(stdout.contains(key), "{key} missing from {stdout}");
+    }
+}
+
+#[test]
 fn github_actions_is_opt_in_and_checks_root_workflows_and_action_definitions() {
     let dir = tempfile::tempdir().unwrap();
     let workflows = dir.path().join(".github/workflows");

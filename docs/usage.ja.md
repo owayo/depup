@@ -115,6 +115,16 @@ pnpm・Bun・mise のうち複数に値がある場合は、より厳しい（�
 
 Python と mise では、PM 自身の厳しい設定も維持します。uv は `uv.toml`、`[tool.uv]`、ユーザー設定、`UV_EXCLUDE_NEWER` の `exclude-newer`、`UV_CONFIG_FILE` で指定したファイルとシステム設定、mise はグローバル・ローカル・ツール単位の `minimum_release_age` 、`MISE_CONFIG_FILE` で指定したファイル、有効な `MISE_ENV` の上書き設定と `MISE_MINIMUM_RELEASE_AGE` が対象です。PM が実行ルートより上のディレクトリから継承するプロジェクト設定も維持します。mise では `--no-age` が利用者のグローバル設定と `MISE_MINIMUM_RELEASE_AGE` を上書きします。プロジェクト・ローカル・ツール単位の設定、`MISE_CONFIG_FILE`、有効な環境別設定の明示制約は引き続き適用します。uv の native 制約は `--no-age` の指定時も維持します。mise のツール単位の値と uv のパッケージ・index 単位の厳しい cutoff は、そのスコープ全体で最も厳しい値にまとめます。こうした明示制約があるスコープでは公開者の例外を無効にします。日付、日時、単一単位の期間、固定長の ISO 8601 期間に対応し、読み込み・解釈できない設定があれば、そのマニフェストの更新を止めます。
 
+#### パッケージマネージャーごとの追加の制約
+
+更新先を選ぶ際は、`--dry-run` でも次の言語別設定を読み、depup の待機期間と比べて長い方を使います。明示された制約は `--no-age` でも守り、その範囲では age の例外を無効にします。設定を読み取れない場合や値を解釈できない場合は、そのマニフェストの更新を止めます。
+
+| 言語 | 設定 |
+|---|---|
+| Rust | Cargo の `registry.global-min-publish-age`（例 `"30 days"`）を読みます。depup の更新対象である crates.io に `registries.crates-io.min-publish-age` があればそちらを優先します。キーごとに、環境変数（`CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE` または `CARGO_REGISTRIES_CRATES_IO_MIN_PUBLISH_AGE`）、近いディレクトリの `.cargo/config.toml` または `.cargo/config`、Cargo ホームの順に探します。 |
+| Node.js | npm の `.npmrc` の `min-release-age=30` は**日単位**です。同じファイルに `before` で ISO 形式の日付や日時を指定すると、そちらを優先します。Yarn の `.yarnrc.yml` の `npmMinimalAgeGate` は分単位の数値か `14d` などの単位付きで指定します。マニフェストのディレクトリとその祖先を調べ、Yarn のスコープ別設定も含めて最も長い期間を使います。 |
+| Python | pip の `PIP_UPLOADED_PRIOR_TO` と `pip.conf`（Windows では `pip.ini`）の `[global]`・`[install]` の `uploaded-prior-to` を読みます。30 日間なら `P30D` と書きます。ISO 形式の日時も使えます（時差を省略すると現地時刻）。祖先ディレクトリ、システム、ユーザー、使用中の仮想環境、`PIP_CONFIG_FILE` の設定を uv の制約と合わせて判定します。 |
+
 基準時刻は実行開始時に固定し、候補選択・Tauri 同期・Cargo 監査で共有します。インストール時には uv と mise に公開日時の上限を渡します。待機期間は pnpm には分単位、Bun には秒単位で切り上げて渡します。
 
 ### 脆弱性チェック（OSV.dev）
