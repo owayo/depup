@@ -114,7 +114,7 @@ fn declarations(xml: &str) -> Result<Vec<Declaration>, ManifestError> {
     let root = doc.root_element();
     let mut result = Vec::new();
     let mut ids = BTreeSet::new();
-    let mut repeated = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
     for node in root.descendants().filter(Node::is_element) {
         let tag = node.tag_name().name();
         let legacy = match (root.tag_name().name(), tag) {
@@ -128,6 +128,12 @@ fn declarations(xml: &str) -> Result<Vec<Declaration>, ManifestError> {
             }
             _ => continue,
         };
+        // Update は別の ItemGroup の Include にも効く。宣言順や大文字小文字に
+        // かかわらず、同じ ID の版をこのファイルでは書き換えない。
+        if !legacy && let Some(updates) = node.attribute("Update") {
+            excluded.extend(updates.split(';').map(|id| id.trim().to_ascii_lowercase()));
+            continue;
+        }
         let Some(id) = node.attribute(if legacy { "id" } else { "Include" }) else {
             continue;
         };
@@ -135,15 +141,15 @@ fn declarations(xml: &str) -> Result<Vec<Declaration>, ManifestError> {
             continue;
         }
         if !ids.insert(id.to_ascii_lowercase()) {
-            repeated.insert(id.to_ascii_lowercase());
+            excluded.insert(id.to_ascii_lowercase());
         }
         if node.ancestors().any(|n| n.has_attribute("Condition"))
             || node.has_attribute("allowedVersions")
-            || field(node, "VersionOverride")?.is_some()
+            || !matches!(field(node, "VersionOverride"), Ok(None))
         {
             continue;
         }
-        let Some(raw) = field(node, if legacy { "version" } else { "Version" })? else {
+        let Ok(Some(raw)) = field(node, if legacy { "version" } else { "Version" }) else {
             continue;
         };
         let value = xml[raw.clone()].trim();
@@ -165,7 +171,7 @@ fn declarations(xml: &str) -> Result<Vec<Declaration>, ManifestError> {
             hashes,
         });
     }
-    result.retain(|d| !repeated.contains(&d.dep.name.to_ascii_lowercase()));
+    result.retain(|d| !excluded.contains(&d.dep.name.to_ascii_lowercase()));
     Ok(result)
 }
 
@@ -317,6 +323,54 @@ mod tests {
         assert!(parser.parse(xml).unwrap()[0].version_spec.kind.is_pinned());
         assert_eq!(parser.update_version(xml, "Foo", "1.2.3").unwrap(), xml);
     }
+    #[test]
+    fn ambiguous_versions_skip_only_the_affected_ids() {
+        let xml = r#"<Project><ItemGroup>
+  <PackageReference Include="A">
+    <Version Condition="'$(TargetFramework)' == 'net472'">1.0.0</Version>
+    <Version Condition="'$(TargetFramework)' == 'net8.0'">2.0.0</Version>
+  </PackageReference>
+  <PackageReference Include="B"><Version /></PackageReference>
+  <PackageReference Include="C"><Version></Version></PackageReference>
+  <PackageReference Include="D"><Version>1.0.0<!-- note --></Version></PackageReference>
+  <PackageVersion Include="E" Version="1.0.0"><Version>2.0.0</Version></PackageVersion>
+  <PackageReference Include="F" Version="1.0.0"><VersionOverride Condition="true">2.0.0</VersionOverride></PackageReference>
+  <PackageReference Include="b" Version="1.0.0" />
+  <PackageReference Include="Other" Version="3.0.0" />
+</ItemGroup></Project>"#;
+        let parser = NuGetParser::default();
+        let deps = parser.parse(xml).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "Other");
+        for id in ["A", "B", "C", "D", "E", "F"] {
+            assert_eq!(parser.update_version(xml, id, "4.0.0").unwrap(), xml);
+        }
+        assert_eq!(
+            parser.update_version(xml, "Other", "4.0.0").unwrap(),
+            xml.replace("3.0.0", "4.0.0")
+        );
+    }
+
+    #[test]
+    fn update_metadata_protects_matching_includes_across_item_groups() {
+        let xml = r#"<Project><ItemGroup>
+  <PackageReference Include="FSharp.Core" Version="6.0.0" />
+  <PackageVersion Update="A; B" Version="1.0.0" />
+</ItemGroup><ItemGroup>
+  <PackageReference Update="fsharp.core" Version="8.0.100" />
+  <PackageVersion Include="A" Version="1.0.0" />
+  <PackageVersion Include="B" Version="1.0.0" />
+  <PackageReference Include="Other" Version="3.0.0" />
+</ItemGroup></Project>"#;
+        let parser = NuGetParser::default();
+        let deps = parser.parse(xml).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "Other");
+        for id in ["FSharp.Core", "A", "B"] {
+            assert_eq!(parser.update_version(xml, id, "9.0.0").unwrap(), xml);
+        }
+    }
+
     #[test]
     fn checksum_update_is_all_or_nothing() {
         let a = "a".repeat(64);

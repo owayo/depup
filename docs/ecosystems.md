@@ -382,7 +382,7 @@ JVM milestone releases are treated as prereleases and are removed from the candi
 <PackageVersion Include="Newtonsoft.Json" Version="13.0.3" />
 ```
 
-For central management use an unversioned reference in the project. depup updates only the declaration that carries the version. Add nested project and central manifest directories separately to `.depup`. Bare MSBuild versions are minimum versions. Bracket pins such as `[1.2.3]` require `--include-pinned`. Use `nuget update` for legacy `packages.config` projects so the assembly references change too. Ranges, floating versions, properties, ambiguous or conditional declarations, and overrides are left alone. depup does not run MSBuild or restore NuGet lock files, even with `--install`.
+For central management use an unversioned reference in the project. depup updates only the declaration that carries the version. Add nested project and central manifest directories separately to `.depup`. Bare MSBuild versions are minimum versions. Bracket pins such as `[1.2.3]` require `--include-pinned`. Use `nuget update` for legacy `packages.config` projects so the assembly references change too. Ranges, floating versions, properties, ambiguous or conditional declarations, and overrides are left alone. If `Version` or `VersionOverride` is ambiguous, depup skips the affected package and continues with the others. It also skips an ID used in both `Include` and `Update` in the same file, ignoring case. depup does not run MSBuild or restore NuGet lock files, even with `--install`.
 
 depup checks listed versions on nuget.org. It excludes all deprecated versions, including those marked `CriticalBugs` or `Legacy`. If every version is deprecated, depup leaves the dependency unchanged.
 
