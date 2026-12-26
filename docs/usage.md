@@ -154,7 +154,7 @@ depup --no-osv
 - Swift packages are not checked: OSV identifies Swift packages by their full repository URL, while depup identifies them by GitHub `owner/repo`, so the lookups would not match.
 - mise tools are not checked: each backend has its own version scheme and namespace, so they cannot be mapped onto a single OSV ecosystem.
 - Cargo git dependencies are not checked either.
-- A failed OSV lookup does not block the update: the version is adopted without a vulnerability check, so it does not get the `✓ OSV` mark. The failure is listed in the `Warnings:` section (the `errors` array in JSON) and does not change the exit code.
+- depup retries failed sends, HTTP 429 and 5xx responses up to three times. If the first lookup fails, depup keeps the original candidate without the `✓ OSV` mark. If a lookup fails after a candidate has been excluded, depup uses a previously checked risk-reduction candidate if available, or skips the update. The failure appears in `Warnings:` (the `errors` array in JSON) and does not change the exit code.
 
 If OSV removes every eligible update, the skip reason is `no eligible update without known vulnerabilities`, rather than `latest`. The normal text report lists the rejected versions and checks the manifest's baseline version for advisory IDs. This baseline is the version used to compare the manifest constraint; it is not a claim about the version installed in a lockfile. If the baseline cannot be matched to a published version, or its OSV lookup fails, the report says it is unconfirmed.
 

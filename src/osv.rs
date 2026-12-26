@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
+use crate::registry::HttpClient;
 use reqwest::Client;
 use tokio::sync::{OnceCell, Semaphore, oneshot};
 
@@ -60,7 +61,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `reqwest::Client` を共有して keep-alive を効かせる。
 #[derive(Debug, Clone)]
 pub struct OsvChecker {
-    client: Arc<Client>,
+    client: HttpClient,
     /// API の起点 (テストでは手元のサーバへ向ける)
     api_url: Arc<str>,
     cache: Arc<tokio::sync::Mutex<AdvisoryCache>>,
@@ -325,7 +326,7 @@ impl OsvChecker {
             .build()
             .map_err(|e| format!("failed to build OSV HTTP client: {}", e))?;
         Ok(Self {
-            client: Arc::new(client),
+            client: HttpClient::from_client(client),
             api_url: OSV_API_URL.into(),
             cache: Arc::new(tokio::sync::Mutex::new(AdvisoryCache::new())),
             requests: Arc::new(RequestQueue::new(MAX_CONCURRENT_REQUESTS)),
@@ -542,6 +543,19 @@ impl OsvChecker {
         }
     }
 
+    /// 照会専用の POST は再送しても状態を変えない。ページと一括照会で再試行条件をそろえる。
+    async fn post(
+        &self,
+        path: &str,
+        body: &(impl Serialize + Sync),
+    ) -> Result<reqwest::Response, String> {
+        let url = format!("{}/{path}", self.api_url);
+        self.client
+            .get_response_with_retry(|| self.client.inner().post(&url).json(body), path, "OSV")
+            .await
+            .map_err(|e| format!("OSV request failed: {e}"))
+    }
+
     /// 照会をまとめて /v1/querybatch に送り、照会ごとに記録が無いと確定したかを返す。
     async fn query_batch(&self, batch: &[WaitingLookup]) -> Result<Vec<bool>, BatchError> {
         let body = OsvBatchQuery {
@@ -551,12 +565,9 @@ impl OsvChecker {
                 .collect(),
         };
         let response = self
-            .client
-            .post(format!("{}/querybatch", self.api_url))
-            .json(&body)
-            .send()
+            .post("querybatch", &body)
             .await
-            .map_err(|e| BatchError::Failed(format!("OSV request failed: {}", e)))?;
+            .map_err(BatchError::Failed)?;
         let status = response.status();
         // 1 件の不正な照会で全体を断られた可能性がある。照会ごとに問い合わせ直す
         if status == reqwest::StatusCode::BAD_REQUEST {
@@ -632,13 +643,7 @@ impl OsvChecker {
             page_token,
         };
 
-        let response = self
-            .client
-            .post(format!("{}/query", self.api_url))
-            .json(&query)
-            .send()
-            .await
-            .map_err(|e| format!("OSV request failed: {}", e))?;
+        let response = self.post("query", &query).await?;
 
         if !response.status().is_success() {
             return Err(format!("OSV returned status {}", response.status()));
@@ -1047,6 +1052,9 @@ mod tests {
     #[tokio::test]
     async fn a_failed_lookup_is_retried_by_the_next_call() {
         let (base, handle) = crate::test_support::http::serve_responses(vec![
+            ("POST /v1/query ", "429 Too Many Requests\r\n", ""),
+            ("POST /v1/query ", "503 Service Unavailable\r\n", ""),
+            ("POST /v1/query ", "503 Service Unavailable\r\n", ""),
             ("POST /v1/query ", "503 Service Unavailable\r\n", ""),
             ("POST /v1/query ", "200 OK\r\n", r#"{"vulns":[]}"#),
         ]);
@@ -1298,6 +1306,9 @@ mod tests {
             [
                 "/v1/query 1.0.0",
                 "/v1/querybatch 1.1.0,1.2.0",
+                "/v1/querybatch 1.1.0,1.2.0",
+                "/v1/querybatch 1.1.0,1.2.0",
+                "/v1/querybatch 1.1.0,1.2.0",
                 "/v1/query 1.1.0",
             ]
         );
@@ -1430,7 +1441,7 @@ mod tests {
     async fn everyone_waiting_on_a_failed_lookup_gets_the_same_failure() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let (url, log) = serve_osv(move |_, _| {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 4 {
                 ("503 Service Unavailable", String::new())
             } else {
                 ("200 OK", "{}".into())
@@ -1446,9 +1457,9 @@ mod tests {
         for error in [first.unwrap_err(), second.unwrap_err()] {
             assert_eq!(error, "OSV returned status 503 Service Unavailable");
         }
-        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().unwrap().len(), 4);
         assert!(ids(checker.advisories("crates.io", "library", "1.0.0").await).is_empty());
-        assert_eq!(log.lock().unwrap().len(), 2);
+        assert_eq!(log.lock().unwrap().len(), 5);
     }
 
     /// 先に問い合わせ始めた版は、後の `advisories` が問い合わせ直さずに結果を使う。
@@ -1473,7 +1484,7 @@ mod tests {
     async fn a_prefetched_failure_is_returned_once_then_asked_again() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let (url, log) = serve_osv(move |_, _| {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 4 {
                 ("503 Service Unavailable", String::new())
             } else {
                 ("200 OK", "{}".into())
@@ -1489,9 +1500,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, "OSV returned status 503 Service Unavailable");
-        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().unwrap().len(), 4);
         assert!(ids(checker.advisories("crates.io", "library", "1.0.0").await).is_empty());
-        assert_eq!(log.lock().unwrap().len(), 2);
+        assert_eq!(log.lock().unwrap().len(), 5);
     }
 
     /// /v1/query の応答に続きのページがあれば、同じ照会に page_token を付けて最後のページまで
@@ -1552,7 +1563,13 @@ mod tests {
             [
                 "/v1/query 1.0.0",
                 "/v1/query 1.0.0 page=page-2",
+                "/v1/query 1.0.0 page=page-2",
+                "/v1/query 1.0.0 page=page-2",
+                "/v1/query 1.0.0 page=page-2",
                 "/v1/query 1.0.0",
+                "/v1/query 1.0.0 page=page-2",
+                "/v1/query 1.0.0 page=page-2",
+                "/v1/query 1.0.0 page=page-2",
                 "/v1/query 1.0.0 page=page-2",
             ]
         );

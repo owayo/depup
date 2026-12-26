@@ -150,7 +150,7 @@ pub(crate) fn map_status_error(
 }
 
 /// リトライロジック付き HTTP クライアントラッパー
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct HttpClient {
     client: Client,
     max_retries: u32,
@@ -176,10 +176,15 @@ impl HttpClient {
                 message: format!("failed to create HTTP client: {}", e),
             })?;
 
-        Ok(Self {
+        Ok(Self::from_client(client))
+    }
+
+    /// 接続の設定が異なる照会でも、同じ再試行と時間制限を使う。
+    pub(crate) fn from_client(client: Client) -> Self {
+        Self {
             client,
             max_retries: MAX_RETRIES,
-        })
+        }
     }
 
     /// 最大リトライ回数を設定

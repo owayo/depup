@@ -585,7 +585,7 @@ async fn run_with_warnings(
 }
 
 #[tokio::test]
-async fn candidate_lookup_failure_after_a_fallback_keeps_the_skipped_versions_unchecked() {
+async fn candidate_lookup_failure_after_a_fallback_stops_the_update() {
     let checker = OsvChecker::mock(&[
         ("1.0.2", vulnerable()),
         ("1.0.1", Err("OSV request failed: timed out".into())),
@@ -600,21 +600,7 @@ async fn candidate_lookup_failure_after_a_fallback_keeps_the_skipped_versions_un
         ],
     )
     .await;
-    let UpdateResult::Update {
-        new_version,
-        osv_checked,
-        osv_skipped,
-        osv_risk_tradeoff,
-        ..
-    } = &result
-    else {
-        panic!("expected an update, got {result:?}");
-    };
-    // 照会できなかった候補は採用するが、検査済みとは表示しない。
-    assert_eq!(new_version, "1.0.1");
-    assert!(!osv_checked);
-    assert!(osv_risk_tradeoff.is_none());
-    assert_eq!(osv_skipped, &["1.0.2 (TEST-ADVISORY)"]);
+    assert_eq!(blocked(&result).skipped_versions, ["1.0.2 (TEST-ADVISORY)"]);
     assert!(
         matches!(
             &warnings[..],
@@ -627,6 +613,24 @@ async fn candidate_lookup_failure_after_a_fallback_keeps_the_skipped_versions_un
         ),
         "{warnings:?}"
     );
+}
+
+#[tokio::test]
+async fn lookup_failure_on_the_first_candidate_keeps_it_unchecked() {
+    let checker = OsvChecker::mock(&[("1.0.1", Err("timed out".into()))]);
+    let (result, warnings) = run_with_warnings(
+        &checker,
+        None,
+        vec![version("1.0.0", 40), version("1.0.1", 20)],
+    )
+    .await;
+    assert!(
+        matches!(result, UpdateResult::Update { new_version, osv_checked: false, .. } if new_version == "1.0.1")
+    );
+    assert!(matches!(
+        &warnings[..],
+        [OrchestratorError::OsvWarning { .. }]
+    ));
 }
 
 #[tokio::test]
