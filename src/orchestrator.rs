@@ -646,7 +646,7 @@ impl Orchestrator {
             Err(error) => return Prepared::Done(OnePassResult::fetch_failed(dep, error)),
         };
         let versions = match self
-            .resolve_tag_release_dates(&dep, adapter, judge, versions)
+            .resolve_tag_release_dates(&dep, adapter, judge, versions, true)
             .await
         {
             Ok(versions) => versions,
@@ -1866,9 +1866,9 @@ impl Orchestrator {
         self.versions.fetch(adapter, package).await
     }
 
-    /// GitHub のタグの一覧には公開日がない。age が有効なら、judge が選ぶ順 (新しい順) に
-    /// 候補の公開日を取得し、age を満たす版に当たったら止める。公開日の無い版 (軽量タグ) は
-    /// 日付のないまま残り、judge が候補から外す。問い合わせは 1 依存
+    /// GitHub と Go Proxy のタグ一覧には公開日がない。age が有効なら、judge が選ぶ順に
+    /// 候補の公開日を取得し、age を満たす版に当たったら止める。公開日を確認できない版は
+    /// 日付のないまま残り、judge が候補から外す。GitHub への問い合わせは 1 依存
     /// [`MAX_TAG_DATE_LOOKUPS`] 回まで (未認証の GitHub API は 1 時間 60 回。この実行で
     /// 解決済みの版は数えない)。上限に達したら、まだ確かめていない版を返す。
     async fn resolve_tag_release_dates(
@@ -1877,8 +1877,9 @@ impl Orchestrator {
         adapter: &(dyn RegistryAdapter + Send + Sync),
         judge: &UpdateJudge,
         mut versions: Vec<VersionInfo>,
+        check_current: bool,
     ) -> Result<Vec<VersionInfo>, TagDateError> {
-        if dep.language != Language::Swift || judge.age_cutoff().is_none() {
+        if !matches!(dep.language, Language::Swift | Language::Go) || judge.age_cutoff().is_none() {
             return Ok(versions);
         }
         let candidates = judge.release_date_candidates(dep, &versions);
@@ -1904,9 +1905,27 @@ impl Orchestrator {
                 .check_tag_date(dep, adapter, judge, &mut versions, &version, &mut lookups)
                 .await?
             {
-                TagCheck::Admitted | TagCheck::OutOfLookups => break,
+                TagCheck::Admitted | TagCheck::OutOfLookups => return Ok(versions),
                 TagCheck::Rejected => {}
             }
+        }
+        // Go の初回判定で更新先がなく、現在版の日付次第で「最新」「公開直後」を
+        // 区別できるときだけ確認する。OSV が更新先を退けた後の再選択では不要。
+        if check_current
+            && dep.language == Language::Go
+            && let Some(current) = crate::update::current_version_info(dep, &versions)
+            && current.released_at.is_none()
+            && matches!(
+                judge.judge(dep, &versions),
+                UpdateResult::Skip {
+                    reason: SkipReason::NoSuitableVersion,
+                    ..
+                }
+            )
+        {
+            let version = current.version.clone();
+            self.check_tag_date(dep, adapter, judge, &mut versions, &version, &mut lookups)
+                .await?;
         }
         Ok(versions)
     }
@@ -1935,7 +1954,9 @@ impl Orchestrator {
                 .await
             {
                 Some(date) => date,
-                None if *lookups == MAX_TAG_DATE_LOOKUPS => return Ok(TagCheck::OutOfLookups),
+                None if dep.language == Language::Swift && *lookups == MAX_TAG_DATE_LOOKUPS => {
+                    return Ok(TagCheck::OutOfLookups);
+                }
                 None => {
                     *lookups += 1;
                     self.versions
@@ -2608,6 +2629,23 @@ async fn judge_with_osv(
         allowed = orchestrator
             .resolve_java_release_dates(dep, adapter, judge, allowed)
             .await?;
+        // Go は前半で最初の候補までしか公開日を調べない。
+        // その版を除外したら、残った版から更新できる候補を探し直す。
+        if dep.language == Language::Go && !fallbacks.chain.is_empty() {
+            allowed = match orchestrator
+                .resolve_tag_release_dates(dep, adapter, judge, allowed, false)
+                .await
+            {
+                Ok(versions) => versions,
+                Err(TagDateError::Failed(error)) => return Err(error),
+                Err(TagDateError::Unchecked(version)) => {
+                    return Ok(UpdateResult::skip(
+                        dep.clone(),
+                        SkipReason::ReleaseDateUnchecked(version),
+                    ));
+                }
+            };
+        }
         let result = judge.judge(dep, &allowed);
         let UpdateResult::Update {
             new_version: target,
@@ -4346,6 +4384,218 @@ mod tests {
                 .await
                 .unwrap_err()
                 .contains("absent from Maven metadata")
+        );
+    }
+
+    async fn check_go_proxy(
+        orchestrator: &Orchestrator,
+        adapter: &GoProxyAdapter,
+        age: bool,
+    ) -> UpdateResult {
+        let mut filter = UpdateFilter::new();
+        if age {
+            filter = filter.with_min_age(Duration::from_secs(7 * 86400));
+        }
+        let judge = UpdateJudge::with_time(filter, "2026-02-01T00:00:00Z".parse().unwrap());
+        let dep = Dependency::production(
+            "example.com/mod",
+            crate::parser::get_parser(Language::Go)
+                .parse("v1.0.0")
+                .unwrap(),
+            Language::Go,
+        );
+        orchestrator
+            .process_one_dependency(
+                dep,
+                &orchestrator.args.path.join("go.mod"),
+                adapter,
+                &judge,
+                None,
+                None,
+            )
+            .await
+            .outcome
+    }
+
+    /// 現在版しかなくても公開日を確かめ、最新と公開直後を区別する。
+    #[tokio::test]
+    async fn go_proxy_checks_current_tag_when_there_is_no_update() {
+        for (status, expected_date, expected_reason) in [
+            (
+                "200 OK\r\nLast-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n",
+                "2026-01-01T00:00:00Z",
+                SkipReason::AlreadyLatest,
+            ),
+            (
+                "200 OK\r\nLast-Modified: Thu, 29 Jan 2026 00:00:00 GMT\r\n",
+                "2026-01-29T00:00:00Z",
+                SkipReason::CurrentVersionTooRecent,
+            ),
+        ] {
+            let (base, requests) = crate::test_support::http::serve_responses(vec![
+                ("GET /example.com/mod/@v/list ", "200 OK\r\n", "v1.0.0\n"),
+                (
+                    "GET /example.com/mod/@v/v1.0.0.mod ",
+                    status,
+                    "module example.com/mod\n",
+                ),
+                (
+                    "GET /example.com/mod/@v/v1.0.0.info ",
+                    "200 OK\r\n",
+                    r#"{"Version":"v1.0.0","Time":"2025-12-01T00:00:00Z"}"#,
+                ),
+            ]);
+            let dir = TempDir::new().unwrap();
+            let orchestrator =
+                Orchestrator::new(make_args_with_path(dir.path(), &["--go", "--no-osv"])).unwrap();
+            let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+            let result = check_go_proxy(&orchestrator, &adapter, false).await;
+            assert!(matches!(
+                result,
+                UpdateResult::Skip {
+                    reason: SkipReason::AlreadyLatest,
+                    released_at: None,
+                    ..
+                }
+            ));
+            let result = check_go_proxy(&orchestrator, &adapter, true).await;
+            let UpdateResult::Skip {
+                reason,
+                released_at,
+                ..
+            } = result
+            else {
+                panic!("expected a skip, got {result:?}");
+            };
+            assert_eq!(reason, expected_reason);
+            assert_eq!(released_at, Some(expected_date.parse().unwrap()));
+            requests.join().unwrap();
+        }
+    }
+
+    /// 新しいタグは proxy での公開が最近。その次は OSV で除外される。
+    /// 一覧取得時に読んだ .mod は再取得せず、更新候補に届いたらそこで止める。
+    #[tokio::test]
+    async fn go_proxy_resolves_candidate_dates_through_osv_fallback() {
+        let old = "200 OK\r\nLast-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n";
+        let recent = "200 OK\r\nLast-Modified: Thu, 29 Jan 2026 00:00:00 GMT\r\n";
+        let (base, requests) = crate::test_support::http::serve_responses(vec![
+            (
+                "GET /example.com/mod/@v/list ",
+                "200 OK\r\n",
+                "v1.0.0\nv1.1.0\nv1.2.0\nv1.3.0\nv1.4.0\nv1.5.0-rc.1\n",
+            ),
+            (
+                "GET /example.com/mod/@v/v1.4.0.mod ",
+                recent,
+                "module example.com/mod\n",
+            ),
+            (
+                "GET /example.com/mod/@v/v1.4.0.info ",
+                "200 OK\r\n",
+                r#"{"Version":"v1.4.0","Time":"2025-12-01T00:00:00Z"}"#,
+            ),
+            (
+                "GET /example.com/mod/@v/v1.3.0.info ",
+                "200 OK\r\n",
+                r#"{"Version":"v1.3.0","Time":"2025-12-01T00:00:00Z"}"#,
+            ),
+            (
+                "GET /example.com/mod/@v/v1.3.0.mod ",
+                old,
+                "module example.com/mod\n",
+            ),
+            (
+                "GET /example.com/mod/@v/v1.2.0.info ",
+                "200 OK\r\n",
+                r#"{"Version":"v1.2.0","Time":"2025-12-01T00:00:00Z"}"#,
+            ),
+            (
+                "GET /example.com/mod/@v/v1.2.0.mod ",
+                old,
+                "module example.com/mod\n",
+            ),
+        ]);
+        let dir = TempDir::new().unwrap();
+        let mut orchestrator =
+            Orchestrator::new(make_args_with_path(dir.path(), &["--go", "--no-osv"])).unwrap();
+        let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+
+        // --no-age では版の一覧と撤回情報だけで決まる。
+        let result = check_go_proxy(&orchestrator, &adapter, false).await;
+        assert!(
+            matches!(&result, UpdateResult::Update { new_version, released_at: None, .. } if new_version == "v1.4.0"),
+            "{result:?}"
+        );
+
+        orchestrator.osv_checker = Some(OsvChecker::mock(&[
+            (
+                "v1.3.0",
+                Ok(OsvCheck::Vulnerable(vec!["TEST-ADVISORY".into()])),
+            ),
+            ("v1.2.0", Ok(OsvCheck::Safe)),
+        ]));
+        // 同じ実行での再確認では版の一覧も公開日もキャッシュから得る。
+        for _ in 0..2 {
+            let result = check_go_proxy(&orchestrator, &adapter, true).await;
+            let UpdateResult::Update {
+                new_version,
+                released_at,
+                osv_skipped,
+                osv_checked,
+                ..
+            } = result
+            else {
+                panic!("expected a safe Go update, got {result:?}");
+            };
+            assert_eq!(new_version, "v1.2.0");
+            assert_eq!(
+                released_at,
+                Some(
+                    "2026-01-01T00:00:00Z"
+                        .parse::<chrono::DateTime<chrono::Utc>>()
+                        .unwrap()
+                )
+            );
+            assert_eq!(osv_skipped, ["v1.3.0 (TEST-ADVISORY)"]);
+            assert!(osv_checked);
+        }
+        requests.join().unwrap();
+    }
+
+    /// GitHub のレート制限向けの 5 回上限は Go に適用しない。
+    #[tokio::test]
+    async fn go_proxy_can_skip_five_undated_versions_and_use_the_sixth() {
+        let base = crate::test_support::http::serve_routes(vec![
+            (
+                "/example.com/mod/@v/list",
+                "200 OK\r\n",
+                "v1.0.1\nv1.0.2\nv1.0.3\nv1.0.4\nv1.0.5\nv1.0.6\n",
+            ),
+            (
+                "/example.com/mod/@v/v1.0.6.mod",
+                "200 OK\r\n",
+                "module example.com/mod\n",
+            ),
+            (
+                "/example.com/mod/@v/v1.0.1.info",
+                "200 OK\r\n",
+                r#"{"Version":"v1.0.1","Time":"2025-12-01T00:00:00Z"}"#,
+            ),
+            (
+                "/example.com/mod/@v/v1.0.1.mod",
+                "200 OK\r\nLast-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n",
+                "module example.com/mod\n",
+            ),
+        ]);
+        let dir = TempDir::new().unwrap();
+        let orchestrator =
+            Orchestrator::new(make_args_with_path(dir.path(), &["--go", "--no-osv"])).unwrap();
+        let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+        let result = check_go_proxy(&orchestrator, &adapter, true).await;
+        assert!(
+            matches!(&result, UpdateResult::Update { new_version, .. } if new_version == "v1.0.1"),
+            "{result:?}"
         );
     }
 
