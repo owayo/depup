@@ -144,7 +144,12 @@ pub(crate) fn prepend_path(directory: &Path) -> Option<std::ffi::OsString> {
 /// `depup --install` をルートから実行するとサブプロジェクトの wrapper ではなく
 /// ルートの `gradlew` (別の Gradle ディストリビューション) を起動していた。
 pub(crate) fn resolve_program(program: &str, working_dir: &Path) -> PathBuf {
-    which::which_in(program, std::env::var_os("PATH"), working_dir)
+    // 相対ディレクトリをそのまま渡すと、返された ./android/gradlew を
+    // 子プロセスが ./android からもう一度たどる。リンクは解決せず絶対化する。
+    let Ok(base) = std::path::absolute(working_dir) else {
+        return PathBuf::from(program);
+    };
+    which::which_in(program, std::env::var_os("PATH"), base)
         .unwrap_or_else(|_| PathBuf::from(program))
 }
 
@@ -2486,12 +2491,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_resolve_program_relative_path_uses_working_dir() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let temp_dir = tempfile::tempdir().unwrap();
         let wrapper = temp_dir.path().join("gradlew");
-        std::fs::write(&wrapper, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::exec::write_script(&wrapper, "#!/bin/sh\nexit 0\n", 0o755);
 
         let resolved = resolve_program("./gradlew", temp_dir.path());
         assert_eq!(
@@ -2499,6 +2501,32 @@ mod tests {
             wrapper.canonicalize().unwrap(),
             "相対 program は working_dir 基準で解決されるべき: {:?}",
             resolved
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_wrapper_runs_in_a_relative_subproject() {
+        // 作業ディレクトリを変えず、ルートから .depup の相対パスを渡す状況を作る。
+        let root = tempfile::tempdir_in(".").unwrap();
+        let project = Path::new(".")
+            .join(root.path().file_name().unwrap())
+            .join("android app");
+        std::fs::create_dir(&project).unwrap();
+        crate::test_support::exec::write_script(
+            &project.join("gradlew"),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > invoked\n",
+            0o755,
+        );
+
+        let manager = SystemPackageManager::new();
+        let prepared = manager.prepare_gradle_wrapper(&project, "9.9.4").unwrap();
+        assert!(prepared.program.is_absolute());
+        let result = manager.run_prepared_install(&prepared);
+        assert!(result.success, "{}", result.stderr);
+        assert_eq!(
+            std::fs::read_to_string(project.join("invoked")).unwrap(),
+            "wrapper --gradle-version 9.9.4\n"
         );
     }
 
