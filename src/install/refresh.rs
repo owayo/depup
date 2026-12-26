@@ -465,12 +465,14 @@ async fn run_with(
     report.mark_result(result);
     rollback_osv.warn(orchestrator, result, args.quiet).await;
     if jobs.is_empty() {
+        let reason = "no eligible pnpm or Cargo lock refresh scope was found";
+        eprintln!("Error: {reason}");
         result.summary.lock_refreshes.push(LockRefreshResult {
             directory: args.path.clone(),
             language: None,
             status: "unsupported".into(),
             changed: false,
-            error: Some("no eligible pnpm or Cargo lock refresh scope was found".into()),
+            error: Some(reason.into()),
         });
     }
     for job in jobs {

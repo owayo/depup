@@ -8,7 +8,7 @@ The syntax, every option, more examples, and the output formats and exit codes o
 depup [OPTIONS] [PATH]
 ```
 
-`PATH` is the directory to process (defaults to the current directory). With `--cd`, depup changes to that directory first and resolves `PATH` from there.
+`PATH` is the directory to process (defaults to the current directory). With `--cd`, depup changes to that directory first and resolves `PATH` from there. If the path is missing or points to a file, depup writes a diagnostic to stderr and exits with code 1 before producing any output on stdout. To update workflows with `--github-actions`, pass the project root that contains `.github`.
 
 ## Options
 
@@ -215,7 +215,7 @@ Updates that could not be written get no hunk. The last line counts updates the 
 | Code | Meaning |
 |------|---------|
 | `0` | No failures. This includes runs with no updates, dry runs, and runs whose only diagnostics are candidate OSV notices or warnings (fallbacks, permitted trade-offs, or failed lookups). Final lock verification of retained vulnerabilities is an exception described below. |
-| `1` | A package manager install failed or could not be prepared (whether or not its recovery completed), `--cd` could not change the directory, or depup itself could not continue (for example, the HTTP client failed to initialize, or the results or the recovery report could not be written). |
+| `1` | A package manager install failed or could not be prepared (whether or not its recovery completed), `--cd` could not change the directory, `PATH` was missing or was not a directory, or depup itself could not continue (for example, the HTTP client failed to initialize, or the results or the recovery report could not be written). |
 | `2` | Part of the run failed: a manifest could not be read, parsed, or written (including a refused ambiguous write), a registry lookup failed, or a Rust or Node lockfile age audit left violations or unverified entries (including an unreadable lock or an exhausted time budget). This includes `--install` runs that restored a unit because a version they added failed the audit, even when some files were kept for manual recovery. Invalid command-line arguments also exit with `2`. |
 
 A code-2 failure does not stop the run. A failed lookup skips that dependency, and a manifest that cannot be read or parsed is left out; everything else is still written and installed. If a file cannot be saved, it keeps its original content. If only some updates in a manifest cannot be written (for example, one refused as ambiguous), the rest are still saved. Either way, the updates that could not be written are reported as failed instead of updated, and they do not make `--install` run. With `--install`, when a version this run added to a lockfile fails the age audit, the manifests and lockfiles of that install unit are restored to their state before the run and its updates are reported as failed (see [When the Final Lockfile Fails the Age Audit](usage.md#when-the-final-lockfile-fails-the-age-audit)). When both `1` and `2` apply, `1` wins.
@@ -230,13 +230,13 @@ These lookup problems leave the exit code unchanged:
 
 There is no dedicated code for "updates available"; use `--json` to inspect the result in CI.
 
-Errors are listed in the `Errors:` section of the text output and in the `errors` array of the JSON output. With `--diff`, or with `--quiet` in text output, the list is not printed unless `--verbose` is also given (it then goes to stderr), so check the exit code to detect failures.
+When depup exits with a nonzero code, it reports the reason on stderr in every output mode, including `--quiet`, `--diff`, and `--json`. On stdout, the standard text report lists processing errors under `Errors:` and the JSON report includes them in the `errors` array. Quiet text and diff output omit that list.
 
 ## Lockfile audit
 
 `depup --audit-lock [PATH] --json` checks each distinct public package and version in Cargo.lock (crates.io), npm lock formats 2 and 3, and pnpm locks (public npm). Without a supported lock it checks the declared baseline of each direct dependency with a complete SemVer version. A range baseline may differ from the installed version.
 
-The JSON report gives the number of successful queries in `checked`, advisories in `findings`, and incomplete checks in `errors`. An advisory ID or alias starting with `MAL-` sets `malware: true`. Malware or an audit error results in exit code 2. Other findings return 0. Run the audit separately from updates and `--install`.
+The JSON report gives the number of successful queries in `checked`, advisories in `findings`, and incomplete checks in `errors`. An advisory ID or alias starting with `MAL-` sets `malware: true`. Malware or an audit error results in exit code 2. Both text and JSON modes report audit errors and packages flagged as malware on stderr. Other findings return 0. Run the audit separately from updates and `--install`.
 
 Regular update JSON also reports the declaration name in `manifest_name`, release date in `released_at`, OSV verification in `osv_checked`, and excluded versions in `osv_skipped`. The `diagnostics` array distinguishes warnings from errors.
 
