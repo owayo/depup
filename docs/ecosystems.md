@@ -124,6 +124,12 @@ depup closes standard input for submodule Git commands. For `git ls-remote` and 
 
 depup uses the remote's `HEAD` by default and honors `submodule.<name>.branch` in `.gitmodules`, with the parent repository's local Git configuration taking precedence. A branch value of `.` follows the parent repository's current branch. See [Git's submodule documentation](https://git-scm.com/docs/git-submodule).
 
+On a branch, depup uses the submodule's local `branch.<name>.remote` setting, defaulting to `origin`. To keep tracking the same remote after detaching `HEAD`, depup saves the new commit ID and remote name in the submodule's local Git setting `depup.submoduleRemote` after verifying the checkout. It skips this write during dry runs and when `origin` is the only remote and there is no previous record.
+
+With a detached `HEAD`, depup reports an error if the saved commit differs from the parent's recorded commit, the record is invalid, or the remote is gone.
+
+If `HEAD` is detached and there are multiple remotes but no saved record, depup needs an explicit `submodule.<name>.branch` with a matching `branch.<name>.remote` in the submodule. Otherwise it skips the submodule. Tag mode ignores branch settings, so it always skips in this ambiguous case. To choose a remote, check out a branch at the commit recorded by the parent and configure that branch's remote before retrying.
+
 To follow numbered releases, add `--submodule-tags`. The first command shows the selected tag and both commit IDs. The second applies the update.
 
 ```bash
