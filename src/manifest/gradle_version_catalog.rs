@@ -8,6 +8,7 @@ use crate::manifest::line_utils::{
 };
 use crate::parser::get_parser;
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -634,8 +635,16 @@ fn update_version_catalog_library_alias(
 
 pub(super) fn parse(content: &str) -> Result<Option<Vec<Dependency>>, ManifestError> {
     Ok(parse_version_catalog_entries(content)?.map(|entries| {
+        // 座標と参照先が同じなら、ライブラリとプラグインでも書き換える箇所は 1 つ。
+        // インライン指定は値が同じでも別の箇所なのでまとめない。
+        let mut seen_refs = HashSet::new();
         entries
             .into_iter()
+            .filter(|entry| {
+                entry.version_ref.as_ref().is_none_or(|reference| {
+                    seen_refs.insert((entry.name.clone(), reference.clone()))
+                })
+            })
             .map(|entry| {
                 let dependency =
                     Dependency::production(entry.name, entry.version.spec, Language::Java);
@@ -814,6 +823,28 @@ commons-lang3.version = { strictly = "[3.8, 4.0[", prefer = "3.8.1" }
         let dep = find(content, "com.google.guava:guava");
         assert_eq!(dep.version_spec.version, "33.0.0");
         assert_eq!(dep.variable_name.as_deref(), Some("guava"));
+    }
+
+    #[test]
+    fn catalog_merges_only_aliases_with_the_same_coordinate_and_ref() {
+        let content = r#"[versions]
+shared = "1.0.0"
+[libraries]
+a = { module = "org.example:a", version.ref = "shared" }
+b = { module = "org.example:b", version.ref = "shared" }
+duplicate = { module = "org.example:a", version = { ref = "shared" } }
+inline = "org.example:a:1.0.0"
+other = { module = "org.example:a", version = "1.0.0" }
+"#;
+        let dependencies = deps(content);
+        assert_eq!(dependencies.len(), 4);
+        assert_eq!(
+            dependencies
+                .iter()
+                .filter(|dep| dep.variable_name.is_none())
+                .count(),
+            2
+        );
     }
 
     #[test]

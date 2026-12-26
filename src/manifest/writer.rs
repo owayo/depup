@@ -183,6 +183,7 @@ fn duplicate_names(dependencies: &[Dependency]) -> HashSet<&str> {
 fn ambiguous_variables<'a>(
     dependencies: &'a [Dependency],
     manifest: &ManifestUpdateResult,
+    ambiguous_declarations: &HashSet<&str>,
 ) -> HashSet<&'a str> {
     let mut counts = HashMap::new();
     for variable in dependencies
@@ -212,6 +213,8 @@ fn ambiguous_variables<'a>(
         } = result
             && let Some(variable) = dependency.variable_name.as_deref()
             && counts.contains_key(variable)
+            // 重複で拒否する依存は参照数に残し、更新先への同意には数えない。
+            && !ambiguous_declarations.contains(dependency.manifest_name())
         {
             targets.entry(variable).or_default().push(new_version);
         }
@@ -296,7 +299,11 @@ impl ManifestWriter {
 
         let parsed_dependencies = parser.parse(body)?;
         let ambiguous_declarations = duplicate_names(&parsed_dependencies);
-        let ambiguous_variables = ambiguous_variables(&parsed_dependencies, manifest_result);
+        let ambiguous_variables = ambiguous_variables(
+            &parsed_dependencies,
+            manifest_result,
+            &ambiguous_declarations,
+        );
 
         // 更新は順番に適用する
         let mut current_content = body.to_string();
@@ -1110,6 +1117,87 @@ android-library = { id = "com.android.library", version.ref = "agp" }
         let updated = fs::read_to_string(path).unwrap();
         assert!(updated.contains("agp = \"9.4.1\""));
         assert!(updated.contains("version.ref = \"agp\""));
+    }
+
+    #[test]
+    fn catalog_updates_a_plugin_and_its_marker_with_the_same_ref_once() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = r#"[versions]
+ksp = "2.3.4"
+
+[libraries]
+marker = { group = "com.example.ksp", name = "com.example.ksp.gradle.plugin", version.ref = "ksp" }
+
+[plugins]
+ksp = { id = "com.example.ksp", version.ref = "ksp" }
+"#;
+        let path = temp_dir.path().join("libs.versions.toml");
+        fs::write(&path, content).unwrap();
+        let parser = crate::manifest::GradleVersionCatalogParser;
+        let mut manifest = ManifestUpdateResult::new(&path, Language::Java);
+        let dependencies = parser.parse(content).unwrap();
+        assert_eq!(dependencies.len(), 1);
+        assert_eq!(dependencies[0].variable_name.as_deref(), Some("ksp"));
+        manifest.add_result(UpdateResult::update(dependencies[0].clone(), "2.3.16"));
+
+        let result = ManifestWriter::new(false)
+            .apply_updates(&manifest, &parser)
+            .unwrap();
+        assert_eq!(result.updates_applied, 1);
+        assert!(result.failed_updates.is_empty());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            content.replace("2.3.4", "2.3.16")
+        );
+    }
+
+    #[test]
+    fn catalog_protects_every_ref_of_an_ambiguous_coordinate() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = r#"[versions]
+old = "1.0.0"
+new = "1.0.0"
+independent = "1.1.0"
+
+[libraries]
+api = { module = "com.example:api", version.ref = "old" }
+api-new = { module = "com.example:api", version.ref = "new" }
+first = { module = "com.example:first", version.ref = "old" }
+second = { module = "com.example:second", version.ref = "new" }
+other = { module = "com.example:other", version.ref = "independent" }
+"#;
+        let path = temp_dir.path().join("libs.versions.toml");
+        fs::write(&path, content).unwrap();
+        let parser = crate::manifest::GradleVersionCatalogParser;
+        let mut manifest = ManifestUpdateResult::new(&path, Language::Java);
+        let mut dependencies = parser.parse(content).unwrap();
+        dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(dependencies.len(), 5);
+        for dependency in dependencies {
+            manifest.add_result(UpdateResult::update(dependency, "2.0.0"));
+        }
+
+        for dry_run in [true, false] {
+            let result = ManifestWriter::new(dry_run)
+                .apply_updates(&manifest, &parser)
+                .unwrap();
+            assert_eq!(result.updates_applied, 1);
+            assert_eq!(result.errors.len(), 3);
+            assert_eq!(
+                result
+                    .failed_updates
+                    .iter()
+                    .map(|failure| failure.index)
+                    .collect::<Vec<_>>(),
+                [0, 1, 2, 4]
+            );
+            let expected = if dry_run {
+                content.to_string()
+            } else {
+                content.replace("1.1.0", "2.0.0")
+            };
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
     }
 
     #[test]
