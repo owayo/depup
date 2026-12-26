@@ -574,6 +574,8 @@ For confirmed age violations, depup prints manual rebuild commands: `pnpm clean 
 
 #### Auditing `Cargo.lock` (Rust)
 
+depup uses the same `cargo` executable to update, audit and roll back each lockfile. On Windows, the audit keeps using the executable chosen from `PATH` for the update, even if another `cargo.exe` sits next to `depup.exe`.
+
 Both `--install` and `--install --refresh-lock` audit new Git dependencies in the final lock, including transitive dependencies. Entries with an unchanged package name, version, URL, reference and SHA are left alone. If a newly resolved commit or tag is too recent or its date cannot be verified, depup restores the affected manifests and lock and exits with code 2 unless an [exemption](configuration.md#cargo-git-dependencies) applies.
 
 For Rust, depup checks all crates.io versions in the final `Cargo.lock`, including unchanged direct and transitive dependencies. It first rolls back newly resolved violations where the original manifest constraints and the pre-install minimum permit it, then performs a separate read-only verification of every final locked version:

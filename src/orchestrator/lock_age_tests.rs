@@ -5,6 +5,46 @@ use crate::test_support::local_registry::{LocalRegistry, TestProject};
 use chrono::{DateTime, TimeZone, Utc};
 use clap::Parser;
 
+// #330。install 後に選択済みの実行ファイルが消えても、別の cargo で監査を続けない。
+#[tokio::test]
+async fn a_missing_prepared_cargo_stops_the_audit_instead_of_searching_again() {
+    let registry = LocalRegistry::new();
+    registry.publish("library", "1.0.0", &[]);
+    let project = TestProject::new(&registry, &manifest("library = '1'\n"));
+    project.cargo_ok(&["generate-lockfile"]);
+    let orchestrator = Orchestrator::new(CliArgs::parse_from(["depup"])).unwrap();
+    orchestrator.versions.cache.lock().await.insert(
+        (Language::Rust, "library".into()),
+        vec![VersionInfo::new("1.0.0", old())],
+    );
+    let cargo = CargoAnchor {
+        cwd: project.path().into(),
+        program: project.path().join("missing-cargo"),
+    };
+    let policy = AgePolicy {
+        min_age: Some(Duration::from_secs(86400)),
+        evaluated_at: cutoff(),
+        exemptions: Default::default(),
+    };
+    let (audit, _) = orchestrator
+        .enforce_lock_age_rust_tracked(
+            &cargo,
+            &policy,
+            &RegistryLockEntries::new(),
+            &Default::default(),
+            &PreferredVersions::new(),
+            None,
+        )
+        .await;
+    assert!(
+        audit
+            .problems
+            .iter()
+            .any(|error| error.contains("missing-cargo")),
+        "{audit:?}"
+    );
+}
+
 #[tokio::test]
 async fn unchanged_lock_detects_a_previously_incomplete_rollback() {
     let registry = LocalRegistry::new();
