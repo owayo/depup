@@ -1,14 +1,11 @@
-//! Git の日時はコミット・注釈付きタグ・GitHub Release の一番新しいもの。
+//! Git の待機期間には GitHub の Release 公開日時か署名の検証日時を必須とする。
 //! 取得した日時だけを共有し、例外と境界は利用するプロジェクトごとに判定する。
-use super::{GitRemote, LS_REMOTE_TIMEOUT, is_allowed_git_url, ls_remote_ssh_command};
+use super::{GitRemote, is_allowed_git_url};
 use crate::registry::{GitHubTagsAdapter, is_valid_registry_id_segment, owners};
 use crate::update::{AgeExemption, AgeExemptions, Source};
 use chrono::{DateTime, Utc};
-use std::{collections::HashMap, path::Path, sync::Arc};
-use tokio::{
-    process::Command,
-    sync::{Mutex, OnceCell},
-};
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::{Mutex, OnceCell};
 
 type Date = DateTime<Utc>;
 type Entry = Arc<OnceCell<Option<Date>>>;
@@ -117,6 +114,10 @@ impl GitRemote {
         if let Some(evidence) = rules.package_or_owner(source, name, version) {
             return GitAge::Exempt(evidence);
         }
+        // Git 自体に記録された日時は作成者が指定できる。ほかのホストは明示例外だけ。
+        let Some(repo) = repo else {
+            return GitAge::Unknown;
+        };
         let target = Target {
             url: url.to_owned(),
             sha,
@@ -145,36 +146,13 @@ impl GitRemote {
                 } else {
                     None
                 };
-                if let Some(repo) = repo {
-                    github
-                        .git_date(
-                            &repo,
-                            &target.sha,
-                            tag.as_ref().map(|(name, obj)| (*name, obj.as_str())),
-                        )
-                        .await
-                } else {
-                    let mut sha = target.sha;
-                    if !full_sha(&sha) {
-                        // fetch は短縮形を受け付けない。広告された参照だけから一意に復元する。
-                        let refs = self.fetch(url).await.ok()?;
-                        let mut matches = refs
-                            .head
-                            .iter()
-                            .chain(refs.heads.values())
-                            .chain(refs.tags.values())
-                            .filter(|s| full_sha(s) && s.starts_with(&sha));
-                        let first = matches.next()?;
-                        if matches.any(|s| s != first) {
-                            return None;
-                        }
-                        sha = first.clone();
-                    }
-                    let object = tag.as_ref().map_or(sha.as_str(), |(_, obj)| obj.as_str());
-                    tokio::time::timeout(LS_REMOTE_TIMEOUT, fetch_date(url, &sha, object))
-                        .await
-                        .ok()?
-                }
+                github
+                    .git_date(
+                        &repo,
+                        &target.sha,
+                        tag.as_ref().map(|(name, obj)| (*name, obj.as_str())),
+                    )
+                    .await
             })
             .await;
         match *date {
@@ -182,79 +160,6 @@ impl GitRemote {
             Some(date) => GitAge::TooNew(date),
             None => GitAge::Unknown,
         }
-    }
-}
-
-/// 作業ツリーにも利用者のオブジェクト DB にも書き込まない。
-async fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new("git");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_NAMESPACE",
-        "GIT_SHALLOW_FILE",
-        "GIT_QUARANTINE_PATH",
-    ] {
-        command.env_remove(key);
-    }
-    if let Some(ssh) = ls_remote_ssh_command().await {
-        command.env("GIT_SSH_COMMAND", ssh);
-    }
-    let output = command
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
-}
-
-async fn fetch_date(url: &str, sha: &str, object: &str) -> Option<Date> {
-    let temp = tempfile::tempdir().ok()?;
-    let dir = temp.path();
-    let format = if sha.len() == 64 {
-        "--object-format=sha256"
-    } else {
-        "--object-format=sha1"
-    };
-    git(dir, &["init", "--bare", "--quiet", "--template=", format]).await?;
-    let refspec = format!("{object}:refs/tags/depup");
-    git(
-        dir,
-        &[
-            "fetch",
-            "--quiet",
-            "--depth=1",
-            "--filter=tree:0",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--",
-            url,
-            &refspec,
-        ],
-    )
-    .await?;
-    let data = git(dir, &["for-each-ref",
-        "--format=%(objecttype) %(objectname) %(creatordate:unix) %(*objecttype) %(*objectname) %(*committerdate:unix)",
-        "refs/tags/depup"]).await?;
-    let fields = data.split_ascii_whitespace().collect::<Vec<_>>();
-    let date = |s: &str| Date::from_timestamp(s.parse().ok()?, 0);
-    match fields.as_slice() {
-        ["commit", id, timestamp] if *id == sha && sha == object => date(timestamp),
-        ["tag", id, tagged, "commit", target, committed] if *id == object && *target == sha => {
-            Some(date(tagged)?.max(date(committed)?))
-        }
-        _ => None,
     }
 }
 
@@ -299,7 +204,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_dates_cover_release_annotation_and_commit_even_after_a_tag_moves() {
+    async fn github_tags_require_a_release_and_check_the_target_and_latest_date() {
         let api = GitHubTagsAdapter::for_test(serve_routes(vec![
             (
                 "/repos/example/lib/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -317,6 +222,11 @@ mod tests {
                 r#"{"published_at":"2025-03-01T00:00:00Z"}"#,
             ),
             (
+                "/repos/example/lib/releases/tags/v1.1.0",
+                OK,
+                r#"{"published_at":"2024-12-01T00:00:00Z"}"#,
+            ),
+            (
                 "/repos/example/lib/releases/tags/v2.0.0",
                 OK,
                 r#"{"published_at":null}"#,
@@ -328,14 +238,24 @@ mod tests {
             ),
         ]));
         let date = |month| format!("2025-{month:02}-01T00:00:00Z").parse::<Date>().ok();
-        assert_eq!(api.git_date("example/lib", SHA, None).await, date(1));
+        assert_eq!(api.git_date("example/lib", SHA, None).await, None);
         assert_eq!(
             api.git_date("example/lib", SHA, Some(("v0.1.0", SHA)))
+                .await,
+            None
+        );
+        assert_eq!(
+            api.git_date("example/lib", SHA, Some(("v0.1.0", TAG)))
+                .await,
+            None
+        );
+        assert_eq!(
+            api.git_date("example/lib", SHA, Some(("v1.1.0", SHA)))
                 .await,
             date(1)
         );
         assert_eq!(
-            api.git_date("example/lib", SHA, Some(("v0.1.0", TAG)))
+            api.git_date("example/lib", SHA, Some(("v1.1.0", TAG)))
                 .await,
             date(2)
         );
@@ -354,6 +274,57 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn github_untagged_commit_needs_verification_and_both_dates_to_pass() {
+        let api = GitHubTagsAdapter::for_test(serve_routes(vec![
+            (
+                "/repos/example/lib/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                OK,
+                r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2020-01-01T00:00:00Z"},"verification":{"verified":true,"verified_at":"2025-02-01T00:00:00Z"}}}"#,
+            ),
+            (
+                "/repos/example/lib/commits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                OK,
+                r#"{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commit":{"committer":{"date":"2025-02-01T00:00:00Z"},"verification":{"verified":true,"verified_at":"2020-01-01T00:00:00Z"}}}"#,
+            ),
+            (
+                "/repos/example/lib/commits/ccccccc",
+                OK,
+                r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc","commit":{"committer":{"date":"2020-01-01T00:00:00Z"},"verification":{"verified":false,"verified_at":"2020-01-01T00:00:00Z"}}}"#,
+            ),
+            (
+                "/repos/example/lib/commits/ddddddd",
+                OK,
+                r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd","commit":{"committer":{"date":"2020-01-01T00:00:00Z"},"verification":{"verified":true,"verified_at":null}}}"#,
+            ),
+            (
+                "/repos/example/lib/commits/eeeeeee",
+                OK,
+                r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","commit":{"committer":{"date":"2020-01-01T00:00:00Z"},"verification":{"verified":true,"verified_at":"invalid"}}}"#,
+            ),
+        ]));
+        let remote = GitRemote::new();
+        let rules = AgeExemptions::default();
+        let date: Date = "2025-02-01T00:00:00Z".parse().unwrap();
+        for sha in [SHA, TAG] {
+            let cutoff = date - chrono::Duration::seconds(1);
+            assert_eq!(
+                remote.age(&api, &rules, cutoff, URL, sha, None).await,
+                GitAge::TooNew(date)
+            );
+            assert_eq!(
+                remote.age(&api, &rules, date, URL, sha, None).await,
+                GitAge::Eligible(date)
+            );
+        }
+        for sha in ["ccccccc", "ddddddd", "eeeeeee"] {
+            assert_eq!(
+                remote.age(&api, &rules, date, URL, sha, None).await,
+                GitAge::Unknown
+            );
+        }
     }
 
     #[tokio::test]

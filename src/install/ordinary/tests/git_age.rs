@@ -40,10 +40,10 @@ impl Repo {
         git(&["commit", "--allow-empty", "-m", "old"], OLD);
         let old = git(&["rev-parse", "HEAD"], OLD);
         git(&["tag", "v1.0.0"], OLD);
-        git(&["tag", "-a", "v1.1.0", "-m", "eligible"], OLD);
+        git(&["tag", "-a", "v1.1.0", "-m", "old tag"], OLD);
         git(&["tag", "-a", "v1.2.0", "-m", "new tag on old commit"], NEW);
         git(&["commit", "--allow-empty", "-m", "young"], NEW);
-        git(&["tag", "v1.3.0"], NEW);
+        git(&["tag", "-a", "v1.3.0", "-m", "backdated", &old], OLD);
         let head = git(&["rev-parse", "HEAD"], NEW);
         let url = reqwest::Url::from_directory_path(dir.path())
             .unwrap()
@@ -63,7 +63,7 @@ fn config(repo: &Repo, trusted: bool) -> Option<crate::global_config::GlobalConf
 }
 
 #[tokio::test]
-async fn git_age_selects_mature_tag_and_reports_pinned_hash_without_rewriting_it() {
+async fn git_age_cannot_use_backdated_local_tags_or_commits_without_an_exemption() {
     let repo = Repo::new();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("Cargo.toml");
@@ -103,28 +103,35 @@ default={{git='{url}'}}
                 .unwrap()
         };
         let guarded = !trusted && !no_age;
-        assert!(
-            matches!(get("tagged"),UpdateResult::Update {new_version,age_exemption,..}
-            if new_version == if guarded {"v1.1.0"} else {"v1.3.0"} && age_exemption.is_some()==trusted),
-            "{items:?}"
-        );
-        for name in ["fixed", "short"] {
+        if guarded {
+            for name in ["tagged", "fixed", "short", "older", "moving", "default"] {
+                assert!(
+                    matches!(
+                        get(name),
+                        UpdateResult::Skip {
+                            reason: SkipReason::ReleaseDateUnknown(_),
+                            ..
+                        }
+                    ),
+                    "{items:?}"
+                );
+            }
+        } else {
             assert!(
-                matches!(get(name),UpdateResult::Skip{reason,age_exemption,..}
-                if *reason == if guarded {SkipReason::CurrentVersionTooRecent} else {SkipReason::Pinned}
-                && age_exemption.is_some()==trusted),
+                matches!(get("tagged"),UpdateResult::Update {new_version,age_exemption,..}
+                if new_version == "v1.3.0" && age_exemption.is_some()==trusted),
                 "{items:?}"
             );
-        }
-        assert!(matches!(
-            get("older"),
-            UpdateResult::Skip {
-                reason: SkipReason::Pinned,
-                ..
+            for name in ["fixed", "short", "older"] {
+                assert!(
+                    matches!(get(name),UpdateResult::Skip{reason: SkipReason::Pinned,age_exemption,..}
+                    if age_exemption.is_some()==trusted),
+                    "{items:?}"
+                );
             }
-        ));
-        for name in ["moving", "default"] {
-            assert_eq!(get(name).is_update(), !guarded);
+            for name in ["moving", "default"] {
+                assert!(get(name).is_update());
+            }
         }
         let mut buf = Vec::new();
         JsonFormatter::new(Verbosity::Normal)
@@ -137,7 +144,11 @@ default={{git='{url}'}}
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|s| s["name"] == "fixed" && s["reason"] == "current_version_too_recent")
+                    .any(|s| s["name"] == "fixed"
+                        && s["reason"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("release_date_unknown:"))
             );
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
@@ -176,9 +187,17 @@ async fn git_age_audits_actual_new_sha_and_restores_manifest_and_lock() {
         std::fs::write(&path, &original).unwrap();
         std::fs::write(&lock, before).unwrap();
         let args = args(root.path());
+        // マニフェストの更新先だけを許可し、別の参照で入った推移依存は監査する。
+        let config = config(&repo, trusted).unwrap_or_else(|| {
+            toml::from_str(&format!(
+                "[age_exempt.git]\npackages=[{{name='{}',version='v1.3.0'}}]",
+                repo.url
+            ))
+            .unwrap()
+        });
         let orchestrator = Orchestrator::new(args.clone())
             .unwrap()
-            .with_global_config(config(&repo, trusted));
+            .with_global_config(Some(config));
         let mut result = orchestrator.run().await;
         assert_eq!(
             result.summary.total_updates(),

@@ -92,7 +92,7 @@ depup --github-actions
 - `uses: ./path` の参照先はたどりません。`./` は実行時の作業ディレクトリが基準で、指定したルートと一致するとは限らないためです。ほかの場所にあるアクション定義は、`depup --github-actions tools/setup` のようにそのディレクトリを対象に指定します。このとき、待機期間などの設定は指定したディレクトリを基準に解決します。リポジトリのルートと同じ期間にするには `--age` で明示してください。
 - 対象の場所にあるディレクトリや定義ファイルがリンクの場合と、同じディレクトリに `action.yml` と `action.yaml` の両方がある場合は、どのファイルも書き換えずに終了コード `2` で終わります。固定漏れを残したまま成功にしないためです。
 - `runs.steps` があるのに `runs.using` が `composite` でない定義は書き換えず、`skipped: runs.using is not composite` と報告します。JavaScript と Docker のアクション定義には固定する参照がありません。
-- 通常の [age 設定](configuration.ja.md) が適用されます。たとえば `--age 2w` では、リリースの公開とコミットの両方から 2 週間以上たった版を選びます。GitHub Release がない場合は、そのコミットを指す注釈付きタグの作成日時を使います。公開日が分からない軽量タグは待機期間を確認できないため除外します。条件を満たす安定版がなければ変更しません。
+- 通常の [age 設定](configuration.ja.md) が適用されます。たとえば `--age 2w` では、GitHub Release の公開とコミットの両方から 2 週間以上たった版を選びます。age が有効な場合、GitHub Release の公開日 (`published_at`) が分からないタグを使うには、注釈付きでも age の例外設定が必要です。条件を満たす安定版がなければ変更しません。
 - GitHub API の認証には `GITHUB_TOKEN` または `GH_TOKEN` を使えます。このモードでは OSV 照会やパッケージマネージャーの実行は行いません。
 
 ### ジョブとサービスのイメージ
@@ -235,15 +235,17 @@ path 依存（`{ path = "../common" }`）は、公開用に `version` を併記�
 
 crates.io の版の一覧と公開日は、cargo と同じ[公式の sparse index](https://doc.rust-lang.org/cargo/reference/registry-index.html) から取得します。sparse index は並列に取得できます。depup はマニフェストをまたいで最大 16 件の依存の版を同時に取得し、crates.io からは同時に最大 8 件を取得します。index を取得できない場合と、内容から一覧を確定できない場合（yank されていない版の公開日の欠落など）は、再試行も含めて 1 秒に 1 回までに抑えた crates.io API を使います。グローバル設定の `[age_exempt]` で公開者の例外を設定している場合は、版ごとの公開者を確認できる API だけで一覧を取得します。index の公開日は秒単位です。`[age_exempt.crates-io]` の `owners` を使う場合は、待機期間にかかる版があるときに所有者一覧を同じレート制限で照会します。
 
-Cargo の Git 依存にも `--age` が効きます。ブランチやタグは `git ls-remote` で解決します。判定にはコミット日時（committer）、注釈付きタグの作成日時、該当する GitHub Release の公開日のうち最も新しい日時を使います。軽量タグには作成日時がなく、Git の日時は作成者が設定できるため、リモートで初めて公開された日時は保証できません。
+Cargo の Git 依存にも `--age` が効きます。ブランチやタグは `git ls-remote` で解決し、日時は GitHub API で確認します。
 
-GitHub では API を使い、他のホストでは一時的な bare リポジトリに対象オブジェクトを浅く取得します。日時を確認できない場合は更新を見送ります。例外は[配布元ごとの設定](configuration.ja.md#cargo-の-git-依存)で指定できます。
+- GitHub のタグには、GitHub Release の公開日 (`published_at`) が必要です。公開日とコミット日時 (committer)、注釈付きタグならその作成日時 (tagger) のうち、最も新しい日時を使います。
+- ブランチ、既定ブランチ、固定リビジョンでは、GitHub がコミットの署名を検証済み (`commit.verification.verified = true`) で、検証日時 (`verified_at`) が記録されている必要があります。検証日時とコミット日時のうち遅い方を使います。検証日時からは、そのコミットが初めてブランチに入った日時までは分かりません。
+- Git に記録される日時は作成者が過去に設定できます。GitHub 以外の取得元や、GitHub で必要な日時を確認できない場合は公開日不明として更新を見送ります。例外は[配布元ごとの設定](configuration.ja.md#cargo-の-git-依存)で指定できます。
 
 | 指定 | 動作 |
 |------|------|
-| `tag` | 待機期間を満たす安定版 SemVer タグへ更新する。新しすぎる場合は新しい順に最大 20 件を確認する。最新の安定タグが `--max-change` の上限を超える場合は `max-change=<LEVEL>` としてスキップし、上限内の古いタグは候補にしない |
+| `tag` | 待機期間を満たす安定版 SemVer タグへ更新する。新しすぎる場合は新しい順に最大 20 件を確認し、公開日不明のタグに当たったら更新を見送る。最新の安定タグが `--max-change` の上限を超える場合は `max-change=<LEVEL>` としてスキップし、上限内の古いタグは候補にしない |
 | `branch`、または指定なし（デフォルトブランチ） | 待機期間を満たす先頭コミットが `Cargo.lock` の記録と異なるとき、または記録がないときに、更新として報告する。`Cargo.toml` は書き換えず、新しいコミットは `--install` で実行する `cargo update` がロックファイルに取り込む。`--install` を付けなければ何も書き込まない |
-| `rev` | `--include-pinned` を付けてもハッシュは固定。指定コミットが新しすぎるときや短縮 SHA を解決できないときは理由を表示する |
+| `rev` | `--include-pinned` を付けてもハッシュは固定。指定コミットが新しすぎるときや日時を確認できないときは理由を表示する |
 
 `tag` の書き換えは、バージョンの書き換えと同じ依存テーブルと `[patch.<registry>]` / `[patch.<registry>.<package>]` に限り、inline table でも複数行テーブルでも単一引用符・二重引用符を保ちます。Git 依存には OSV チェックを適用しません。`git ls-remote` に失敗した依存はスキップするだけで、終了コードは変えません。`git ls-remote` が端末で認証やホスト鍵の確認を求めることはありません。ssh の起動方法を `GIT_SSH`・`GIT_SSH_COMMAND`・`core.sshCommand` のどれでも決めていなければ `ssh -o BatchMode=yes` を使うので、確認が要るリモートはすぐに失敗します。
 
@@ -393,7 +395,7 @@ Swift で対象になるのは、GitHub の URL で指定し、バージョン�
 - URL は、HTTPS、scp 形式の SSH（`git@github.com:owner/repo.git`）、標準の SSH（`ssh://git@github.com/owner/repo.git`）、GitHub の SSH over 443（`ssh://git@ssh.github.com:443/owner/repo.git`）を解析します。
 - GitHub のタグは `v1.2.3` と `V1.2.3` の両方を認識します。`Package.swift` の version requirement 文字列は、厳格な SemVer（`X.Y.Z`、先頭ゼロなし）として検証します。
 - Swift パッケージごとに GitHub のタグを 1 ページ 100 件、最大 50 ページまで取得します。スナップショットのタグが数千件並んだ後にあるリリースも見つけられます。50 ページ目に続きがある場合は `GitHub tag list truncated` と報告し、その依存は更新しません。
-- タグの一覧には日付がないので、age フィルターはタグの GitHub Release の `published_at` を取得します。Release の無いタグは、注釈付きタグの作成日時を使います。軽量タグには日付がありません。同じ版を表すタグが複数ある場合 (`1.2`、`v1.2.0`、`1.2.0`) は、SwiftPM が選ぶタグ (`.` で区切った数が多いもの、同じなら `v` の無いもの) を使います。それでも順位が同じタグが残る場合 (`1.2.0` と `V1.2.0`) は、その版を日付なしとします。[age フィルター](usage.ja.md#age-フィルター)を参照してください。
+- タグの一覧には日付がないので、age フィルターはタグの GitHub Release の `published_at` を取得します。公開済みの Release がないタグは、注釈付きでも公開日不明とします。同じ版を表すタグが複数ある場合 (`1.2`、`v1.2.0`、`1.2.0`) は、SwiftPM が選ぶタグ (`.` で区切った数が多いもの、同じなら `v` の無いもの) を使います。それでも順位が同じタグが残る場合 (`1.2.0` と `V1.2.0`) は、その版を日付なしとします。[age フィルター](usage.ja.md#age-フィルター)を参照してください。
 - SwiftPM が Semantic Versioning 2.0.0 に従うのに合わせて、プレリリース識別子（`1.0.0-beta.1`）、ビルドメタデータ（`1.0.0+build.123`）、その両方を含む形式（`1.0.0-rc.1+sha.abc`）も解析・更新します。
 - `.package(...)` の末尾に `traits: [...]`（SPM 6.1 の Package Traits）や `moduleAliases: [...]` のような引数があっても、version requirement だけを置き換え、ほかの引数は保ちます。
 - `//` の行コメントや `/* ... */` のブロックコメントの中にある依存宣言は無視します。
