@@ -23,7 +23,9 @@ const PUBLICATION_CONCURRENCY: usize = 8;
 
 mod osv_baseline;
 mod targets;
-pub(crate) use osv_baseline::{osv_direct_baselines, osv_lock_snapshot, osv_packages};
+pub(crate) use osv_baseline::{
+    BaselineCache, osv_direct_baselines, osv_lock_snapshot, osv_packages,
+};
 pub use targets::verify_pnpm_update_targets;
 pub(crate) use targets::{DirectEdges, target_failures};
 
@@ -343,7 +345,22 @@ async fn verify_pnpm_registry_sources(
     if snapshot.packages.is_empty() {
         return Ok(());
     }
-    let default = read_pnpm_registry(directory, program, "registry", deadline)
+    // まとめて取得できない版では従来のキー別照会で検証する。
+    let listed = pnpm_registries(directory, program, deadline).await;
+    let registry = |key: String| {
+        let listed = listed.as_ref();
+        async move {
+            if let Some(values) = listed {
+                return match values.get(&key) {
+                    Some(Value::String(value)) => Ok(Some(value.clone())),
+                    None | Some(Value::Null) => Ok(None),
+                    _ => Err("unsupported registry configuration".to_string()),
+                };
+            }
+            read_pnpm_registry(directory, program, &key, deadline).await
+        }
+    };
+    let default = registry("registry".into())
         .await
         .and_then(|value| value.ok_or_else(|| "effective npm registry is unavailable".to_string()));
     let scopes: BTreeSet<String> = snapshot
@@ -357,7 +374,7 @@ async fn verify_pnpm_registry_sources(
         .collect();
     let mut evidence = BTreeMap::new();
     for scope in scopes {
-        let registry = read_pnpm_registry(directory, program, &scope, deadline)
+        let registry = registry(scope.clone())
             .await
             .and_then(|value| value.map(Ok).unwrap_or_else(|| default.clone()));
         evidence.insert(
@@ -404,6 +421,43 @@ async fn verify_pnpm_registry_sources(
     Ok(())
 }
 
+fn config_warnings_only(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().all(|line| {
+        let line = line.trim();
+        line.is_empty()
+            || line.starts_with("npm warn Unknown project config ")
+            || line.starts_with("npm warn Unknown env config ")
+    })
+}
+
+async fn pnpm_registries(
+    directory: &Path,
+    program: &Path,
+    deadline: Instant,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .current_dir(directory)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    command.args(["config", "list", "--json"]);
+    let output = tokio::time::timeout_at(
+        deadline.min(Instant::now() + Duration::from_secs(10)),
+        command.output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() || !config_warnings_only(&output.stderr) {
+        return None;
+    }
+    // 設定の一覧には認証情報も含まれる。診断やキャッシュには渡さない。
+    let mut entries: serde_json::Map<String, Value> =
+        serde_json::from_slice(&output.stdout).ok()?;
+    entries.retain(|key, _| key == "registry" || key.ends_with(":registry"));
+    entries.contains_key("registry").then_some(entries)
+}
+
 async fn read_pnpm_registry(
     directory: &Path,
     program: &Path,
@@ -413,6 +467,9 @@ async fn read_pnpm_registry(
     let mut command = tokio::process::Command::new(program);
     command
         .current_dir(directory)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    command
         .args(["config", "get", key, "--json"])
         .kill_on_drop(true);
     let output = tokio::time::timeout_at(
@@ -422,7 +479,7 @@ async fn read_pnpm_registry(
     .await
     .map_err(|_| "effective registry verification timed out".to_string())?
     .map_err(|error| format!("effective registry verification failed: {error}"))?;
-    if !output.status.success() || !output.stderr.is_empty() {
+    if !output.status.success() || !config_warnings_only(&output.stderr) {
         return Err("effective registry configuration could not be verified".into());
     }
     parse_pnpm_registry_output(&output.stdout)
@@ -478,13 +535,11 @@ async fn list_pnpm_lockfile(
     deadline: Instant,
 ) -> Result<(Value, Vec<u8>), String> {
     let mut command = tokio::process::Command::new(program);
-    command.current_dir(directory).args([
-        "list",
-        "--depth",
-        "Infinity",
-        "--lockfile-only",
-        "--json",
-    ]);
+    command
+        .current_dir(directory)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    command.args(["list", "--depth", "Infinity", "--lockfile-only", "--json"]);
     if directory.join("pnpm-workspace.yaml").exists() {
         command.args(["--recursive", "--include-workspace-root"]);
     }

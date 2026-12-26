@@ -131,7 +131,12 @@ async fn exhausted_osv_candidates_report_current_advisories_and_age_waiting_safe
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("no eligible update without known vulnerabilities"));
         assert!(output.contains("library manifest baseline remains at 1.0.0"));
-        assert!(output.contains("current version has known vulnerabilities (TEST-ADVISORY)"));
+        if verbosity == Verbosity::Verbose {
+            assert!(output.contains("current version has known vulnerabilities (TEST-ADVISORY)"));
+        } else {
+            assert!(output.contains("OSV excluded 2 candidate versions, newest 1.0.2"));
+            assert!(!output.contains("TEST-ADVISORY"));
+        }
         assert!(output.contains(
             "1.0.3 has no known vulnerabilities; satisfies --age at 2024-06-06T12:00:00+00:00"
         ));

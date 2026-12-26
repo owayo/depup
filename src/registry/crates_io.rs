@@ -382,6 +382,12 @@ impl CratesIoAdapter {
         self
     }
 
+    /// 直接依存の確認では、現在版や更新幅の制約が分かる段階まで照会を遅らせる。
+    pub(crate) fn defer_owners(mut self) -> Self {
+        self.owners = None;
+        self
+    }
+
     /// 監査する版がすべて期限内なら所有者 API は不要。API の送信間隔は通常の版取得と共有する。
     async fn check_owners(&self, name: &str, versions: &[VersionInfo], locked: &[String]) {
         if let Some((cache, cutoff)) = &self.owners

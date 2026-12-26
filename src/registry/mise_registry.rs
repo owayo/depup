@@ -316,6 +316,9 @@ impl MiseAdapter {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let message = stderr.trim();
+            if is_untrusted_config(message) {
+                return Err(RegistryError::MiseConfigUntrusted);
+            }
             // mise のレジストリに無いツールは "not found in mise tool registry"
             if message.contains("not found in mise tool registry") {
                 return Err(RegistryError::PackageNotFound {
@@ -338,6 +341,19 @@ impl MiseAdapter {
 
         parse_ls_remote_json(package, &String::from_utf8_lossy(&output.stdout))
     }
+}
+
+fn is_untrusted_config(message: &str) -> bool {
+    message.contains("not trusted") && message.contains("mise trust")
+}
+
+#[cfg(test)]
+#[test]
+fn trust_diagnostic_can_be_on_the_second_line() {
+    assert!(is_untrusted_config(
+        "parse error\nConfig files are not trusted. Trust them with mise trust"
+    ));
+    assert!(!is_untrusted_config("parse error"));
 }
 
 /// 複数行のエラー出力から先頭行だけを取り出す (メッセージが長くなりすぎるのを防ぐ)

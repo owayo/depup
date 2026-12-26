@@ -22,6 +22,7 @@ mod age;
 mod cargo_requirements;
 mod git;
 mod github_actions;
+pub mod lock_audit;
 mod node_preflight;
 mod osv_policy;
 pub(crate) mod osv_report;
@@ -134,6 +135,8 @@ where
 
 /// check の段で、依存を確かめる前にマニフェストの順に済ませた準備。
 struct PreparedManifest<'a> {
+    age_seconds: Option<u64>,
+    age_source: String,
     info: &'a ManifestInfo,
     judge: UpdateJudge,
     adapter: Arc<dyn RegistryAdapter + Send + Sync>,
@@ -191,6 +194,7 @@ pub struct Orchestrator {
     evaluated_at: chrono::DateTime<chrono::Utc>,
     /// レジストリリクエスト用HTTPクライアント
     client: HttpClient,
+    node_baselines: crate::node_lock::BaselineCache,
     pypi_releases: tokio::sync::Mutex<BTreeMap<(String, bool), Arc<crate::registry::PypiReleases>>>,
     /// crates.io の 1 リクエスト/秒 間隔を実行全体で共有する状態。
     /// アダプタごとに持たせるとマニフェスト境界やフェーズ境界で間隔がリセットされる
@@ -419,7 +423,7 @@ impl Orchestrator {
         let client =
             HttpClient::new().map_err(|e| OrchestratorError::HttpClientError(e.to_string()))?;
 
-        let osv_checker = if args.osv {
+        let osv_checker = if args.osv || args.audit_lock {
             Some(OsvChecker::new().map_err(OrchestratorError::HttpClientError)?)
         } else {
             None
@@ -429,6 +433,7 @@ impl Orchestrator {
             args,
             evaluated_at: chrono::Utc::now(),
             client,
+            node_baselines: Default::default(),
             pypi_releases: Default::default(),
             crates_io_rate_limit: Arc::new(CratesIoRateLimit::new()),
             versions: crate::registry::versions::VersionFetcher::new(
@@ -604,8 +609,35 @@ impl Orchestrator {
         // registry 経由のフェッチ
         let versions = match self.fetch_versions(adapter, &dep.name).await {
             Ok(versions) => versions,
-            Err(error) => return Prepared::Done(OnePassResult::fetch_failed(dep, error)),
+            Err(error) => {
+                let mut result = OnePassResult::fetch_failed(dep, error.to_string());
+                if matches!(error, crate::error::RegistryError::MiseConfigUntrusted) {
+                    result.fetch_error = Some(FetchFailure::MiseConfigUntrusted);
+                }
+                return Prepared::Done(result);
+            }
         };
+        // 一覧のキャッシュは共有しても、所有者の確認はこの宣言の候補と待機期間で決める。
+        if dep.language == Language::Rust
+            && judge.age_cutoff().is_some()
+            && judge
+                .age_exemptions()
+                .wants_owners(crate::update::Source::CratesIo, &dep.name)
+            && judge
+                .release_date_candidates(&dep, &versions)
+                .within
+                .iter()
+                .any(|v| !judge.admits_age(&dep, v))
+        {
+            crate::registry::owners::prepare(
+                judge.age_exemptions(),
+                &self.client,
+                &self.crates_io_rate_limit,
+                crate::update::Source::CratesIo,
+                &dep.name,
+            )
+            .await;
+        }
         let versions = match self
             .resolve_java_release_dates(&dep, adapter, judge, versions)
             .await
@@ -736,6 +768,24 @@ impl Orchestrator {
             return crate::submodules::run(&self.args).await;
         }
         if self.args.github_actions {
+            let scope = age::project_scope_root(&self.args.path);
+            let dir = self
+                .args
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| self.args.path.clone());
+            for parent in dir.ancestors().take_while(|p| p.starts_with(&scope)) {
+                if let Err(message) = age::validate_scope(parent) {
+                    return OrchestratorResult {
+                        summary: UpdateSummary::new(self.args.dry_run),
+                        errors: vec![OrchestratorError::ManifestParseError {
+                            path: parent.display().to_string(),
+                            message,
+                        }],
+                        write_results: Vec::new(),
+                    };
+                }
+            }
             let (filter, notices) = self.build_filter_for(&self.args.path);
             if !self.args.quiet {
                 for notice in notices {
@@ -992,7 +1042,15 @@ impl Orchestrator {
             let skip_reason = (info.language == Language::Java
                 && GradleFile::of(&info.path) == GradleFile::Wrapper
                 && has_gradle_wrapper_checksum(body))
-            .then_some(SkipReason::GradleWrapperChecksum);
+            .then_some(SkipReason::GradleWrapperChecksum)
+            .or_else(|| {
+                (info.language == Language::NuGet
+                    && info
+                        .path
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("packages.config")))
+                .then_some(SkipReason::NuGetLegacy)
+            });
             let excluded_owner_keys = if self
                 .global_config
                 .as_ref()
@@ -1143,6 +1201,7 @@ impl Orchestrator {
         let mut outcomes = outcomes.into_iter();
         // summary と同じ順に保持し、Tauri の再判定でも同じ judge と lock の基準版を使う。
         let mut checked = Vec::with_capacity(ready.len());
+        let mut reported = HashSet::new();
         for item in prepared {
             let manifest = match item {
                 Ok(manifest) => manifest,
@@ -1153,18 +1212,38 @@ impl Orchestrator {
             };
             let mut manifest_result =
                 ManifestUpdateResult::new(&manifest.info.path, manifest.info.language);
+            manifest_result.age_seconds = manifest.age_seconds;
+            manifest_result.age_source = Some(manifest.age_source.clone());
+            let mut untrusted = false;
             for result in outcomes.by_ref().take(manifest.dependencies.len()) {
-                if let Some(err_msg) = result.fetch_error {
-                    errors.push(OrchestratorError::RegistryError {
-                        package: result.name.clone(),
-                        message: err_msg,
-                    });
+                match result.fetch_error {
+                    Some(FetchFailure::MiseConfigUntrusted) => {
+                        untrusted = true;
+                        continue;
+                    }
+                    Some(FetchFailure::Message(message))
+                        if reported.insert((result.name.clone(), message.clone())) =>
+                    {
+                        errors.push(OrchestratorError::RegistryError {
+                            package: result.name,
+                            message,
+                        });
+                    }
+                    Some(FetchFailure::Message(_)) | None => {}
                 }
                 errors.extend(result.osv_warnings);
                 manifest_result.add_result(result.outcome);
             }
-            summary.add_manifest(manifest_result);
-            checked.push(manifest);
+            // ほかの取得エラーは残すが、未信頼の設定は一部のツールだけでも書き換えない。
+            if untrusted {
+                progress.suspend(|| eprintln!(
+                    "⚠ skipping {}: mise configuration is not trusted. Review it before running `mise trust`.",
+                    crate::user_path::display(&manifest.info.path)
+                ));
+            } else {
+                summary.add_manifest(manifest_result);
+                checked.push(manifest);
+            }
         }
         progress.finish_and_clear();
         self.sync_tauri_if_needed(detected, &checked, progress, summary, errors)
@@ -1191,12 +1270,12 @@ impl Orchestrator {
         } = manifest;
         let osv_baselines = self.osv_baselines(info, &dependencies).await;
         let dir = info.path.parent().unwrap_or(&self.args.path);
-        let (mut filter, policy, notices) =
-            self.manifest_filter(dir, info.language)
-                .map_err(|message| OrchestratorError::ManifestParseError {
-                    path: info.path.display().to_string(),
-                    message,
-                })?;
+        let (mut filter, policy, notices, age_source) = self
+            .manifest_filter_with_source(dir, info.language)
+            .map_err(|message| OrchestratorError::ManifestParseError {
+                path: info.path.display().to_string(),
+                message,
+            })?;
         filter.age_exempt.excluded_owner_keys = excluded_owner_keys;
         if info.language == Language::Python
             && !filter.age_exempt.is_empty()
@@ -1304,6 +1383,8 @@ impl Orchestrator {
                 MiseAdapter::for_project(dir, policy.cutoff())
                     .with_exemptions(filter.age_exempt.clone()),
             )
+        } else if info.language == Language::Rust {
+            Arc::new(self.crates_io_adapter().defer_owners())
         } else if info.language == Language::Java {
             Arc::new(MavenCentralAdapter::for_manifest(
                 self.client.clone(),
@@ -1327,6 +1408,8 @@ impl Orchestrator {
             judge = judge.with_mise_change_limits(limits);
         }
         Ok(PreparedManifest {
+            age_seconds: policy.min_age.map(|age| age.as_secs()),
+            age_source,
             info,
             judge,
             adapter,
@@ -1422,6 +1505,11 @@ impl Orchestrator {
     /// 出す。以前はここで出していたので、マニフェストの数だけ繰り返し、進捗バーと混ざって
     /// いた (#108)。
     fn build_filter_for(&self, dir: &Path) -> (UpdateFilter, Vec<String>) {
+        let (filter, notices, _) = self.filter_with_source(dir);
+        (filter, notices)
+    }
+
+    fn filter_with_source(&self, dir: &Path) -> (UpdateFilter, Vec<String>, String) {
         let mut filter = UpdateFilter::new();
 
         // 言語フィルタ
@@ -1460,7 +1548,7 @@ impl Orchestrator {
             filter = filter.with_max_change(level);
         }
 
-        (filter, notices)
+        (filter, notices, resolved.source)
     }
 
     /// `dir` の `language` のマニフェストを判定するフィルタ (age の設定を反映したもの)、
@@ -1471,11 +1559,23 @@ impl Orchestrator {
         dir: &Path,
         language: Language,
     ) -> Result<(UpdateFilter, AgePolicy, Vec<String>), String> {
-        let (mut filter, notices) = self.build_filter_for(dir);
+        self.manifest_filter_with_source(dir, language)
+            .map(|(filter, policy, notices, _)| (filter, policy, notices))
+    }
+
+    fn manifest_filter_with_source(
+        &self,
+        dir: &Path,
+        language: Language,
+    ) -> Result<(UpdateFilter, AgePolicy, Vec<String>, String), String> {
+        let (mut filter, notices, mut source) = self.filter_with_source(dir);
         let policy = self.resolved_age_policy_for_language(dir, language)?;
+        if policy.min_age > filter.min_age {
+            source = format!("{} package manager", language.display_name());
+        }
         filter.min_age = policy.min_age;
         filter.age_exempt = policy.exemptions.clone();
-        Ok((filter, policy, notices))
+        Ok((filter, policy, notices, source))
     }
 
     /// ディレクトリの明示設定と実行ルート内の祖先設定から age を解決する。
@@ -1502,17 +1602,7 @@ impl Orchestrator {
             .ancestors()
             .take_while(|scope| scope.starts_with(&root))
         {
-            // pnpm の minimumReleaseAge はどの言語の age にも効く (`resolve` の project_ages)。
-            // 解釈できない値は、Node と同じくどの言語でもエラーにする。以前は Node 以外で黙って
-            // 捨て、通知も出さずに弱い設定で更新先を選んでいた (#167)
-            let checked =
-                crate::manifest::PnpmSettings::checked_minimum_release_age_with_source(scope)?;
-            if language == Language::Node
-                && let Some((age, _)) = checked
-            {
-                policy.min_age = policy.min_age.max(Some(age));
-                policy.exemptions = crate::update::AgeExemptions::default();
-            }
+            age::validate_scope(scope)?;
         }
         // mise の利用者設定は --no-age で上書きする。プロジェクトの明示制約は残す。
         let include_user_settings = language != Language::Mise || !self.args.no_age;
@@ -1767,7 +1857,7 @@ impl Orchestrator {
         &self,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
-    ) -> Result<Vec<VersionInfo>, String> {
+    ) -> Result<Vec<VersionInfo>, crate::error::RegistryError> {
         self.versions.fetch(adapter, package).await
     }
 
@@ -2118,7 +2208,7 @@ impl Orchestrator {
             )
             .await;
         errors.extend(result.osv_warnings);
-        if let Some(message) = result.fetch_error {
+        if let Some(FetchFailure::Message(message)) = result.fetch_error {
             errors.push(OrchestratorError::RegistryError {
                 package: result.name,
                 message,
@@ -2176,13 +2266,19 @@ struct FetchedVersions {
     requires_python: Option<pep440_rs::VersionSpecifiers>,
 }
 
+/// ツールごとの取得失敗と、マニフェスト全体を外す原因を区別する。
+enum FetchFailure {
+    Message(String),
+    MiseConfigUntrusted,
+}
+
 /// バージョンチェック並列処理で 1 件の依存から得られた結果
 /// (内部利用のみ)。
 struct OnePassResult {
     name: String,
     outcome: UpdateResult,
-    /// fetch 失敗時の原因メッセージ (存在する場合のみ `OrchestratorError` として記録される)
-    fetch_error: Option<String>,
+    /// 版を取得できなかった原因。マニフェストごとに集約するときに報告する。
+    fetch_error: Option<FetchFailure>,
     /// OSV チェックで除外・問題が生じた version のメッセージ
     osv_warnings: Vec<OrchestratorError>,
 }
@@ -2205,7 +2301,7 @@ impl OnePassResult {
         Self {
             name: dependency.name.clone(),
             outcome: UpdateResult::skip_fetch_failed(dependency, error.clone()),
-            fetch_error: Some(error),
+            fetch_error: Some(FetchFailure::Message(error)),
             osv_warnings: Vec::new(),
         }
     }
@@ -2502,6 +2598,7 @@ async fn judge_with_osv(
     let mut allowed = versions;
     let mut locked_baseline_safe: Option<bool> = None;
     let mut fallbacks = OsvFallbacks::default();
+    let mut prepared = HashSet::new();
     loop {
         allowed = orchestrator
             .resolve_java_release_dates(dep, adapter, judge, allowed)
@@ -2553,6 +2650,21 @@ async fn judge_with_osv(
             b.set_message(format!("OSV: {} {}", dep.name, target));
         }
 
+        if !fallbacks.chain.is_empty() && !prepared.contains(&target) {
+            // 通常の判定が選べる版だけを問い合わせ、到着順で優先順位が変わらないようにする。
+            let mut versions: Vec<_> = allowed
+                .iter()
+                .filter(|v| judge.judge(dep, std::slice::from_ref(*v)).is_update())
+                .map(|v| v.version.clone())
+                .collect();
+            versions.sort_by(|a, b| compare_dependency_versions(dep, b, a));
+            versions.truncate(crate::osv::MAX_BATCH_QUERIES);
+            checker
+                .prepare_fallbacks(ecosystem, &dep.name, &versions)
+                .await;
+            prepared.extend(versions);
+            prepared.insert(target.clone());
+        }
         let baseline: Vec<String> = context.baseline.into_iter().map(str::to_string).collect();
         match checker
             .assess_versions(
@@ -3887,7 +3999,7 @@ mod tests {
         assert!(
             notices
                 .iter()
-                .any(|notice| notice.contains("ignored: project's minimumReleaseAge")),
+                .any(|notice| notice.contains("Effective age: 1209600s from --age")),
             "{notices:?}"
         );
         // 2 つ目以降のマニフェストの同じ通知は出さない
@@ -4009,7 +4121,7 @@ mod tests {
         assert!(orchestrator.resolved_age_exemptions().is_empty());
         assert_eq!(
             orchestrator.resolved_min_age(),
-            Some(Duration::from_secs(10 * 86400))
+            Some(Duration::from_secs(14 * 86400))
         );
     }
 
@@ -4101,9 +4213,33 @@ mod tests {
             _package: &str,
         ) -> Result<Vec<VersionInfo>, crate::error::RegistryError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if _package == "missing" {
+                return Err(crate::error::RegistryError::PackageNotFound {
+                    package: _package.into(),
+                    registry: "counting".into(),
+                });
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             Ok(vec![VersionInfo::now("1.0.0")])
         }
+    }
+
+    #[tokio::test]
+    async fn version_cache_coalesces_failures_only_for_the_matching_key() {
+        let orchestrator = Orchestrator::new(make_args(&["depup"])).unwrap();
+        let adapter = CountingAdapter {
+            calls: AtomicUsize::new(0),
+        };
+        for _ in 0..3 {
+            assert!(
+                orchestrator
+                    .fetch_versions(&adapter, "missing")
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(orchestrator.fetch_versions(&adapter, "other").await.is_ok());
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
     }
 
     struct DatedMavenAdapter {
@@ -5080,7 +5216,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_filter_pnpm_overrides_cli() {
+    fn test_build_filter_keeps_stricter_cli_than_pnpm() {
         let dir = TempDir::new().unwrap();
 
         // minimumReleaseAge 付きの pnpm-workspace.yaml を作成 (10日 = 14400分)
@@ -5090,7 +5226,7 @@ mod tests {
         )
         .unwrap();
 
-        // CLI --age 2w を指定しても、プロジェクトポリシー (pnpm 10日) が勝つ
+        // CLI の 2 週間をプロジェクトの 10 日に短縮しない。
         let args = make_args_with_path(dir.path(), &["--age", "2w"]);
         let orchestrator = Orchestrator::new(args).unwrap();
         let filter = orchestrator.build_filter();
@@ -5098,8 +5234,7 @@ mod tests {
         assert!(filter.min_age.is_some());
         assert_eq!(
             filter.min_age.unwrap(),
-            std::time::Duration::from_secs(10 * 24 * 60 * 60), // pnpm の 10日
-            "minimumReleaseAge は CLI --age に優先する"
+            std::time::Duration::from_secs(14 * 24 * 60 * 60)
         );
     }
 
@@ -5119,7 +5254,7 @@ mod tests {
 
         assert_eq!(
             filter.min_age.unwrap(),
-            std::time::Duration::from_secs(3 * 24 * 60 * 60),
+            std::time::Duration::from_secs(7 * 24 * 60 * 60),
         );
     }
 

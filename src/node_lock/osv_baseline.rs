@@ -60,11 +60,20 @@ pub(crate) fn osv_packages(snapshot: &LockSnapshot) -> Result<BTreeSet<(String, 
     Ok(snapshot.packages.clone())
 }
 
-pub(crate) async fn osv_direct_baselines(manifest: &Path) -> BTreeMap<String, (String, String)> {
-    read_direct(manifest).await.unwrap_or_default()
+/// 更新前の OSV 比較専用。書き込み後の監査には使い回さない。
+pub(crate) type BaselineCache = tokio::sync::Mutex<BTreeMap<PathBuf, Result<LockSnapshot, String>>>;
+
+pub(crate) async fn osv_direct_baselines(
+    manifest: &Path,
+    cache: &BaselineCache,
+) -> BTreeMap<String, (String, String)> {
+    read_direct(manifest, cache).await.unwrap_or_default()
 }
 
-async fn read_direct(manifest: &Path) -> Result<BTreeMap<String, (String, String)>, String> {
+async fn read_direct(
+    manifest: &Path,
+    cache: &BaselineCache,
+) -> Result<BTreeMap<String, (String, String)>, String> {
     let parent = manifest.parent().ok_or("manifest has no directory")?;
     let directory = crate::node_scope::node_resolution_directory(manifest);
     let manager = crate::package_manager::SystemPackageManager::new()
@@ -72,8 +81,16 @@ async fn read_direct(manifest: &Path) -> Result<BTreeMap<String, (String, String
         .map(|(_, manager)| manager);
     if manager == Some("pnpm") && directory.join("pnpm-lock.yaml").is_file() {
         // マニフェストを書き換える前の比較なので、起動時の PATH の pnpm で読む。
-        let (_, snapshot) =
-            refresh_snapshot(&directory, &resolve_program("pnpm", &directory)).await?;
+        let mut snapshots = cache.lock().await;
+        let entry = match snapshots.entry(directory.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                refresh_snapshot(&directory, &resolve_program("pnpm", &directory))
+                    .await
+                    .map(|(_, snapshot)| snapshot),
+            ),
+        };
+        let snapshot = entry.as_ref().map_err(Clone::clone)?;
         let importer = parent.canonicalize().map_err(|error| error.to_string())?;
         return Ok(snapshot
             .direct_edges
@@ -193,7 +210,7 @@ fi
                 "node_modules/alias":{"name":"real","version":"1.4.0","resolved":format!("https://{host}/real/-/real-1.4.0.tgz")}
             }});
             std::fs::write(&path, serde_json::to_vec(&lock).unwrap()).unwrap();
-            let baseline = osv_direct_baselines(&manifest).await;
+            let baseline = osv_direct_baselines(&manifest, &BaselineCache::default()).await;
             if expected {
                 assert_eq!(baseline["alias"], ("real".into(), "1.4.0".into()));
             } else {

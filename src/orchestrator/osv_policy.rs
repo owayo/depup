@@ -111,7 +111,9 @@ impl Orchestrator {
                 }
             }
             Language::Node => {
-                let entries = crate::node_lock::osv_direct_baselines(&manifest.path).await;
+                let entries =
+                    crate::node_lock::osv_direct_baselines(&manifest.path, &self.node_baselines)
+                        .await;
                 for dep in dependencies {
                     if let Some((name, version)) = entries.get(dep.manifest_name())
                         && name == &dep.name

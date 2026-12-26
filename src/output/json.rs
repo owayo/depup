@@ -52,6 +52,14 @@ struct JsonOutput<'a> {
     /// 発生したエラー
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Serialize)]
+struct Diagnostic {
+    severity: &'static str,
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -91,6 +99,8 @@ struct JsonLanguageSummary {
 /// マニフェスト結果の JSON 表現
 #[derive(Serialize)]
 struct JsonManifest {
+    age_seconds: Option<u64>,
+    age_source: Option<String>,
     /// マニフェストファイルのパス
     path: String,
     /// マニフェストの言語
@@ -107,6 +117,11 @@ struct JsonManifest {
 /// 更新の JSON 表現
 #[derive(Serialize)]
 struct JsonUpdate {
+    manifest_name: String,
+    osv_checked: bool,
+    osv_skipped: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    released_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     osv_risk_tradeoff: Option<crate::osv::RiskTradeoff>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +213,7 @@ impl JsonFormatter {
             SkipReason::Excluded => "excluded".to_string(),
             SkipReason::NotInOnlyList => "not_in_only_list".to_string(),
             SkipReason::PnpmOverride(message) => format!("pnpm_override: {message}"),
+            SkipReason::NuGetLegacy => "packages_config: use nuget update".into(),
             SkipReason::GradleWrapperChecksum => "gradle_wrapper_checksum".to_string(),
             SkipReason::NonPublicSource(origin) => format!("non_public_source: {origin}"),
             SkipReason::SourceUnverified(reason) => format!("source_unverified: {reason}"),
@@ -224,6 +240,9 @@ impl JsonFormatter {
         let UpdateResult::Update {
             dependency,
             new_version,
+            released_at,
+            osv_checked,
+            osv_skipped,
             age_exemption,
             write_error,
             osv_risk_tradeoff,
@@ -239,6 +258,10 @@ impl JsonFormatter {
                 _ => git.current_commit.clone().unwrap_or_default(),
             };
             Some(JsonUpdate {
+                manifest_name: dependency.manifest_name().to_string(),
+                released_at: *released_at,
+                osv_checked: *osv_checked,
+                osv_skipped: osv_skipped.clone(),
                 osv_risk_tradeoff: osv_risk_tradeoff.clone(),
                 age_exemption: age_exemption.clone(),
                 cargo_requirement: cargo_requirement.clone(),
@@ -257,6 +280,10 @@ impl JsonFormatter {
             })
         } else {
             Some(JsonUpdate {
+                manifest_name: dependency.manifest_name().to_string(),
+                released_at: *released_at,
+                osv_checked: *osv_checked,
+                osv_skipped: osv_skipped.clone(),
                 osv_risk_tradeoff: osv_risk_tradeoff.clone(),
                 age_exemption: age_exemption.clone(),
                 cargo_requirement: cargo_requirement.clone(),
@@ -291,10 +318,20 @@ impl JsonFormatter {
                 // OSV の候補枯渇と Cargo の要求による据え置きは、利用者が手を打つ診断なので常に出す
                 self.verbosity == Verbosity::Verbose
                     || result.git_age_notice()
+                    || (manifest.language == crate::domain::Language::NuGet
+                        && matches!(
+                            result,
+                            UpdateResult::Skip {
+                                reason: SkipReason::NonPublicSource(_)
+                                    | SkipReason::SourceUnverified(_),
+                                ..
+                            }
+                        ))
                     || matches!(
                         result,
                         UpdateResult::Skip {
                             reason: SkipReason::KnownVulnerabilities(_)
+                                | SkipReason::NuGetLegacy
                                 | SkipReason::CargoRequirement(_),
                             ..
                         }
@@ -334,6 +371,8 @@ impl JsonFormatter {
             .collect();
 
         JsonManifest {
+            age_seconds: manifest.age_seconds,
+            age_source: manifest.age_source.clone(),
             path: manifest.path.display().to_string(),
             language: manifest.language.display_name().to_string(),
             updates,
@@ -410,6 +449,20 @@ impl OutputFormatter for JsonFormatter {
                 .map(|m| self.manifest_to_json(m))
                 .collect(),
             errors: result.errors.iter().map(|e| e.to_string()).collect(),
+            diagnostics: result
+                .errors
+                .iter()
+                .map(|e| Diagnostic {
+                    severity: match e {
+                        crate::orchestrator::OrchestratorError::OsvCandidateExcluded { .. } => {
+                            "notice"
+                        }
+                        e if e.is_warning() => "warning",
+                        _ => "error",
+                    },
+                    message: e.to_string(),
+                })
+                .collect(),
         };
 
         let json = serde_json::to_string_pretty(&output).map_err(std::io::Error::other)?;
@@ -495,6 +548,22 @@ mod tests {
         let spec = VersionSpec::new(VersionSpecKind::Caret, format!("^{}", version), version)
             .with_prefix("^");
         Dependency::new(name, spec, false, Language::Node)
+    }
+
+    #[test]
+    fn updates_expose_the_selected_versions_evidence() {
+        let update = UpdateResult::update_with_date(
+            sample_dependency("sample", "1.0.0"),
+            "1.2.0",
+            chrono::Utc::now(),
+        )
+        .with_osv_checked(true)
+        .with_osv_skipped(vec!["1.3.0 (TEST-1)".into()]);
+        let json = serde_json::to_value(JsonFormatter::update_to_json(&update).unwrap()).unwrap();
+        assert_eq!(json["manifest_name"], "sample");
+        assert_eq!(json["osv_checked"], true);
+        assert_eq!(json["osv_skipped"][0], "1.3.0 (TEST-1)");
+        assert!(json["released_at"].is_string());
     }
 
     fn create_test_result() -> OrchestratorResult {

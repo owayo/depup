@@ -98,6 +98,62 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     // オーケストレーターを作成 (global_config を渡して age 解決に利用)
     let orchestrator = Orchestrator::new(orchestrator_args)?.with_global_config(global_config);
 
+    if args.audit_lock {
+        let dirs = monorepo_config.map_or_else(
+            || vec![args.path.clone()],
+            |config| config.directories_with_root(&args.path),
+        );
+        let report = orchestrator.audit_locks(&dirs).await;
+        if args.json {
+            serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+            println!();
+        } else {
+            for finding in &report.findings {
+                let kind = if finding.malware {
+                    "MALWARE"
+                } else {
+                    "ADVISORY"
+                };
+                let ids = finding
+                    .advisories
+                    .iter()
+                    .flat_map(|a| std::iter::once(&a.id).chain(&a.aliases))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!(
+                    "{kind} {} {}@{} ({ids})",
+                    finding.ecosystem, finding.package, finding.version
+                );
+                for parent in &finding.via {
+                    println!("  via {parent}");
+                }
+                for (id, versions) in &finding.reported_fixes {
+                    println!("  {id} fixed versions: {}", versions.join(", "));
+                }
+                if finding.ecosystem == "crates.io" {
+                    println!(
+                        "  Review cargo update -p {}@{} or depup --install --refresh-lock --rust",
+                        finding.package, finding.version
+                    );
+                }
+            }
+            for error in &report.errors {
+                eprintln!("OSV: {error}");
+            }
+            println!(
+                "OSV: {} versions checked, {} affected",
+                report.checked,
+                report.findings.len()
+            );
+        }
+        return Ok(if report.failed() {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
+
     let (mut result, monorepo_dirs) = if let Some(config) = monorepo_config {
         let dirs = config.directories_with_root(&args.path);
         if args.verbose {
