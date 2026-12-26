@@ -35,6 +35,7 @@ struct Entry {
     id: String,
     version: String,
     listed: bool,
+    deprecation: Option<serde::de::IgnoredAny>,
     published: Option<String>,
 }
 
@@ -66,7 +67,7 @@ fn append(
         if !e.id.eq_ignore_ascii_case(id) {
             return Err(invalid(id, "unexpected package ID"));
         }
-        if !e.listed {
+        if !e.listed || e.deprecation.is_some() {
             continue;
         }
         let version = e.version.split('+').next().unwrap_or_default();
@@ -216,6 +217,46 @@ mod tests {
         assert!(versions[1].released_at.is_none());
         assert!(public_id("../foo").is_err());
     }
+
+    #[test]
+    fn minor_update_excludes_listed_versions_with_deprecations() {
+        use crate::domain::{ChangeLevel, UpdateResult};
+        use crate::manifest::{ManifestParser, NuGetParser};
+        use crate::update::{UpdateFilter, UpdateJudge};
+
+        let items = serde_json::from_str(
+            r#"[
+                {"catalogEntry":{"id":"Foo","listed":true,"version":"4.1.0","deprecation":null}},
+                {"catalogEntry":{"id":"Foo","listed":true,"version":"4.1.1","deprecation":{"reasons":["CriticalBugs"]}}},
+                {"catalogEntry":{"id":"Foo","listed":true,"version":"4.2.0","deprecation":{}}},
+                {"catalogEntry":{"id":"Foo","listed":true,"version":"5.0.0"}}
+            ]"#,
+        )
+        .unwrap();
+        let mut versions = Vec::new();
+        append(&mut versions, "foo", items).unwrap();
+        let deps = NuGetParser::default()
+            .parse(r#"<Project><ItemGroup><PackageReference Include="Foo" Version="4.0.0"/></ItemGroup></Project>"#)
+            .unwrap();
+        let judge = UpdateJudge::new(UpdateFilter::new().with_max_change(ChangeLevel::Minor));
+        assert!(matches!(judge.judge(&deps[0], &versions),
+            UpdateResult::Update { new_version, .. } if new_version == "4.1.0"));
+    }
+
+    #[test]
+    fn all_legacy_versions_leave_no_candidates() {
+        let items = serde_json::from_str(
+            r#"[
+                {"catalogEntry":{"id":"Foo","listed":true,"version":"1.0.0","deprecation":{"reasons":["Legacy"]}}},
+                {"catalogEntry":{"id":"Foo","listed":true,"version":"1.1.0","deprecation":{"reasons":["Legacy"]}}}
+            ]"#,
+        )
+        .unwrap();
+        let mut versions = Vec::new();
+        append(&mut versions, "foo", items).unwrap();
+        assert!(versions.is_empty());
+    }
+
     #[test]
     fn hashes_selected_files_and_rejects_missing_entries() {
         use std::io::Write;
