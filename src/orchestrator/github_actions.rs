@@ -50,12 +50,18 @@ struct Tag {
     eligible: Option<Result<bool, String>>,
 }
 
-impl Tag {
-    fn candidates(tags: Vec<(String, String)>) -> Vec<Self> {
+struct ActionTags {
+    candidates: Vec<Tag>,
+    // 短いタグを更新候補から外した後も、現在版を調べるために参照先を残す。
+    floating: HashMap<String, String>,
+}
+
+impl ActionTags {
+    fn new(tags: Vec<(String, String)>) -> Self {
         let mut candidates: Vec<_> = tags
             .into_iter()
             .filter_map(|(name, sha)| {
-                Some(Self {
+                Some(Tag {
                     version: version(&name)?,
                     name,
                     sha,
@@ -67,12 +73,15 @@ impl Tag {
         // すり抜けてはいけない。下位のタグが存在する系列の別名だけを除外する。
         let mut majors = HashSet::new();
         let mut minors = HashSet::new();
+        let mut floating = HashMap::new();
         for tag in &candidates {
             if tag.name.contains('.') {
                 majors.insert(tag.version.major);
             }
             if tag.name.matches('.').count() == 2 {
                 minors.insert((tag.version.major, tag.version.minor));
+            } else {
+                floating.insert(tag.name.clone(), tag.sha.clone());
             }
         }
         candidates.retain(|t| match t.name.matches('.').count() {
@@ -81,9 +90,33 @@ impl Tag {
             _ => true,
         });
         candidates.sort_by(|a, b| b.version.cmp(&a.version).then(a.name.cmp(&b.name)));
-        candidates
+        Self {
+            candidates,
+            floating,
+        }
     }
 
+    fn current_tag_version(&self, reference: &str, max_change: ChangeLevel) -> Option<Version> {
+        let prefix = version(reference)?;
+        if max_change != ChangeLevel::Patch || reference.matches('.').count() == 2 {
+            return Some(prefix);
+        }
+        let sha = self.floating.get(reference)?;
+        let mut matching = self.candidates.iter().filter(|tag| {
+            tag.sha.eq_ignore_ascii_case(sha)
+                && tag.name.matches('.').count() == 2
+                && tag.version.major == prefix.major
+                && (!reference.contains('.') || tag.version.minor == prefix.minor)
+        });
+        let first = matching.next()?;
+        // v4.3.1 と 4.3.1 は同じ版。別の版も指していれば、現在版を推測しない。
+        matching
+            .all(|tag| tag.version == first.version)
+            .then(|| first.version.clone())
+    }
+}
+
+impl Tag {
     async fn is_eligible(
         &mut self,
         github: &GitHubTagsAdapter,
@@ -102,7 +135,7 @@ impl Tag {
     }
 }
 
-type SharedTags = Arc<tokio::sync::Mutex<Option<Result<Vec<Tag>, String>>>>;
+type SharedTags = Arc<tokio::sync::Mutex<Option<Result<ActionTags, String>>>>;
 
 struct Resolver<'a> {
     github: &'a GitHubTagsAdapter,
@@ -200,7 +233,7 @@ impl Resolver<'_> {
                 self.github
                     .action_tags(site.repo)
                     .await
-                    .map(Tag::candidates)
+                    .map(ActionTags::new)
                     .map_err(|e| e.to_string()),
             );
         }
@@ -208,7 +241,7 @@ impl Resolver<'_> {
         let pinned = is_sha(site.reference);
         if pinned {
             if let Some(annotation) = site.annotation.filter(|tag| tag.matches('.').count() == 2)
-                && !tags.iter().any(|tag| {
+                && !tags.candidates.iter().any(|tag| {
                     tag.name == annotation && tag.sha.eq_ignore_ascii_case(site.reference)
                 })
             {
@@ -218,10 +251,11 @@ impl Resolver<'_> {
                 );
             }
             if !tags
+                .candidates
                 .iter()
                 .any(|tag| tag.sha.eq_ignore_ascii_case(site.reference))
             {
-                let verified = match tags.first() {
+                let verified = match tags.candidates.first() {
                     Some(head) => {
                         self.github
                             .reachable(site.repo, site.reference, &head.sha)
@@ -239,6 +273,7 @@ impl Resolver<'_> {
         }
         let current = if pinned {
             let mut matching = tags
+                .candidates
                 .iter()
                 .filter(|t| t.sha.eq_ignore_ascii_case(site.reference));
             let hint = site.annotation.and_then(version);
@@ -257,13 +292,24 @@ impl Resolver<'_> {
             } else {
                 return Ok(skip("no version tag or comment for pinned SHA"));
             }
+        } else if let Some(current) = tags.current_tag_version(site.reference, self.max_change) {
+            current
         } else {
-            version(site.reference).expect("validated numeric action ref")
+            return Ok(skip("cannot identify a unique version for floating tag"));
         };
-        for tag in tags {
+        for tag in &mut tags.candidates {
             if tag.version < current
                 || (self.max_change < ChangeLevel::Major && tag.version.major != current.major)
                 || (self.max_change == ChangeLevel::Patch && tag.version.minor != current.minor)
+            {
+                continue;
+            }
+            // 同じ版の v4.3.1 と 4.3.1 が別のコミットなら、浮動タグと一致する方だけを使う。
+            if !pinned
+                && self.max_change == ChangeLevel::Patch
+                && tag.version == current
+                && let Some(sha) = tags.floating.get(site.reference)
+                && !tag.sha.eq_ignore_ascii_case(sha)
             {
                 continue;
             }
