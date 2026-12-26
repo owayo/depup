@@ -7,6 +7,18 @@ impl Orchestrator {
         self.osv_checker.is_some()
     }
 
+    /// Gradle のプラグインマーカーだけでは、実装本体の Maven 座標を特定できない。
+    pub(super) fn osv_for_package(
+        &self,
+        language: Language,
+        name: &str,
+    ) -> Option<(&OsvChecker, &'static str)> {
+        if language == Language::Java && crate::manifest::plugin_id_from_marker(name).is_some() {
+            return None;
+        }
+        Some((self.osv_checker.as_ref()?, language.osv_ecosystem()?))
+    }
+
     pub(crate) fn osv_risk_tradeoff_enabled(&self) -> bool {
         !self.args.no_osv_risk_tradeoff
             && self
@@ -23,7 +35,7 @@ impl Orchestrator {
         before: &[String],
         after: &[String],
     ) -> Result<Option<RiskTradeoff>, String> {
-        let (Some(checker), Some(ecosystem)) = (&self.osv_checker, language.osv_ecosystem()) else {
+        let Some((checker, ecosystem)) = self.osv_for_package(language, name) else {
             return Ok(None);
         };
         match checker

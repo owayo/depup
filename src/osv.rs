@@ -22,6 +22,17 @@ pub use policy::{Advisory, AdvisoryGroup, RiskTradeoff, Severity};
 /// 照会の鍵 (エコシステム, 名前, 版)
 type LookupKey = (String, String, String);
 
+/// 先読みと通常の照会で、キャッシュにも OSV の要求・応答の照合にも同じ名前を使う。
+/// マニフェストの更新と表示には元の依存名を残す。
+fn lookup_key(ecosystem: &str, name: &str, version: &str) -> LookupKey {
+    let package = match (ecosystem, name) {
+        ("Packagist", _) => name.to_ascii_lowercase(),
+        ("Maven", crate::manifest::GRADLE_WRAPPER_PACKAGE) => "org.gradle:gradle-core".into(),
+        _ => name.to_owned(),
+    };
+    (ecosystem.to_owned(), package, version.to_owned())
+}
+
 /// 照会の結果を (エコシステム, 名前, 版) ごとに持つ。同じ版を同時に問い合わせたとき
 /// (先に [`OsvChecker::prefetch`] で始めた照会も) は先の照会を待ち、結果を分け合う。
 /// 失敗は、それを受け取った呼び出しがキャッシュから外すので、次の呼び出しが問い合わせ直す。
@@ -430,7 +441,7 @@ impl OsvChecker {
                 ))
             });
         }
-        let key = (ecosystem.to_owned(), name.to_owned(), version.to_owned());
+        let key = lookup_key(ecosystem, name, version);
         let entry = self.cache_entry(&key).await;
         let result = entry.get_or_init(|| self.lookup(key.clone())).await.clone();
         if result.is_err() {
@@ -459,7 +470,7 @@ impl OsvChecker {
         version: &str,
     ) -> tokio::task::JoinHandle<()> {
         let checker = self.clone();
-        let key = (ecosystem.to_owned(), name.to_owned(), version.to_owned());
+        let key = lookup_key(ecosystem, name, version);
         tokio::spawn(async move {
             #[cfg(test)]
             if checker.mock_versions.is_some() {
@@ -1171,6 +1182,48 @@ mod tests {
                 .unwrap_or(serde_json::Value::Null);
             return Some((path, body));
         }
+    }
+
+    #[tokio::test]
+    async fn prefetch_and_checks_share_the_osv_package_name() {
+        let (url, log) = serve_osv_after(Duration::ZERO, |_, body| {
+            let package = &body["package"];
+            let matched = matches!(
+                (package["ecosystem"].as_str(), package["name"].as_str()),
+                (Some("Packagist"), Some("guzzlehttp/guzzle"))
+                    | (Some("Maven"), Some("org.gradle:gradle-core"))
+                    | (Some("Maven"), Some("org.example:Lib"))
+            );
+            let response = if matched {
+                r#"{"vulns":[{"id":"TEST-1"}]}"#
+            } else {
+                "{}"
+            };
+            ("200 OK", response.into())
+        });
+        let checker = OsvChecker::with_api(&url, 1);
+        for (ecosystem, name, version, canonical) in [
+            (
+                "Packagist",
+                "Guzzlehttp/Guzzle",
+                "6.5.8",
+                "guzzlehttp/guzzle",
+            ),
+            ("Maven", "gradle:wrapper", "7.4.2", "org.gradle:gradle-core"),
+            ("Maven", "org.example:Lib", "1.2.3", "org.example:Lib"),
+        ] {
+            checker.prefetch(ecosystem, name, version).await.unwrap();
+            let rejected = checker
+                .assess_versions(ecosystem, name, &[], &[version.into()], false)
+                .await
+                .unwrap();
+            assert!(matches!(rejected, Assessment::Rejected { .. }), "{name}");
+            assert_eq!(
+                checker.check(ecosystem, canonical, version).await.unwrap(),
+                OsvCheck::Vulnerable(vec!["TEST-1".into()])
+            );
+        }
+        assert_eq!(log.lock().unwrap().len(), 3);
     }
 
     /// querybatch の照会ごとに `result` の答えを並べた応答

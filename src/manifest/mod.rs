@@ -50,6 +50,7 @@ pub use detector::{
 pub use gemfile::GemfileParser;
 pub use go_mod::GoModParser;
 pub use gradle::{GradleFile, GradleParser, GradleVersionCatalogParser, GradleWrapperParser};
+pub(crate) use gradle_plugins::plugin_id_from_marker;
 pub use gradle_wrapper::GRADLE_WRAPPER_PACKAGE;
 pub(crate) use gradle_wrapper::{
     GRADLE_WRAPPER_FILES, GRADLE_WRAPPER_PROPERTIES, has_gradle_wrapper_checksum,
