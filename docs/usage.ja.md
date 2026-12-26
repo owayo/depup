@@ -567,6 +567,8 @@ pnpm と npm では、age が有効な `--install` で直接依存・推移依�
 
 取得元が公開 npm レジストリだと確認できるパッケージだけを照会します。pnpm が生成した依存グラフの URL だけを根拠にせず、実際に有効なレジストリ設定も確認します。alias は実パッケージ名を使います。ローカル・workspace・Git 依存は公開日の監査対象外です。private や取得元が不明のレジストリ依存は、その名前を公開 npm へ送らず未確認として報告します。公開日不明、読み込み・照会の失敗、監査中の lock の変更、180 秒の時間切れも終了コード 2 になります。公開日は更新候補のフィルターと別に検証するため、deprecated や latest 以外のロックされた版も確認できます。
 
+pnpm が `github:` 依存を `https://codeload.github.com/<owner>/<repo>/tar.gz/<commit>` と記録した場合、末尾が 40 桁の 16 進数のコミット SHA なら Git 依存として扱います。そのパッケージが依存する公開 npm のパッケージは引き続き監査します。`--refresh-lock` ではアーカイブの URL の変更を認めません。
+
 depup は確認用のコマンドの標準入力を閉じ、`pnpm list` は最長 60 秒、`pnpm config list`、`pnpm config get`、`pnpm --version`、`bun install --help`、更新前の `mise ls --current --json` はそれぞれ最長 10 秒待ちます。Windows で時間切れになると、`.cmd` から起動した Node.js など、コマンドが起動したプロセスも停止します。
 
 `pnpm config get <key> --json` が成功し、標準エラーが空なら、標準出力に基づいてレジストリ設定を判断します。標準出力が空か空白だけの場合、JSON の `null` の場合、引用符なしの `undefined` の場合は未設定とみなします。未設定のキーを照会すると、pnpm 10.11.0 は `undefined` を返します。スコープのレジストリが未設定なら、確認済みの既定レジストリを使います。既定レジストリも未設定なら未確認のままとし、そのパッケージ名を公開 npm へ送りません。
