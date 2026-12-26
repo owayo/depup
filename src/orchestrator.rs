@@ -2751,11 +2751,13 @@ async fn judge_with_osv(
                 if let Some(outcome) = fallbacks.finish_preferred(bar, &dep.name, live_details) {
                     return Ok(outcome);
                 }
-                return Ok(if fallbacks.chain.is_empty() {
-                    result
-                } else {
-                    result.with_osv_skipped(fallbacks.chain)
-                });
+                if fallbacks.chain.is_empty() {
+                    return Ok(result);
+                }
+                // 除外した版より古い未検査の版へは進めない。照会失敗は警告に残す。
+                return Ok(context
+                    .blocked_skip(judge, dep, &allowed, fallbacks.chain, result)
+                    .await);
             }
         }
     }
