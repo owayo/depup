@@ -1,6 +1,5 @@
 //! 実際の Git を使い、ローカルの取得元だけでサブモジュールの更新を検証する。
 
-#[cfg(unix)]
 mod support;
 
 use serde_json::Value;
@@ -559,4 +558,64 @@ fn tags_require_a_clear_baseline_and_apply_change_and_age_limits() {
     assert_eq!(fixture.head(SUBMODULE), fixture.old);
     git(upstream, &["tag", "1.2.0", &fixture.old]);
     assert_eq!(preview("patch")["summary"]["skips"], 1);
+}
+
+#[test]
+fn checkout_must_leave_a_clean_worktree_and_report_its_diagnostics() {
+    let fixture = Fixture::new();
+    let hooks = fixture.parent.join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    // Git が成功を返しても置き換わらなかったファイルがある状態を再現する。
+    support::write_script(
+        &hooks.join("post-checkout"),
+        "#!/bin/sh\necho 'checkout diagnostic' >&2\necho changed > data.txt\n",
+        0o755,
+    );
+    git(
+        &fixture.parent.join(SUBMODULE),
+        &["config", "core.hooksPath", "../../hooks"],
+    );
+
+    let result = fixture.json(&["--no-age", "--only", SUBMODULE], 2);
+    assert_eq!(fixture.head(SUBMODULE), fixture.new);
+    assert_eq!(result["summary"]["updates"], 0);
+    assert_eq!(result["summary"]["failed"], 1);
+    let error = result["submodules"][0]["error"].as_str().unwrap();
+    assert!(error.contains("working tree has local changes"), "{error}");
+    assert!(error.contains("checkout diagnostic"), "{error}");
+}
+
+#[test]
+fn stale_nested_checkout_fails_without_recursing_or_staging() {
+    // 既存の親リポジトリを更に別の親のサブモジュールにする。
+    let fixture = Fixture::new();
+    let parent = fixture._temp.path().join("outer");
+    fs::create_dir(&parent).unwrap();
+    git(&parent, &["init", "--initial-branch=main"]);
+    git(&parent, &["submodule", "add", "../parent", "mid"]);
+    git(&parent, &["commit", "-m", "Record middle repository"]);
+    let mid = parent.join("mid");
+    git(&mid, &["submodule", "update", "--init", "--", SUBMODULE]);
+
+    git(
+        &fixture.parent,
+        &["submodule", "update", "--remote", "--", SUBMODULE],
+    );
+    git(
+        &fixture.parent,
+        &["commit", "-am", "Advance nested pointer"],
+    );
+    let target = git(&fixture.parent, &["rev-parse", "HEAD"]);
+    let outer = Fixture { parent, ..fixture };
+    let result = outer.json(&["--no-age"], 2);
+    assert_eq!(result["summary"]["updates"], 0);
+    assert_eq!(result["submodules"][0]["status"], "failed");
+    let error = result["submodules"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("git submodule update --init --recursive"),
+        "{error}"
+    );
+    assert_eq!(outer.head("mid"), target);
+    assert_eq!(git(&mid.join(SUBMODULE), &["rev-parse", "HEAD"]), outer.old);
+    assert_eq!(git(&outer.parent, &["diff", "--cached", "--name-only"]), "");
 }
