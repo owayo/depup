@@ -4,7 +4,7 @@ use crate::domain::{Dependency, Language, VersionSpec, VersionSpecKind};
 use crate::error::ManifestError;
 use crate::manifest::line_utils::{
     parse_assignment_key_path, parse_toml_section_header, quoted_value_span, split_line_ending,
-    toml_inline_table_end, toml_inline_table_string_value,
+    split_toml_key_path, toml_inline_table_end, toml_inline_table_string_value,
 };
 use crate::parser::get_parser;
 use regex::Regex;
@@ -171,10 +171,9 @@ fn line_starts_toml_assignment(line: &str, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// セクションヘッダ行 (`[versions]` / `[libraries]` 等) からセクション名を取り出す。
-/// 字句解析は line_utils の共有実装に委譲する。
-fn toml_section_name(line: &str) -> Option<String> {
-    parse_toml_section_header(line).map(str::to_string)
+/// 検出と書き換えで同じキーの並びを使い、区切りのドットと引用符内のドットを区別する。
+fn toml_section_path(line: &str) -> Option<Vec<String>> {
+    parse_toml_section_header(line).and_then(split_toml_key_path)
 }
 
 fn parse_version_catalog_version_table(
@@ -365,15 +364,11 @@ fn parse_version_catalog_plugin(
 }
 
 fn looks_like_version_catalog(content: &str) -> bool {
-    content.lines().any(|line| {
-        let section = line.split('#').next().unwrap_or("").trim();
+    content.lines().filter_map(toml_section_path).any(|path| {
         matches!(
-            section,
-            "[libraries]" | "[versions]" | "[bundles]" | "[plugins]"
-        ) || section.starts_with("[libraries.")
-            || section.starts_with("[versions.")
-            || section.starts_with("[bundles.")
-            || section.starts_with("[plugins.")
+            path.first().map(String::as_str),
+            Some("libraries" | "versions" | "bundles" | "plugins")
+        )
     })
 }
 
@@ -459,42 +454,44 @@ fn replace_version_alias_line(
 }
 
 /// version catalog の行走査による書き換え共通処理。
-/// `toml_section_name` によるセクション追跡と split_inclusive('\n') + split_line_ending
+/// `toml_section_path` によるセクション追跡と split_inclusive('\n') + split_line_ending
 /// による CRLF/LF 保持を行いながら、対象セクション (`primary_section`) の行には
 /// `replace_primary` (対象エントリの `{ ... }` ブロック継続を追う `in_target_block` 付き) を、
-/// alias 専用テーブル (`alias_section`、例: `[versions.foo]`) の行には
+/// alias 専用テーブル (例: `[versions.foo]`) の行には
 /// `replace_in_alias_section` を適用する。最初の更新以降は残りを素通しし、
 /// 1 行も更新できなければ None を返す。
 fn rewrite_catalog_lines(
     content: &str,
     primary_section: &str,
-    alias_section: &str,
+    alias: &str,
     mut replace_primary: impl FnMut(&str, &mut bool) -> Option<String>,
     mut replace_in_alias_section: impl FnMut(&str) -> Option<String>,
 ) -> Option<String> {
     let mut result = String::new();
-    let mut section = String::new();
+    let mut section = Vec::new();
     let mut in_target_block = false;
     let mut updated = false;
 
     // CRLF/LF を保持するため split_inclusive で改行込みに走査する
     for raw_line in content.split_inclusive('\n') {
         let (line, line_ending) = split_line_ending(raw_line);
-        if let Some(new_section) = toml_section_name(line) {
+        if let Some(new_section) = toml_section_path(line) {
             section = new_section;
             in_target_block = false;
+            result.push_str(raw_line);
+            continue;
         }
 
         let trimmed = line.trim_start();
         let mut next_line = line.to_string();
 
-        if !updated && section == primary_section && !trimmed.starts_with('#') {
+        if !updated && section == [primary_section] && !trimmed.starts_with('#') {
             if let Some(replaced) = replace_primary(line, &mut in_target_block) {
                 next_line = replaced;
                 updated = true;
             }
         } else if !updated
-            && section == alias_section
+            && section == [primary_section, alias]
             && !trimmed.starts_with('#')
             && let Some(replaced) = replace_in_alias_section(line)
         {
@@ -519,11 +516,10 @@ fn update_version_catalog_version_alias(
     update_member: Option<&str>,
     formatted_version: &str,
 ) -> Option<String> {
-    let alias_section = format!("versions.{}", alias);
     rewrite_catalog_lines(
         content,
         "versions",
-        &alias_section,
+        alias,
         |line, in_target_block| {
             replace_version_alias_line(
                 line,
@@ -612,11 +608,10 @@ fn update_version_catalog_library_alias(
     formatted_version: &str,
 ) -> Option<String> {
     let (group, artifact) = entry.name.split_once(':')?;
-    let alias_section = format!("{}.{}", entry.section, entry.alias);
     rewrite_catalog_lines(
         content,
         entry.section,
-        &alias_section,
+        &entry.alias,
         |line, in_target_block| {
             replace_library_dotted_line(line, entry, formatted_version).or_else(|| {
                 replace_library_assignment_line(
@@ -765,6 +760,48 @@ commons-lang3.version = { strictly = "[3.8, 4.0[", prefer = "3.8.1" }
         let content =
             "[libraries.guava]\nmodule = \"com.google.guava:guava\"\nversion = \"33.0.0\"\n";
         assert_eq!(deps(content).len(), 1);
+    }
+
+    #[test]
+    fn catalog_header_spacing_preserves_detection_and_rewriting() {
+        for content in [
+            "[libraries]\njunit = 'junit:junit:4.13.2'\n",
+            "[ libraries ] # tests\njunit = 'junit:junit:4.13.2'\n",
+            concat!(
+                "[ libraries . junit ] # version = 'example'\r\n",
+                "module = 'junit:junit'\r\nversion = '4.13.2'",
+            ),
+            concat!(
+                "[ versions . 'junit.core' ]\nrequire = '4.13.2'\n",
+                "[ libraries ]\n",
+                "junit = { module = 'junit:junit', version.ref = 'junit.core' }\n",
+            ),
+        ] {
+            let parsed = deps(content);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].name, "junit:junit");
+            assert_eq!(parsed[0].version_spec.version, "4.13.2");
+            assert_eq!(
+                update_version(content, "junit:junit", "4.13.3").unwrap(),
+                Some(content.replace("4.13.2", "4.13.3"))
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_detection_matches_only_top_level_section_names() {
+        for section in ["libraries", "versions", "bundles", "plugins"] {
+            for header in [format!("[ {section} ]"), format!("[ {section} . entry ]")] {
+                assert!(deps(&header).is_empty());
+            }
+        }
+        for header in [
+            "[ librariesExtra ]",
+            "[ metadata . libraries ]",
+            "['libraries.test']",
+        ] {
+            assert!(parse(header).unwrap().is_none());
+        }
     }
 
     #[test]
