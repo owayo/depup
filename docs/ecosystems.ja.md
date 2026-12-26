@@ -113,7 +113,7 @@ Docker Hub の公開イメージを `jobs.<id>.container`、`jobs.<id>.container
 
 ## Git サブモジュール
 
-`--submodules` を付けると、`.gitmodules` に登録された初期化済みのサブモジュールを更新します。対象にはリポジトリのルートか、更新したいサブモジュールを含むディレクトリを指定できます。個別に選ぶときは、`--only` にリポジトリルートからの相対パスを渡します。
+`--submodules` を付けると、`.gitmodules` に登録された初期化済みのサブモジュールを更新します。対象にはリポジトリのルートか、更新したいサブモジュールを含むディレクトリを指定できます。`--only` と `--exclude` にはリポジトリルートからの相対パスを渡します。`third_party/example` と `.\third_party\example\` は同じ指定です。対象ディレクトリ内のサブモジュールに一致しない値があれば、該当する指定をすべて報告し、チェックアウトを変更する前に終了コード 2 で停止します。
 
 ```bash
 depup --submodules --dry-run --diff third_party

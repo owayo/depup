@@ -113,7 +113,7 @@ For public Docker Hub images, depup reads `jobs.<id>.container`, `jobs.<id>.cont
 
 ## Git Submodules
 
-Use `--submodules` to update initialized submodules recorded in `.gitmodules`. Give depup the repository root or a directory that contains the submodules you want to update. To select one submodule, pass its repository-relative path to `--only`.
+Use `--submodules` to update initialized submodules recorded in `.gitmodules`. Give depup the repository root or a directory that contains the submodules you want to update. Use repository-relative paths for `--only` and `--exclude`. For example, `third_party/example` and `.\third_party\example\` select the same submodule. If any path matches no submodule in the target directory, depup reports all unmatched values and exits with code 2 before changing any checkout.
 
 ```bash
 depup --submodules --dry-run --diff third_party
