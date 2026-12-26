@@ -1,4 +1,4 @@
-//! グローバル設定の解釈できない値の警告 (#176)。設定の置き場所を `HOME` で変えられる
+//! グローバル設定の初期化と解釈できない値の警告 (#314、#176)。設定の置き場所を `HOME` で変えられる
 //! Unix だけで動かす (Windows のホームはプロファイルのフォルダから決まる)。
 #![cfg(unix)]
 
@@ -45,4 +45,27 @@ fn an_invalid_global_age_is_reported_once() {
         1,
         "{stderr}"
     );
+}
+
+#[test]
+fn read_only_modes_defer_global_config_creation_until_the_first_normal_run() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("package.json"), "{}\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_depup"))
+            .env("HOME", home.path())
+            .args(args)
+            .arg(project.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let directory = home.path().join(".config/depup");
+    run(&["--dry-run", "--no-osv"]);
+    assert!(!directory.exists());
+    run(&["--audit-lock", "--json"]);
+    assert!(!directory.exists());
+    run(&["--no-osv"]);
+    assert!(directory.join("config.toml").is_file());
 }

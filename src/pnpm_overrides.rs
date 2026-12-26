@@ -102,8 +102,19 @@ impl PnpmOverrides {
         let legacy = package.get("pnpm").and_then(|pnpm| pnpm.get("overrides"));
         let resolutions = package.get("resolutions");
         if legacy.is_some() || resolutions.is_some() {
-            let version = query(directory, program, &["--version"]).await?;
-            let version = semver::Version::parse(version.trim())
+            // 自動切り替えを抑えた照会では、PATH の版とプロジェクトの指定版は一致しない。
+            let declared = package
+                .get("packageManager")
+                .and_then(|value| value.as_str())
+                .and_then(|value| value.strip_prefix("pnpm@"));
+            let local;
+            let version = if let Some(pin) = declared {
+                pin
+            } else {
+                local = query(directory, program, &["--version"]).await?;
+                local.trim()
+            };
+            let version = semver::Version::parse(version)
                 .map_err(|_| "could not determine pnpm version for legacy overrides".to_string())?;
             if version.major < 11 {
                 if let Some(resolutions) = resolutions {
@@ -138,7 +149,17 @@ impl PnpmOverrides {
 
 async fn query(directory: &Path, program: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = tokio::process::Command::new(program);
-    command.current_dir(directory).args(args).kill_on_drop(true);
+    // 読み取りだけの照会で Corepack や pnpm 自身が指定版を取得し、lock を更新するのを防ぐ。
+    // pnpm 10 までと 11 以降で設定名が異なる。install には引き継がない。
+    command
+        .current_dir(directory)
+        .env("COREPACK_ENABLE_PROJECT_SPEC", "0")
+        .env("COREPACK_ENABLE_NETWORK", "0")
+        .env("COREPACK_ENABLE_AUTO_PIN", "0")
+        .env("npm_config_manage_package_manager_versions", "false")
+        .env("pnpm_config_pm_on_fail", "ignore")
+        .args(args)
+        .kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
         .await
         .map_err(|_| "pnpm overrides configuration query timed out".to_string())?
@@ -217,6 +238,45 @@ mod tests {
         let program = directory.join("fake-pnpm");
         crate::test_support::exec::write_script(&program, &format!("#!/bin/sh\n{script}\n"), 0o755);
         program
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_queries_never_bootstrap_the_declared_pnpm() {
+        for (pin, legacy) in [
+            (Some("pnpm@10.33.0+sha512.abcdef"), true),
+            (Some("pnpm@12.1.0"), false),
+            (None, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut package = serde_json::json!({"resolutions": {"example": "1.0.0"}});
+            if let Some(pin) = pin {
+                package["packageManager"] = pin.into();
+            }
+            std::fs::write(dir.path().join("package.json"), package.to_string()).unwrap();
+            let program = fake(
+                dir.path(),
+                r#"
+if [ "$npm_config_manage_package_manager_versions" != false ] ||
+   [ "$pnpm_config_pm_on_fail" != ignore ] ||
+   [ "$COREPACK_ENABLE_PROJECT_SPEC" != 0 ] ||
+   [ "$COREPACK_ENABLE_NETWORK" != 0 ]; then
+    touch pnpm-lock.yaml
+fi
+case "$1" in
+  config) printf '{"other":"2.0.0"}' ;;
+  --version) touch version-query; printf '10.0.0' ;;
+  *) exit 1 ;;
+esac"#,
+            );
+            let overrides = PnpmOverrides::read_with(dir.path(), &program)
+                .await
+                .unwrap();
+            assert!(!dir.path().join("pnpm-lock.yaml").exists());
+            assert_eq!(dir.path().join("version-query").exists(), pin.is_none());
+            assert!(overrides.reason(&dependency("other")).is_some());
+            assert_eq!(overrides.reason(&dependency("example")).is_some(), legacy);
+        }
     }
 
     #[cfg(unix)]
