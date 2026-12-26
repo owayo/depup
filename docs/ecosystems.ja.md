@@ -315,6 +315,8 @@ Bundler の `git_source(:name) { ... }` で登録したカスタムの git sourc
 
 依存の取得元を確認するときは、プロジェクトと各 `path` リポジトリの `composer.json` の先頭にある UTF-8 の BOM を読み飛ばします。
 
+Composer の依存では、Packagist の `published-time` を基準に公開からの経過時間を判定します。古いコミットに最近タグを付けた版も、公開から待機期間を過ぎるまでは選びません。`published-time` が欠けているか不正な場合は、コミット日時（`time`）で補わず、公開日不明として age フィルタが有効な間は候補から外します。
+
 Packagist 以外のリポジトリが供給しうる依存は、対象外にします（`non-public source`）。`repositories` で Packagist を無効にした場合（`"packagist.org": false`）はすべての依存を、`package` と `path` のリポジトリはそこで定義するパッケージ（`provide` と `replace` を含む）を、それ以外のリポジトリ（私設の `composer` リポジトリ、`vcs`、`artifact` など）は `only` に一致するもの、`exclude` に一致しないもの、どちらもなければすべての依存を外します。depup は Packagist しか問い合わせないため、更新すると同名の公開パッケージの版を書き込むおそれがあります。`canonical: false` でも同じです。解釈できないリポジトリの設定があれば、すべての依存を外します（`source could not be verified`）。Composer のグローバルの設定は読みません。
 
 Composer のプラットフォームパッケージ（`php`、`hhvm`、`ext-*`、`lib-*`、Composer API パッケージなど）は対象外です。`1.0.0 as 1.1.0` のようなインラインエイリアスも対象外です。レジストリの最新版で上書きすると、エイリアスの宣言が壊れてしまうためです。

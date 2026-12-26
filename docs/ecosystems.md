@@ -319,6 +319,8 @@ In `composer.json`, depup updates `require` and `require-dev`; sections such as 
 
 When checking package sources, depup ignores a leading UTF-8 BOM in the project’s `composer.json` and in each `path` repository’s `composer.json`.
 
+For Composer dependencies, depup checks the minimum release age against Packagist’s `published-time`. A tag on an old commit can have a recent publication date. If `published-time` is missing or invalid, depup treats the date as unknown and excludes that version while the age filter is active. It never falls back to the commit timestamp (`time`).
+
 Dependencies that a repository other than Packagist may supply are not processed (`non-public source`). When `repositories` disables Packagist (`"packagist.org": false`), every dependency is skipped; `package` and `path` repositories skip the packages they define (including `provide` and `replace`); other repositories (a private `composer` repository, `vcs`, `artifact`, and so on) skip the packages matching `only`, the packages not matching `exclude`, or every dependency when neither filter is set. depup only queries Packagist, so updating them could write the version of a same-named public package. `canonical: false` does not change this. A repository setting depup cannot interpret skips every dependency (`source could not be verified`). The global Composer configuration is not read.
 
 Composer platform packages such as `php`, `hhvm`, `ext-*`, `lib-*`, and Composer API packages are not processed. Inline aliases such as `1.0.0 as 1.1.0` are not processed either, because overwriting them with the registry's latest version would break the alias declaration.

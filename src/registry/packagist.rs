@@ -18,9 +18,6 @@ const PACKAGIST_API_URL: &str = "https://repo.packagist.org/p2";
 /// p2 の応答の `minified` が示す圧縮形式 (Composer の `MetadataMinifier`)
 const MINIFIED_COMPOSER_2: &str = "composer/2.0";
 
-/// 圧縮形式で、直前の版にあったキーが消えたことを表す値
-const UNSET_MARKER: &str = "__unset";
-
 /// Packagist レジストリアダプタ
 pub struct PackagistAdapter {
     client: HttpClient,
@@ -45,9 +42,21 @@ struct PackagistVersionInfo {
     /// バージョン文字列 (例: "v1.0.0" または "1.0.0")。版ごとに必ず違うので、
     /// 圧縮形式でもどの要素にもある
     version: String,
-    /// ISO 8601 形式のリリースタイムスタンプ。圧縮形式では直前の版と同じなら省かれ、
-    /// 直前の版にあって消えるなら `"__unset"` になる
-    time: Option<String>,
+    /// `time` は作者の指定やコミット日時になり得る。Packagist が記録した公開日時だけを使う。
+    #[serde(rename = "published-time", default)]
+    published_time: PublishedTime,
+}
+
+/// p2 の圧縮形式では、省略されたキーだけが直前の値を引き継ぐ。
+#[derive(Debug, Default, Deserialize)]
+#[serde(untagged)]
+enum PublishedTime {
+    #[default]
+    #[serde(skip)]
+    Omitted,
+    Known(DateTime<Utc>),
+    /// `"__unset"`、null、不正な値はいずれも引き継ぎを止める。
+    Unknown(serde::de::IgnoredAny),
 }
 
 impl PackagistAdapter {
@@ -103,52 +112,24 @@ impl PackagistAdapter {
         lower.contains("dev") || lower.contains("-dev")
     }
 
-    /// `time` フィールドからリリース日時を解決する
-    ///
-    /// `time` が欠損またはパース不能な場合は日時不明として保持する。
-    fn resolve_released_at(time: Option<&str>) -> Option<DateTime<Utc>> {
-        time.and_then(|t| t.parse::<DateTime<Utc>>().ok())
-    }
-
-    /// 版の一覧の各要素の公開日時の文字列を、要素と同じ順で返す。
-    ///
-    /// p2 の応答は `"minified": "composer/2.0"` の圧縮形式で、各要素は直前の要素から
-    /// 変わったキーだけを持つ (同じ値のキーは省き、消えたキーは `"__unset"`)。
-    /// Composer の `MetadataMinifier::expand` と同じく直前の値を引き継いで読まないと、
-    /// 同じコミットに打ったタグのように `time` が直前の版と同じ版の公開日が無いことになる (#164)。
-    fn release_times(list: &[PackagistVersionInfo], minified: bool) -> Vec<Option<&str>> {
-        let mut inherited: Option<&str> = None;
-        list.iter()
-            .map(|info| {
-                let time = info.time.as_deref();
-                if !minified {
-                    return time;
-                }
-                match time {
-                    Some(UNSET_MARKER) => inherited = None,
-                    Some(time) => inherited = Some(time),
-                    None => {}
-                }
-                inherited
-            })
-            .collect()
-    }
-
-    /// 版の一覧を、dev 版を除いた VersionInfo の昇順の一覧にする。
-    ///
-    /// 圧縮形式の展開は dev 版も含めた並びのまま行う (dev 版を先に除くと、
-    /// その後の版が引き継ぐ値がずれる)。
+    /// p2 の圧縮形式では、dev 版を除く前に日時を展開する。先に除くと、
+    /// その次の版が引き継ぐ値がずれる (#164)。
     fn versions_from_list(list: &[PackagistVersionInfo], minified: bool) -> Vec<VersionInfo> {
-        let mut versions: Vec<VersionInfo> = list
-            .iter()
-            .zip(Self::release_times(list, minified))
-            .filter(|(info, _)| !Self::is_dev_version(&info.version))
-            .map(|(info, time)| {
-                // time が欠けても版自体は残し、age 判定に日付不明を伝える。
-                let released_at = Self::resolve_released_at(time);
-                VersionInfo::with_released_at(Self::normalize_version(&info.version), released_at)
-            })
-            .collect();
+        let mut versions = Vec::with_capacity(list.len());
+        let mut released_at = None;
+        for info in list {
+            released_at = match info.published_time {
+                PublishedTime::Known(date) => Some(date),
+                PublishedTime::Omitted if minified => released_at,
+                PublishedTime::Omitted | PublishedTime::Unknown(_) => None,
+            };
+            if !Self::is_dev_version(&info.version) {
+                versions.push(VersionInfo::with_released_at(
+                    Self::normalize_version(&info.version),
+                    released_at,
+                ));
+            }
+        }
         versions.sort();
         versions
     }
@@ -197,6 +178,66 @@ impl RegistryAdapter for PackagistAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{Dependency, SkipReason, UpdateResult, VersionSpec, VersionSpecKind};
+    use crate::update::{UpdateFilter, UpdateJudge};
+
+    #[test]
+    fn recent_publication_does_not_admit_tags_on_old_commits() {
+        let list: Vec<PackagistVersionInfo> = serde_json::from_str(r#"[
+            {"version":"v3.12.0","time":"2026-12-14T13:57:15Z","published-time":"2026-12-25T03:53:41Z"},
+            {"version":"v3.11.0","time":"2026-12-01T12:00:00Z","published-time":"2026-12-02T12:00:00Z"}
+        ]"#).unwrap();
+        let versions = PackagistAdapter::versions_from_list(&list, true);
+        let dep = Dependency::production(
+            "vendor/pkg",
+            VersionSpec::new(VersionSpecKind::Caret, "^3.11.0", "3.11.0"),
+            Language::Php,
+        );
+        let filter = UpdateFilter::new().with_min_age(std::time::Duration::from_secs(7 * 86400));
+        let judge = UpdateJudge::with_time(filter.clone(), "2026-12-26T03:02:00Z".parse().unwrap());
+        assert!(matches!(
+            judge.judge(&dep, &versions),
+            UpdateResult::Skip {
+                reason: SkipReason::AlreadyLatest,
+                ..
+            }
+        ));
+        let later = UpdateJudge::with_time(filter, "2027-01-01T03:53:41Z".parse().unwrap());
+        assert!(
+            matches!(later.judge(&dep, &versions), UpdateResult::Update { new_version, released_at, .. } if new_version == "3.12.0" && released_at == Some("2026-12-25T03:53:41Z".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn unverified_publication_never_falls_back_to_commit_time() {
+        let list: Vec<PackagistVersionInfo> = serde_json::from_str(
+            r#"[
+            {"version":"3.0.0","time":"2024-01-01T00:00:00Z"},
+            {"version":"2.0.0","time":"2024-01-01T00:00:00Z","published-time":"invalid"},
+            {"version":"1.0.0","time":"2024-01-01T00:00:00Z","published-time":"__unset"}
+        ]"#,
+        )
+        .unwrap();
+        let versions = PackagistAdapter::versions_from_list(&list, true);
+        assert_eq!(versions.len(), 3);
+        assert!(versions.iter().all(|v| v.released_at.is_none()));
+        let dep = Dependency::production(
+            "vendor/pkg",
+            VersionSpec::new(VersionSpecKind::Caret, "^1.0.0", "1.0.0"),
+            Language::Php,
+        );
+        let age = UpdateFilter::new().with_min_age(std::time::Duration::from_secs(86400));
+        assert!(matches!(
+            UpdateJudge::new(age).judge(&dep, &versions),
+            UpdateResult::Skip { reason: SkipReason::ReleaseDateUnknown(version), .. }
+                if version == "3.0.0"
+        ));
+        assert!(
+            UpdateJudge::new(UpdateFilter::new())
+                .judge(&dep, &versions)
+                .is_update()
+        );
+    }
 
     #[test]
     fn test_packagist_adapter_language() {
@@ -303,12 +344,12 @@ mod tests {
                     {
                         "version": "v10.0.0",
                         "version_normalized": "10.0.0.0",
-                        "time": "2023-02-14T15:00:00+00:00"
+                        "published-time": "2023-02-14T15:00:00+00:00"
                     },
                     {
                         "version": "v9.0.0",
                         "version_normalized": "9.0.0.0",
-                        "time": "2022-02-08T15:00:00+00:00"
+                        "published-time": "2022-02-08T15:00:00+00:00"
                     }
                 ]
             }
@@ -321,35 +362,28 @@ mod tests {
     }
 
     #[test]
-    fn test_deserialize_version_info() {
-        let json = r#"{"version": "v1.0.0", "version_normalized": "1.0.0.0", "time": "2023-01-01T12:00:00+00:00"}"#;
-        let info: PackagistVersionInfo = serde_json::from_str(json).unwrap();
-        assert_eq!(info.version, "v1.0.0");
-        assert!(info.time.is_some());
-    }
-
-    #[test]
-    fn test_deserialize_version_info_minimal() {
-        let json = r#"{"version": "1.0.0"}"#;
-        let info: PackagistVersionInfo = serde_json::from_str(json).unwrap();
-        assert_eq!(info.version, "1.0.0");
-        assert!(info.time.is_none());
-    }
-
-    #[test]
-    fn test_resolve_released_at_missing_time_is_unknown() {
-        assert_eq!(PackagistAdapter::resolve_released_at(None), None);
-    }
-
-    #[test]
-    fn test_resolve_released_at_invalid_time_is_unknown() {
+    fn explicit_invalid_values_stop_inheritance() {
+        let list: Vec<PackagistVersionInfo> = serde_json::from_str(
+            r#"[
+            {"version":"5.0.0","published-time":"2025-03-02T00:00:00Z"},
+            {"version":"4.0.0","published-time":null},
+            {"version":"3.0.0"},
+            {"version":"2.0.0","published-time":"2025-02-01T00:00:00Z"},
+            {"version":"1.0.0","published-time":42}
+        ]"#,
+        )
+        .unwrap();
+        let versions = PackagistAdapter::versions_from_list(&list, true);
         assert_eq!(
-            PackagistAdapter::resolve_released_at(Some("not-a-timestamp")),
-            None
+            versions
+                .iter()
+                .map(|v| v.released_at.is_some())
+                .collect::<Vec<_>>(),
+            [false, true, false, false, true]
         );
     }
 
-    /// 回帰テスト (#164): p2 の圧縮形式では、`time` を省いた版は直前の版の公開日時を
+    /// 回帰テスト (#164): p2 の圧縮形式では、`published-time` を省いた版は直前の版の公開日時を
     /// 引き継ぎ、`"__unset"` の版は公開日時が無い。dev 版を除いても引き継ぎはずれない。
     #[test]
     fn minified_versions_inherit_the_release_time_of_the_previous_entry() {
@@ -357,11 +391,11 @@ mod tests {
             "minified": "composer/2.0",
             "packages": {
                 "symfony/deprecation-contracts": [
-                    {"version": "v3.8.0", "version_normalized": "3.8.0.0", "time": "2026-06-05T06:23:12+00:00"},
+                    {"version": "v3.8.0", "version_normalized": "3.8.0.0", "published-time": "2026-06-05T06:23:12+00:00"},
                     {"version": "v3.7.1", "version_normalized": "3.7.1.0"},
-                    {"version": "3.7.x-dev", "version_normalized": "3.7.9999999.9999999-dev", "time": "2026-04-13T15:52:40+00:00"},
+                    {"version": "3.7.x-dev", "version_normalized": "3.7.9999999.9999999-dev", "published-time": "2026-04-13T15:52:40+00:00"},
                     {"version": "v3.7.0", "version_normalized": "3.7.0.0"},
-                    {"version": "v3.6.0", "version_normalized": "3.6.0.0", "time": "__unset"},
+                    {"version": "v3.6.0", "version_normalized": "3.6.0.0", "published-time": "__unset"},
                     {"version": "v3.5.0", "version_normalized": "3.5.0.0"}
                 ]
             }
@@ -391,13 +425,13 @@ mod tests {
         );
     }
 
-    /// 圧縮形式でない応答では、各要素をそのまま読む (`time` の無い版は日時不明)。
+    /// 圧縮形式でない応答では、各要素をそのまま読む (`published-time` の無い版は日時不明)。
     #[test]
     fn unminified_versions_do_not_inherit_release_times() {
         let json = r#"{
             "packages": {
                 "vendor/pkg": [
-                    {"version": "2.0.0", "time": "2024-01-01T00:00:00+00:00"},
+                    {"version": "2.0.0", "published-time": "2024-01-01T00:00:00+00:00"},
                     {"version": "1.0.0"}
                 ]
             }
@@ -409,18 +443,5 @@ mod tests {
         assert_eq!(versions[0].version, "1.0.0");
         assert_eq!(versions[0].released_at, None);
         assert!(versions[1].released_at.is_some());
-    }
-
-    #[test]
-    fn test_resolve_released_at_parses_valid_time() {
-        let resolved = PackagistAdapter::resolve_released_at(Some("2023-02-14T15:00:00+00:00"));
-        assert_eq!(
-            resolved,
-            Some(
-                "2023-02-14T15:00:00+00:00"
-                    .parse::<DateTime<Utc>>()
-                    .unwrap()
-            )
-        );
     }
 }
