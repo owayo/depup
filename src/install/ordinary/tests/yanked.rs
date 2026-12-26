@@ -63,6 +63,7 @@ async fn yanked_preinstall_transitive_preserves_age_eligible_updates() {
             node_baseline: NodeBaseline::Known(BTreeSet::new()),
             node_audit: Mutex::new(None),
             edit_after_audit: false,
+            expire_rollback: false,
             programs: Mutex::default(),
         },
     };

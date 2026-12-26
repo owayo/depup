@@ -208,29 +208,42 @@ pub(crate) async fn run_with(
     let baselines = node_baselines(plan, result, &mut tx, checks, false).await;
     let osv_baselines = node_baselines(plan, result, &mut tx, checks, true).await;
     tx.prepare_uv(orchestrator).await;
-    tx.execute(install);
+    tx.execute(&mut install);
     let mut audit_plan = plan.rust_audit_plan(orchestrator, result);
     // Cargo.lock を受け持つ単位がすでに失敗していれば、その lock は復元されるので監査しない。
     // 同じディレクトリの別の言語の単位 (Bundler・Go・uv など) の失敗では外さない (#89)。
     tx.pending_report().exclude_rust_audits(&mut audit_plan);
     let mut rollback_osv = RollbackOsvChecks::default();
-    let failures = &mut result.summary.lock_age_failures;
-    audit_rust_locks(
+    let canceled = audit_rust_locks(
         args,
-        &audit_plan,
+        &mut audit_plan,
         &mut tx,
         checks,
         &mut rollback_osv,
-        failures,
+        &mut result.summary,
+        &mut install,
     )
     .await;
+    let failures = &mut result.summary.lock_age_failures;
     audit_node_locks(args, plan, &baselines, &mut tx, checks, failures).await;
-    let mut audit_failed = !failures.is_empty();
+    let mut audit_failed = !failures.is_empty() || !canceled.is_empty();
     let security = audit_osv(args, plan, &audit_plan, &osv_baselines, &mut tx, checks).await;
     audit_failed |= security.failed;
     let recovery = tx.rollback();
     let report_error = recovery.print(&mut std::io::stderr(), args.verbose).err();
     recovery.mark_result(result);
+    // 再試行後に OSV などで単位全体を戻した場合は、その復元結果を優先する。
+    for (index, item) in canceled {
+        let manifest = &mut result.summary.manifests[index];
+        let update = &mut manifest.results[item];
+        if update.write_error().is_none() {
+            update.record_cancellation(
+                "lock verification failed; update canceled: Cargo age rollback timed out; retried independent updates".into(),
+                crate::domain::UpdateCancellation { lock_verification: true, recovered: true },
+            );
+            manifest.modified = manifest.has_updates();
+        }
+    }
     for (path, bytes, notices) in security.notices {
         if std::fs::read(path).is_ok_and(|final_bytes| final_bytes == bytes) {
             audit_failed |=
@@ -375,18 +388,20 @@ async fn node_baselines(
 /// 共有 Cargo.lock ごとに監査し、監査自身の差し戻しを採用して、復元する単位を失敗にする。
 async fn audit_rust_locks(
     args: &CliArgs,
-    plan: &RustAuditPlan,
+    plan: &mut RustAuditPlan,
     tx: &mut InstallTransactions,
     checks: &impl Checks,
     rollback_osv: &mut RollbackOsvChecks,
-    failures: &mut Vec<LockAgeFailure>,
-) {
+    summary: &mut UpdateSummary,
+    runner: &mut impl FnMut(&PreparedInstall) -> InstallResult,
+) -> Vec<(usize, usize)> {
+    let mut canceled = Vec::new();
     for directory in &plan.missing_lock_dirs {
         eprintln!(
             "  {} — cannot audit --age: Cargo.lock not found",
             crate::user_path::display(directory)
         );
-        failures.push(age_problem(
+        summary.lock_age_failures.push(age_problem(
             directory,
             Language::Rust,
             "Cargo.lock not found".into(),
@@ -398,7 +413,7 @@ async fn audit_rust_locks(
         );
     }
     if plan.locks.is_empty() {
-        return;
+        return canceled;
     }
     if args.verbose {
         eprintln!();
@@ -407,7 +422,7 @@ async fn audit_rust_locks(
     let mut progress = Progress::new(!args.quiet);
     progress.start(0, "Auditing Cargo.lock against --age");
     let bar = progress.bar();
-    for lock in &plan.locks {
+    for lock in &mut plan.locks {
         if lock.policy.min_age.is_none() {
             continue;
         }
@@ -418,7 +433,7 @@ async fn audit_rust_locks(
                     crate::user_path::display(&lock.directory)
                 )
             });
-            failures.push(age_problem(
+            summary.lock_age_failures.push(age_problem(
                 &lock.directory,
                 Language::Rust,
                 format!("pre-install {problem}"),
@@ -431,27 +446,128 @@ async fn audit_rust_locks(
             );
             continue;
         }
-        let (audit, receipt) = checks.rust_lock(lock, bar.as_ref()).await;
+        let path = lock.directory.join("Cargo.lock");
+        let (mut audit, receipt) = checks.rust_lock(lock, bar.as_ref()).await;
+        let mut ownership_problem = accept_receipt(tx, &path, receipt.as_ref());
+        if ownership_problem.is_none()
+            && tx.manages(&path)
+            && let Some(receipt) = receipt.filter(|receipt| receipt.rollback_timed_out)
+            && let Some(excluded) = affected_updates(lock, &audit, &receipt)
+        {
+            match progress.suspend(|| tx.retry_cargo(lock, summary, &excluded, runner)) {
+                Ok(true) => {
+                    progress.suspend(|| {
+                        eprintln!(
+                            "  {} — Cargo age rollback timed out; retried without {}",
+                            crate::user_path::display(&lock.directory),
+                            named(&excluded.iter().cloned().collect::<Vec<_>>())
+                        )
+                    });
+                    canceled.extend(exclude_updates(lock, &excluded, summary));
+                    let (retry, receipt) = checks.rust_lock(lock, bar.as_ref()).await;
+                    audit = retry;
+                    ownership_problem = accept_receipt(tx, &path, receipt.as_ref());
+                    if receipt.is_none() {
+                        ownership_problem = Some("could not verify the retried Cargo.lock".into());
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => audit
+                    .problems
+                    .push(format!("cannot retry Cargo updates: {error}")),
+            }
+        }
         rollback_osv.record(&lock.directory, &audit);
         print_rust_audit(&lock.directory, &audit, args.verbose, &progress);
         let mut reason = rust_restore_reason(&audit, &lock.baseline);
-        let path = lock.directory.join("Cargo.lock");
         tx.record_exemptions(&path, audit.exemptions.clone());
-        // 監査が保証したバイト列だけを採用する。どの単位にも含まれない lockfile は監査だけの対象。
-        let ownership_problem = receipt.filter(|_| tx.manages(&path)).and_then(|receipt| {
-            tx.accept_audit_lock(&path, &receipt.before, &receipt.after)
-                .err()
-                .map(|error| format!("Cargo.lock changed outside the --age audit ({error})"))
-        });
         if let Some(problem) = &ownership_problem {
             reason.get_or_insert_with(|| problem.clone());
         }
-        failures.extend(rust_age_failure(&lock.directory, &audit, ownership_problem));
+        summary.lock_age_failures.extend(rust_age_failure(
+            &lock.directory,
+            &audit,
+            ownership_problem,
+        ));
         if let Some(reason) = reason {
             tx.fail_holder(&path, reason);
         }
     }
     progress.finish_and_clear();
+    canceled
+}
+
+/// 再監査の優先版と lock の食い違いの表示から、取り消した更新を除く。
+/// 出力用の取り消しは OSV と復元が終わってから記録するため、対象の位置を返す。
+fn exclude_updates(
+    lock: &mut RustLockPlan,
+    excluded: &BTreeSet<String>,
+    summary: &UpdateSummary,
+) -> Vec<(usize, usize)> {
+    let mut canceled = Vec::new();
+    lock.preferred.retain(|name, _| !excluded.contains(name));
+    for manifest in &mut lock.manifests {
+        manifest
+            .updates
+            .retain(|item| !excluded.contains(&item.name));
+        for (i, item) in summary.manifests[manifest.index].results.iter().enumerate() {
+            if item.is_update()
+                && item.write_error().is_none()
+                && excluded.contains(item.package_name())
+            {
+                canceled.push((manifest.index, i));
+            }
+        }
+    }
+    canceled
+}
+
+fn accept_receipt(
+    tx: &mut InstallTransactions,
+    path: &Path,
+    receipt: Option<&AuditReceipt>,
+) -> Option<String> {
+    receipt.filter(|_| tx.manages(path)).and_then(|receipt| {
+        tx.accept_audit_lock(path, &receipt.before, &receipt.after)
+            .err()
+            .map(|error| format!("Cargo.lock changed outside the --age audit ({error})"))
+    })
+}
+
+/// 今回入った未解消の版から依存元だけをたどる。同じ workspace の兄弟には広げない。
+fn affected_updates(
+    lock: &RustLockPlan,
+    audit: &LockAgeAuditResult,
+    receipt: &AuditReceipt,
+) -> Option<BTreeSet<String>> {
+    if lock.preferred.len() < 2 {
+        return None;
+    }
+    let graph = crate::cargo_rollback::graph::LockGraph::from_lock_content(
+        std::str::from_utf8(&receipt.after).ok()?,
+    );
+    let mut pending: Vec<_> = audit
+        .remaining
+        .keys()
+        .filter(|(name, version)| {
+            !lock
+                .baseline
+                .get(name)
+                .is_some_and(|old| old.contains(version))
+        })
+        .cloned()
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
+    while let Some(key) = pending.pop() {
+        if seen.insert(key.clone()) {
+            pending.extend(graph.dependents(&key));
+            if lock.preferred.contains_key(&key.0) {
+                excluded.insert(key.0);
+            }
+        }
+    }
+    (!excluded.is_empty() && excluded.len() < lock.preferred.len()).then_some(excluded)
 }
 
 /// Node の lockfile を読み取り専用で監査し、復元する単位を失敗にする。

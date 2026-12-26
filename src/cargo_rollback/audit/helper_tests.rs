@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+fn slow_updates_extend_only_the_bounded_rollback_window() {
+    let mut state = AuditState::new(LOCK_AGE_AUDIT_BUDGET);
+    state.frozen_clock = true;
+    for _ in 0..18 {
+        state.credit_update_time(Duration::from_secs(19));
+    }
+    assert_eq!(state.remaining(), Duration::from_secs(180 + 18 * 19));
+    state.credit_update_time(Duration::from_secs(119));
+    assert_eq!(state.remaining(), Duration::from_secs(180 + 18 * 19 + 30));
+    for _ in 0..50 {
+        state.credit_update_time(Duration::from_secs(20));
+    }
+    assert_eq!(state.remaining(), MAX_ROLLBACK_BUDGET);
+    assert_eq!(state.deadline, state.started + MAX_ROLLBACK_BUDGET);
+}
+
 /// 仮想時計は実時間を数えず、オフセットだけを経過時間にする。短い予算のテストは
 /// これを使い、cargo の起動が遅い (負荷の高い) 環境でも同じ分岐を通る (#86)
 #[test]
