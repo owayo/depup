@@ -1,6 +1,6 @@
 //! YAML のイベントから、外部のアクションを指す `uses` とジョブ・サービスのイメージを拾う。
-//! ワークフローでは jobs.<id>.uses と jobs.<id>.steps[].uses、アクション定義では
-//! composite action の runs.steps[].uses を見る。
+//! ワークフローではジョブとステップ（`parallel` 内も含む）の `uses` を見る。
+//! アクション定義では composite action の `runs.steps[].uses` だけを見る。
 //! YAML 全体を再出力せず、元の文字列の参照と版コメントだけを差し替える。
 
 use super::{is_sha, version};
@@ -185,6 +185,7 @@ impl Position {
             (Services, _) => Service,
             (Container | Service, "image") => Image,
             (Job | Runs, "steps") => Steps,
+            (Step, "parallel") if kind == Kind::Workflow => Steps,
             (Runs, "using") => Using,
             (Job | Step, "uses") => Uses,
             _ => Other,

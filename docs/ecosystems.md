@@ -73,7 +73,7 @@ depup reads the following files under the given root.
 
 | File | References to pin |
 |---|---|
-| `*.yml` and `*.yaml` directly in `.github/workflows/` | `jobs.<id>.uses`, `jobs.<id>.steps[].uses` and [job and service images](#job-and-service-images) |
+| `*.yml` and `*.yaml` directly in `.github/workflows/` | `jobs.<id>.uses`, `jobs.<id>.steps[].uses`, `uses` in nested `parallel` steps, and [job and service images](#job-and-service-images) |
 | `action.yml` or `action.yaml` in the root | `runs.steps[].uses` of a composite action (`runs.using: composite`) |
 | `action.yml` or `action.yaml` anywhere under `.github/actions/` | Same as above |
 
