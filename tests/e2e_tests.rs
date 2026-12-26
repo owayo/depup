@@ -136,6 +136,7 @@ fn github_actions_is_opt_in_and_checks_root_workflows_and_action_definitions() {
 
     let actions = execute(&["--github-actions"]);
     assert_eq!(actions.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&actions.stderr).contains("broken.yaml"));
     let json: serde_json::Value = serde_json::from_slice(&actions.stdout).unwrap();
     assert_eq!(json["manifests"], serde_json::json!([]));
     assert!(json["errors"][0].as_str().unwrap().contains("broken.yaml"));
@@ -642,22 +643,121 @@ mod exit_code_tests {
         );
     }
 
-    /// 不正パスでの終了コードを確認する
     #[test]
-    fn test_exit_code_nonexistent_path() {
-        let binary = get_binary_path();
-
-        let output = Command::new(&binary)
-            .args(["--dry-run", "/nonexistent/path/that/does/not/exist"])
+    fn target_must_be_an_existing_directory_after_cd() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("empty")).unwrap();
+        fs::write(dir.path().join("package.json"), "{}").unwrap();
+        for flags in [
+            &[][..],
+            &["--github-actions"],
+            &["--submodules"],
+            &["--audit-lock"],
+        ] {
+            for target in ["missing", "package.json"] {
+                let output = Command::new(get_binary_path())
+                    .arg("--cd")
+                    .arg(dir.path())
+                    .args(["--dry-run", "--json"])
+                    .args(flags)
+                    .arg(target)
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains(target) && stderr.contains("directory"),
+                    "{stderr}"
+                );
+                assert!(output.stdout.is_empty());
+            }
+        }
+        let empty = Command::new(get_binary_path())
+            .arg("--cd")
+            .arg(dir.path())
+            .args(["--dry-run", "--github-actions", "empty"])
             .output()
-            .expect("Failed to execute command");
+            .unwrap();
+        assert!(empty.status.success(), "{empty:?}");
+    }
 
-        // 空マニフェスト扱いなので成功するはず。
-        // このツールは存在しないパスを空ディレクトリとして扱う。
-        assert!(
-            output.status.success(),
-            "Should handle non-existent path gracefully"
-        );
+    #[test]
+    fn audit_lock_errors_reach_stderr_once_with_or_without_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = "No supported Cargo or Node manifest found";
+        for flags in [&[][..], &["--json"]] {
+            let output = Command::new(get_binary_path())
+                .arg("--audit-lock")
+                .args(flags)
+                .arg(dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+            if flags.contains(&"--json") {
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(json["checked"], 0);
+                assert_eq!(json["errors"], serde_json::json!([message]));
+            } else {
+                assert!(String::from_utf8_lossy(&output.stdout).contains("0 versions checked"));
+            }
+        }
+    }
+
+    // --install はグローバル設定を作成するため、HOME を隔離できる Unix に限る。
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_lock_refresh_reports_the_json_reason_on_stderr_once() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(get_binary_path())
+            .env("HOME", home.path())
+            .args(["--install", "--refresh-lock", "--no-osv", "--json"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let refresh = &json["lock_refreshes"][0];
+        assert_eq!(refresh["status"], "unsupported");
+        let reason = refresh["error"].as_str().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches(reason).count(), 1, "{stderr}");
+    }
+
+    #[test]
+    fn manifest_errors_reach_stderr_in_every_output_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("package.json"), "{").unwrap();
+        for flags in [
+            &[][..],
+            &["-q"],
+            &["--diff"],
+            &["--json"],
+            &["--verbose"],
+            &["--verbose", "--json"],
+        ] {
+            let output = Command::new(get_binary_path())
+                .args(["--dry-run", "--node", "--no-osv"])
+                .args(flags)
+                .arg(dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.matches("Failed to parse").count(), 1, "{stderr}");
+            assert!(stderr.contains("package.json"), "{stderr}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if flags.contains(&"--json") {
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert!(json["errors"][0].as_str().unwrap().contains("package.json"));
+            } else if flags.contains(&"-q") || flags.contains(&"--diff") {
+                assert!(!stdout.contains("Failed to parse"), "{stdout}");
+            } else {
+                assert!(stdout.contains("Failed to parse"), "{stdout}");
+            }
+        }
     }
 }
 

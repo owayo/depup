@@ -77,8 +77,9 @@ pub(super) fn print_notices(
 ) -> bool {
     let mut retained = false;
     for (package, report) in notices {
-        retained |= !report.retained_versions.is_empty();
-        if live_details {
+        let has_retained_versions = !report.retained_versions.is_empty();
+        retained |= has_retained_versions;
+        if live_details || has_retained_versions {
             eprintln!("  ⚠ {}", report.describe(&package));
         }
         result

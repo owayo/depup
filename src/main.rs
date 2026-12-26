@@ -12,6 +12,7 @@
 use clap::Parser;
 use depup::cli::CliArgs;
 use depup::config::DepupConfig;
+use depup::domain::ReferenceOutcome;
 use depup::global_config::{GlobalConfig, resolve_max_change, resolve_osv};
 use depup::install::InstallPlan;
 use depup::orchestrator::Orchestrator;
@@ -54,6 +55,20 @@ async fn main() -> ExitCode {
 /// アプリケーションのメインロジック
 async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     let mut args = args;
+
+    // --cd 適用後の PATH を全モードで検査し、空のディレクトリと区別する。
+    let path = &args.path;
+    let metadata = path.metadata().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot access target directory '{}': {error}",
+            path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "target path '{}' is not a directory",
+        path.display()
+    );
 
     // グローバル設定 (~/.config/depup/config.toml) を読み込み、
     // CLI > config > 組み込みデフォルトの優先順位で age / osv を確定する。
@@ -163,15 +178,13 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
                     );
                 }
             }
-            for error in &report.errors {
-                eprintln!("OSV: {error}");
-            }
             println!(
                 "OSV: {} versions checked, {} affected",
                 report.checked,
                 report.findings.len()
             );
         }
+        report_audit_failures(&report, &mut io::stderr().lock())?;
         return Ok(if report.failed() {
             ExitCode::from(2)
         } else {
@@ -207,14 +220,7 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
         stdout.flush()?;
     }
 
-    // verbose モードではエラーを表示
-    if args.verbose && !result.errors.is_empty() {
-        eprintln!();
-        eprintln!("Errors encountered:");
-        for error in &result.errors {
-            eprintln!("  - {}", error);
-        }
-    }
+    report_diagnostics(&result, args.verbose);
 
     let mut age_audit_failed = false;
     // dry-run でない場合、要求があればパッケージマネージャの install を実行
@@ -252,6 +258,58 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
         Ok(ExitCode::from(2))
     } else {
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+/// --audit-lock は通常の更新結果を経由しない。終了コードに影響する検出だけを通知する。
+fn report_audit_failures(
+    report: &depup::orchestrator::lock_audit::Report,
+    stderr: &mut impl Write,
+) -> io::Result<()> {
+    for error in &report.errors {
+        writeln!(stderr, "OSV: {error}")?;
+    }
+    for finding in report.findings.iter().filter(|finding| finding.malware) {
+        writeln!(
+            stderr,
+            "OSV: MALWARE {} {}@{}",
+            finding.ecosystem, finding.package, finding.version
+        )?;
+    }
+    Ok(())
+}
+
+/// stdout の形式によらず失敗理由を通知する。install 中の失敗は install 側が報告する。
+fn report_diagnostics(result: &depup::orchestrator::OrchestratorResult, verbose: bool) {
+    if verbose && !result.errors.is_empty() {
+        eprintln!();
+        eprintln!("Errors encountered:");
+        for error in &result.errors {
+            eprintln!("  - {error}");
+        }
+    } else {
+        for error in result.errors.iter().filter(|e| !e.is_warning()) {
+            eprintln!("Error: {error}");
+        }
+    }
+
+    // 参照ごとの失敗は errors とは別に記録される。
+    for module in result.summary.submodules.iter().flatten() {
+        if let ReferenceOutcome::Failed { error } = &module.outcome {
+            eprintln!("Error: submodule {} failed: {error}", module.path);
+        }
+    }
+    for workflow in result.summary.github_actions.iter().flatten() {
+        for action in &workflow.actions {
+            if let ReferenceOutcome::Failed { error } = &action.outcome {
+                eprintln!(
+                    "Error: {}:{} {} failed: {error}",
+                    workflow.path.display(),
+                    action.line,
+                    action.action
+                );
+            }
+        }
     }
 }
 
@@ -365,6 +423,30 @@ mod final_output_tests {
     };
     use depup::manifest::{ManifestWriter, PackageJsonParser};
     use depup::orchestrator::OrchestratorResult;
+
+    #[test]
+    fn audit_stderr_identifies_malware_and_omits_advisory_only_findings() {
+        use depup::orchestrator::lock_audit::{Finding, Report};
+
+        let finding = |package: &str, malware| Finding {
+            ecosystem: "npm".into(),
+            package: package.into(),
+            version: "1.2.3".into(),
+            advisories: Vec::new(),
+            malware,
+            reported_fixes: Default::default(),
+            via: Default::default(),
+        };
+        let report = Report {
+            findings: vec![finding("advisory-only", false), finding("affected", true)],
+            ..Default::default()
+        };
+        let mut stderr = Vec::new();
+        report_audit_failures(&report, &mut stderr).unwrap();
+        assert!(report.failed());
+        assert_eq!(stderr, b"OSV: MALWARE npm affected@1.2.3\n");
+    }
+
     #[derive(Default)]
     struct Output {
         bytes: Vec<u8>,
