@@ -257,15 +257,17 @@ Updates allowed under these conditions report fixed vulnerabilities, new vulnera
 
 ## Configuration
 
-Command-line flags override depup's global defaults for that run. Project cooldowns configured in pnpm, Bun, or mise take precedence over both `--age` and `--no-age`.
+Command-line flags override your global settings. A longer project cooldown still applies.
+
+Run `depup --audit-lock` to check current Cargo, npm and pnpm dependencies, including transitive versions, against OSV without updating them. See [audit output and exit codes](docs/cli-reference.md#lockfile-audit).
 
 | Setting | Location | Purpose |
 |---|---|---|
 | Global defaults | `~/.config/depup/config.toml`, created on the first run | Default `age`, `osv`, `osv_risk_tradeoff`, and `max_change`, plus [trusted owners, packages and verified publishers by source](docs/configuration.md#trust-owners-and-packages-by-source) (`age_exempt`) |
 | Project limits | `.depup.toml` | Narrow age exemptions by source, package and optional version. Set per-tool mise update limits. |
 | Monorepo directories | `.depup` at the project root | Additional directories to process |
-| Cooldown for all languages | pnpm's `minimumReleaseAge` (`minimum-release-age` in `.npmrc`), Bun's `minimumReleaseAge`, and mise's `[settings].minimum_release_age` | Use the longest applicable project cooldown for each manifest, including inherited settings |
-| Additional Python and mise constraints | uv's `exclude-newer` and mise's global, local, and per-tool `minimum_release_age` | Apply stricter cutoffs to the relevant language or tool during candidate selection and installation |
+| Cooldown for all languages | pnpm's `minimumReleaseAge` (`minimum-release-age` in `.npmrc`), Bun's `minimumReleaseAge`, and mise's `[settings].minimum_release_age` | Use the longest of the user and inherited project cooldowns for each manifest |
+| [Additional package manager limits](docs/configuration.md#package-manager-release-cutoffs) | Cargo, npm, Yarn and pip cutoffs, uv's `exclude-newer` and mise's global, local, and per-tool `minimum_release_age` | Apply stricter cutoffs to the relevant language or tool during candidate selection and installation |
 
 Shared installs and Cargo workspace locks use the strictest applicable member policy, including members with no updates. See [Age Filter](docs/usage.md#age-filter) and [Transitive Dependencies](docs/usage.md#transitive-dependencies-and-the-age-filter) for details.
 

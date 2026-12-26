@@ -56,6 +56,10 @@ depup は両方に共通するメジャー・マイナーの系列（例 `2.10.x
 
 ## GitHub Actions
 
+同じリポジトリのタグ一覧を再利用し、異なるリポジトリを最大 4 件並行して確認します。固定 SHA と完全な版コメントが一致しない場合や、タグからの到達を確認できない場合は標準エラーに警告を出します。固定した外部アクションの定義も最大 32 件、深さ 3、各 256 KiB まで読み、composite action 内で SHA に固定されていない外部の `uses` を通知します。外部の定義は書き換えません。`run` のコマンド、ローカル参照、再利用可能なワークフローの中身は検査しません。
+
+`services.<name>` の短縮形も対象です。フロー形式で後続のフィールドがあるときは SHA だけを置き換えます。アンカーや別名の参照は理由を表示して見送ります。`# 3 attempts` のようなコメントは版として扱いません。
+
 リポジトリのルートで次のコマンドを実行します。1 行目で差分を確認し、2 行目で外部アクション、再利用可能なワークフロー、コンテナイメージを固定します。通常の依存更新では、これらのファイルに触れません。
 
 ```bash
@@ -112,6 +116,8 @@ Docker Hub の公開イメージを `jobs.<id>.container`、`jobs.<id>.container
 depup --submodules --dry-run --diff third_party
 depup --submodules --only third_party/example
 ```
+
+depup はサブモジュールの Git コマンドの標準入力を閉じます。`git ls-remote` と `git fetch` では、`GIT_SSH`、`GIT_SSH_COMMAND`、各サブモジュールで有効な `core.sshCommand` を尊重します。どれも指定がなければ `ssh -o ControlMaster=no -o BatchMode=yes` を使い、パスフレーズの入力やホスト鍵の確認が必要な場合は待たずに失敗します。
 
 既定の更新先はリモートの `HEAD` です。`.gitmodules` に `submodule.<name>.branch` があれば指定されたブランチを使い、親リポジトリのローカル Git 設定にも同じキーがあればそちらを優先します。`branch = .` は親リポジトリの現在のブランチ名を使います。[Git のサブモジュールの仕様](https://git-scm.com/docs/git-submodule)を参照してください。
 
@@ -303,6 +309,8 @@ Bundler の `git_source(:name) { ... }` で登録したカスタムの git sourc
 
 `composer.json` で更新するのは `require` と `require-dev` です。`replace` / `provide` / `conflict` などのセクションは変更しません。明示的な等価演算子（`=1.2.3` / `==1.2.3`）は、演算子を保ったまま更新します。「等しくない」を `<>` で書いた除外制約（`<>1.2.3` など）は、解析しますが書き換えず、スキップします（[自動更新しない制約](usage.ja.md#自動更新しない制約)）。
 
+依存の取得元を確認するときは、プロジェクトと各 `path` リポジトリの `composer.json` の先頭にある UTF-8 の BOM を読み飛ばします。
+
 Packagist 以外のリポジトリが供給しうる依存は、対象外にします（`non-public source`）。`repositories` で Packagist を無効にした場合（`"packagist.org": false`）はすべての依存を、`package` と `path` のリポジトリはそこで定義するパッケージ（`provide` と `replace` を含む）を、それ以外のリポジトリ（私設の `composer` リポジトリ、`vcs`、`artifact` など）は `only` に一致するもの、`exclude` に一致しないもの、どちらもなければすべての依存を外します。depup は Packagist しか問い合わせないため、更新すると同名の公開パッケージの版を書き込むおそれがあります。`canonical: false` でも同じです。解釈できないリポジトリの設定があれば、すべての依存を外します（`source could not be verified`）。Composer のグローバルの設定は読みません。
 
 Composer のプラットフォームパッケージ（`php`、`hhvm`、`ext-*`、`lib-*`、Composer API パッケージなど）は対象外です。`1.0.0 as 1.1.0` のようなインラインエイリアスも対象外です。レジストリの最新版で上書きすると、エイリアスの宣言が壊れてしまうためです。
@@ -335,11 +343,15 @@ Gradle の文字列記法では、`:resources@zip` や `@aar` のような class
 
 `-SNAPSHOT` / `.SNAPSHOT` で終わるバージョンを直接指定した依存（`1.2.3-SNAPSHOT`、`1.2.3-SNAPSHOT!!`、`[1.2.3-SNAPSHOT]`）は対象外です。SNAPSHOT は、依存を解決するたびに最新のタイムスタンプ付きビルドを取り直す「動く参照」です。固定のリリース版へ書き換えると、ビルドに使われる中身が気づかないうちに変わります。`.Final` / `.RELEASE` / `-jre` / `-SP1` のような安定版の qualifier が付いたバージョンは、通常どおり更新します。
 
+同じ Maven 座標で複数のビルドを配布している場合、depup は `-android`、`-jre`、`.jre8`、`-jdk5`、`-groovy-3.0`、`-0.6.x-compat` などが示す対象環境を維持します。現在版に接尾辞がない場合、同じ数値の版に接尾辞のない候補があればそちらを選びます。たとえば `0.9.1` と `0.9.1-0.6.x-compat` があれば `0.9.1` を選びます。
+
 Gradle の `resolutionStrategy { force ... }` / `constraints { }` / `dependencySubstitution { }` の中に書かれた座標は対象外です。これらのブロックは、他の場所で宣言済みのバージョンを再掲するものです。別々の宣言として扱うと同じ座標が重複し、書き込み先が曖昧になって更新できなくなります。
 
 JVM 系の milestone 版はプレリリースとして扱い、現在のバージョンが安定版なら候補から外します。対象は `4.0.0-M1`、旧 Spring Boot のドット区切り `2.0.0.M1`、省略しない綴りの `-milestone1` です。この扱いがないと、`assertj-core 3.24.2` が `4.0.0-M1` へ、`junit-bom 5.10.0` が `5.13.0-M3` へ、`spring-core 5.3.23` が `7.0.0-M6` へ更新されてしまいます。判定は「`m` の直後が数字」のトークンに限るため、JVM の安定版の qualifier（`.Final`、`-jre`、`-android`、`.RELEASE`、`.GA`、`-SP1`）や `-macos1` のような識別子を誤判定しません。他のプレリリースと同じく、現在のバージョンが milestone の場合は候補に milestone を残すため、次の milestone へ進めます。
 
 ### NuGet
+
+従来の `packages.config` は更新を見送ります。アセンブリ参照も合わせて変えるため `nuget update` を使ってください。
 
 `depup --nuget --dry-run --diff` で、現在のディレクトリと `.depup` に記載したディレクトリを調べます。`.csproj`、`.fsproj`、`.vbproj`、`.vcxproj` の `PackageReference` と、`Directory.Packages.props` の `PackageVersion` が対象です。`Version` 属性と子要素の両方を読めます。
 
@@ -350,9 +362,9 @@ JVM 系の milestone 版はプレリリースとして扱い、現在のバー�
 <PackageVersion Include="Newtonsoft.Json" Version="13.0.3" />
 ```
 
-集中管理する場合、プロジェクト側ではバージョンを省きます。depup は版が書かれている宣言だけを更新します。階層が分かれる場合はそれぞれのディレクトリを `.depup` に追加してください。MSBuild で単に版番号を指定すると下限を表します。`[1.2.3]` のような固定版と従来の `packages.config` の更新には `--include-pinned` が必要です。範囲、ワイルドカード、プロパティ参照、重複、条件付きの宣言や上書き指定は維持します。`--install` でも MSBuild の実行や NuGet のロックファイルの復元は行いません。
+集中管理する場合、プロジェクト側ではバージョンを省きます。depup は版が書かれている宣言だけを更新します。階層が分かれる場合はそれぞれのディレクトリを `.depup` に追加してください。MSBuild で単に版番号を指定すると下限を表します。`[1.2.3]` のような固定版には `--include-pinned` が必要です。範囲、ワイルドカード、プロパティ参照、重複、条件付きの宣言や上書き指定は維持します。`--install` でも MSBuild の実行や NuGet のロックファイルの復元は行いません。
 
-公開されている nuget.org のパッケージに対応し、V3 API から掲載中の版と公開日を取得します。対象または親ディレクトリに一般的なファイル名の NuGet.Config があればそのディレクトリを除外し、マニフェストで復元先を指定している場合は処理を中止します。インポート、ユーザー設定やフィードの割り当ては評価しません。これらの設定で非公開の依存を解決するプロジェクトは対象から外してください。
+公開元を検証できた nuget.org の掲載中かつ非推奨でない版が対象です。対象からリポジトリのルートまでの `Directory.Build.props`、`Directory.Build.targets`、`Directory.Packages.props` とマニフェストの復元先を確認します。`NuGet.Config` がある場合は `<clear />` の後に nuget.org だけが残り、別の取得元への割り当てがない場合に限ります。任意のインポートや利用者設定は評価しません。
 
 ネイティブファイルを同梱する場合、版を指定した要素に depup 独自の子要素 `DepupSha256` を追加できます。1行に64桁の16進数、空白、アーカイブ内のパスを記載します。大文字と小文字を区別し、必須のアーカイブ全体には `.` を指定します。更新時は選んだ版をダウンロードし、ディスクに展開せずに SHA-256 を計算して版と一緒に書き換えます。取得サイズと指定したファイルの展開後の合計はそれぞれ64 MiBまでです。取得に失敗した場合やファイルが見つからない場合、その依存の更新を中止します。配布前には発行元の署名も別途確認してください。
 
@@ -371,7 +383,7 @@ Swift で対象になるのは、GitHub の URL で指定し、バージョン�
 
 mise（[jdx/mise](https://mise.jdx.dev)）の設定ファイルに書かれたツールバージョンも、他の言語と同じワークフロー（検出 → 解析 → 判定 → 書き込み）で更新します。バージョン一覧は `mise ls-remote <tool> --json` から取得するため、mise が対応するすべてのバックエンド（core / aqua / ubi / asdf / npm: / cargo: / go: / pipx: など）をそのまま扱えます。Windows では、`PATH` 上の `.cmd` / `.bat` シムでもバージョン一覧を取得できます。
 
-depup は mise の確認を自動では承認しません（`MISE_YES` を渡しません）。未信頼の設定ファイルを信頼するかどうかや、プラグインを導入するかどうかの確認が必要な場合、`mise ls-remote` は失敗し、そのツールは取得の失敗として表示されます。`mise trust` やプラグインの導入を自分で済ませてから実行してください。版の一覧を取るだけの実行（`--dry-run` を含む）で、mise の信頼の記録を変えたり、確認なしでプラグインを導入したりしないためです。
+depup は mise の確認を自動で承認せず、`MISE_YES` も設定しません。`mise ls-remote` が設定を信頼していないと報告した場合、depup はそのマニフェストを対象から外し、ツールの数にかかわらず標準エラー出力に警告を 1 回だけ表示します。設定の内容を確認し、信頼できる場合に限って `mise trust` を実行してください。プラグインの導入に確認が必要な場合など、ほかの取得エラーはツールごとに報告します。`--dry-run` でも同じ扱いです。
 
 #### 対象ファイル
 
@@ -429,9 +441,9 @@ mise の固定版がすでに最新版でも、`packageManager` だけが古け�
 
 #### mise と age フィルター
 
-mise の `[settings] minimum_release_age` が**明示的に書かれている**場合は、pnpm・Bun の `minimumReleaseAge` と同じ[プロジェクトポリシー](usage.ja.md#適用される-age-の優先順位)として、CLI の `--age` より優先します。採用するのは設定ファイルに書かれた値だけで、mise の組み込みのデフォルト（24 時間）は採用しません。書き方は「[`minimumReleaseAge` を読み取る設定ファイル](usage.ja.md#minimumreleaseage-を読み取る設定ファイル)」を参照してください。
+mise の `[settings] minimum_release_age` が**明示的に書かれている**場合は、pnpm・Bun の `minimumReleaseAge` と同じ[プロジェクトポリシー](usage.ja.md#適用される-age-の優先順位)として、CLI の `--age` と比べて長い方を採用します。採用するのは設定ファイルに書かれた値だけで、mise の組み込みのデフォルト（24 時間）は採用しません。書き方は「[`minimumReleaseAge` を読み取る設定ファイル](usage.ja.md#minimumreleaseage-を読み取る設定ファイル)」を参照してください。
 
-> **注意**: mise の `m` は**分**（humantime 準拠）で、depup CLI の `--age 1m`（1 か月）とは単位が違います。`minimum_release_age = "1m"` は 1 分として扱われます。プロジェクトポリシーは CLI の `--age` より優先されるため、pnpm や Bun にもっと大きな値がなければ、age フィルターは実質的に効かなくなります。1 か月にしたい場合は `"1M"` か `"30d"` と書いてください。
+> **注意**: mise の `m` は**分**（humantime 準拠）で、depup CLI の `--age 1m`（1 か月）とは単位が違います。`minimum_release_age = "1m"` は 1 分として扱われます。利用者が指定した期間を 1 分に短縮することはありません。1 か月にしたい場合は `"1M"` か `"30d"` と書いてください。
 
 `mise ls-remote` は各マニフェストのスコープで実行し、解決済みの cutoff を `--minimum-release-age <日時>` で渡します。グローバル・ローカル・ツール単位の明示 age と環境変数も読み、depup の値より厳しい制約を維持します。ツール単位の値はスコープ全体の最も厳しい値にまとめます。`--no-age` は利用者のグローバル設定と `MISE_MINIMUM_RELEASE_AGE` を上書きします。プロジェクト・ローカル・ツール単位の設定、`MISE_CONFIG_FILE`、有効な環境別設定の明示制約は維持し、それらの制約がなく age が無効な場合に `0` を渡します。[オーナーまたはパッケージの設定](configuration.ja.md#配布元ごとにオーナーやパッケージを信頼する) で指定したツールは `0` でも追加照会し、許可された版だけを候補に加えます。`mise install` には通常の期限を渡します。age で絞られた候補はスコープごとに異なるため、depup の共有キャッシュには入れず、mise 自身のキャッシュを使います。`minimum_release_age_excludes` は depup では適用せず、設定されている場合は警告を表示します。
 

@@ -18,6 +18,7 @@ depup [OPTIONS] [PATH]
 | `--dry-run` | `-n` | ファイルを変更せずに更新内容を表示 |
 | `--verbose` | | 詳細出力を有効化 |
 | `--quiet` | `-q` | 最小限の出力 |
+| `--audit-lock` | | Cargo・npm・pnpm の既存の版を OSV で監査する。更新は行わない。 |
 | `--node` | | Node.js の依存関係のみ更新 |
 | `--python` | | Python の依存関係のみ更新 |
 | `--python-group <PATH>` | | Python を選択し、更新範囲を[依存グループまたはセクション 1 つ](ecosystems.ja.md#python)に絞る（例 `dependency-groups.dev`） |
@@ -230,3 +231,13 @@ depup --diff
 「更新がある」ことを示す専用の終了コードはないため、CI で結果を調べるには `--json` を使ってください。
 
 エラーは、テキスト出力では `Errors:` 欄に、JSON 出力では `errors` 配列に入ります。`--diff` のとき、またはテキスト出力で `--quiet` を付けたときは、`--verbose` も付けない限りエラーの一覧を表示しません（付けた場合は標準エラー出力に出ます）。失敗の有無は終了コードで確かめてください。
+
+## ロックファイルの監査
+
+`depup --audit-lock [PATH] --json` は、Cargo.lock の crates.io の版と、npm の lock 形式 2・3、pnpm の公開 npm の解決版を、パッケージ名と版の組ごとに一度だけ調べます。対応する lock がなければ、直接依存に書かれた基準版（完全な SemVer）を使います。範囲指定の基準版は実際にインストールした版と異なることがあります。
+
+JSON の `checked` は照会に成功した版の数、`findings` は勧告の一覧、`errors` は監査できなかった理由です。勧告 ID または別名が `MAL-` で始まるときは `malware: true` と表示します。マルウェアの検出または監査エラーで終了コード 2、それ以外は 0 です。更新や `--install` とは別に実行してください。
+
+通常の更新の JSON には宣言名 `manifest_name`、公開日時 `released_at`、OSV を確認できたかを示す `osv_checked`、除外した候補 `osv_skipped` が含まれます。`diagnostics` では警告とエラーを区別できます。
+
+Cargo の勧告では、依存グラフから特定した直接依存を `via` に表示します。`reported_fixes` は勧告ごとに記載された現行版より新しい修正版です。導入前にプロジェクトの制約を確認してください。

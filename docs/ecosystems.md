@@ -56,6 +56,10 @@ If synchronization finds no common series, a declaration cannot reach the select
 
 ## GitHub Actions
 
+depup shares tag lists and checks up to four repositories concurrently. A full version comment that disagrees with its SHA or a commit whose reachability cannot be verified triggers a warning on stderr. depup also inspects up to 32 pinned external action definitions, three levels deep and 256 KiB each, for unpinned external `uses` in composite actions. It leaves those files unchanged and skips `run` scripts, local references and the contents of reusable workflows.
+
+Shorthand `services.<name>` images are included. If a flow mapping has more fields, depup replaces only the SHA. Anchored and aliased references are reported as skipped. Numbered notes such as `# 3 attempts` stay intact.
+
 Run these commands from the repository root to preview and then pin external actions, reusable workflows and container images. Ordinary dependency updates leave these files untouched.
 
 ```bash
@@ -112,6 +116,8 @@ Use `--submodules` to update initialized submodules recorded in `.gitmodules`. G
 depup --submodules --dry-run --diff third_party
 depup --submodules --only third_party/example
 ```
+
+depup closes standard input for submodule Git commands. For `git ls-remote` and `git fetch`, it honors `GIT_SSH`, `GIT_SSH_COMMAND`, and the effective `core.sshCommand` of each submodule. If none is set, depup uses `ssh -o ControlMaster=no -o BatchMode=yes` so SSH fails promptly when a passphrase or host key confirmation is required.
 
 depup uses the remote's `HEAD` by default and honors `submodule.<name>.branch` in `.gitmodules`, with the parent repository's local Git configuration taking precedence. A branch value of `.` follows the parent repository's current branch. See [Git's submodule documentation](https://git-scm.com/docs/git-submodule).
 
@@ -307,6 +313,8 @@ Custom Bundler git source shorthands registered with `git_source(:name) { ... }`
 
 In `composer.json`, depup updates `require` and `require-dev`; sections such as `replace`, `provide`, and `conflict` are left untouched. Composer accepts explicit equality (`=1.2.3`, `==1.2.3`), and depup preserves the operator when updating. Constraints using the `<>` exclusion spelling (`<>1.2.3`) are parsed but skipped rather than rewritten ([Constraints Left Unchanged](usage.md#constraints-left-unchanged)).
 
+When checking package sources, depup ignores a leading UTF-8 BOM in the project’s `composer.json` and in each `path` repository’s `composer.json`.
+
 Dependencies that a repository other than Packagist may supply are not processed (`non-public source`). When `repositories` disables Packagist (`"packagist.org": false`), every dependency is skipped; `package` and `path` repositories skip the packages they define (including `provide` and `replace`); other repositories (a private `composer` repository, `vcs`, `artifact`, and so on) skip the packages matching `only`, the packages not matching `exclude`, or every dependency when neither filter is set. depup only queries Packagist, so updating them could write the version of a same-named public package. `canonical: false` does not change this. A repository setting depup cannot interpret skips every dependency (`source could not be verified`). The global Composer configuration is not read.
 
 Composer platform packages such as `php`, `hhvm`, `ext-*`, `lib-*`, and Composer API packages are not processed. Inline aliases such as `1.0.0 as 1.1.0` are not processed either, because overwriting them with the registry's latest version would break the alias declaration.
@@ -339,6 +347,8 @@ For Gradle string notation, depup preserves classifier and extension suffixes su
 
 Dependencies whose version is a `-SNAPSHOT` / `.SNAPSHOT` version (`1.2.3-SNAPSHOT`, `1.2.3-SNAPSHOT!!`, `[1.2.3-SNAPSHOT]`) are not processed. A snapshot is a moving reference that resolves to the newest timestamped build on every resolution, so rewriting it to a fixed release would silently change what the build uses. Stable qualifiers such as `.Final`, `.RELEASE`, `-jre`, and `-SP1` are still updated.
 
+For Maven artifacts that ship multiple builds under the same coordinates, depup keeps the current build target, such as `-android`, `-jre`, `.jre8`, `-jdk5`, `-groovy-3.0`, or `-0.6.x-compat`. With an unqualified current version, depup prefers the unqualified build of each release when available. For example, it selects `0.9.1` over `0.9.1-0.6.x-compat`.
+
 Gradle coordinates declared inside `resolutionStrategy { force ... }`, `constraints { }`, and `dependencySubstitution { }` are not processed. They restate a version that is declared elsewhere, and treating them as separate declarations would make the coordinate ambiguous and block the update.
 
 JVM milestone releases are treated as prereleases and are removed from the candidates while the current version is stable: `4.0.0-M1`, the legacy Spring Boot dot form `2.0.0.M1`, and the spelled-out `-milestone1`. Without this, a project on `assertj-core 3.24.2` would be bumped to `4.0.0-M1`, `junit-bom 5.10.0` to `5.13.0-M3`, and `spring-core 5.3.23` to `7.0.0-M6`. Detection is limited to tokens where `m` is immediately followed by digits, so stable JVM qualifiers (`.Final`, `-jre`, `-android`, `.RELEASE`, `.GA`, `-SP1`) and identifiers like `-macos1` are never misclassified. As with other prereleases, a project already on a milestone keeps milestone candidates so it can advance to the next one.
@@ -354,9 +364,9 @@ JVM milestone releases are treated as prereleases and are removed from the candi
 <PackageVersion Include="Newtonsoft.Json" Version="13.0.3" />
 ```
 
-For central management use an unversioned reference in the project. depup updates only the declaration that carries the version. Add nested project and central manifest directories separately to `.depup`. Bare MSBuild versions are minimum versions. Bracket pins such as `[1.2.3]` and legacy `packages.config` entries require `--include-pinned`. Ranges, floating versions, properties, ambiguous or conditional declarations, and overrides are left alone. depup does not run MSBuild or restore NuGet lock files, even with `--install`.
+For central management use an unversioned reference in the project. depup updates only the declaration that carries the version. Add nested project and central manifest directories separately to `.depup`. Bare MSBuild versions are minimum versions. Bracket pins such as `[1.2.3]` require `--include-pinned`. Use `nuget update` for legacy `packages.config` projects so the assembly references change too. Ranges, floating versions, properties, ambiguous or conditional declarations, and overrides are left alone. depup does not run MSBuild or restore NuGet lock files, even with `--install`.
 
-Only public nuget.org packages are supported. depup reads listed versions and publication dates from the V3 registration API. It skips directories with a conventional NuGet.Config in that directory or an ancestor and rejects explicit restore sources in the manifest. It does not evaluate imports, user settings or feed mappings. Avoid scanning projects that rely on those to resolve private dependencies.
+depup checks listed, non-deprecated nuget.org versions. It inspects the project and ancestor `Directory.Build.props`, `Directory.Build.targets` and `Directory.Packages.props` up to the repository root. With `NuGet.Config`, only a `<clear />` followed by public nuget.org sources and no other feed mappings is accepted. Arbitrary imports and user settings are not evaluated.
 
 For native distribution, an optional depup-specific `DepupSha256` child on a versioned item keeps a checksum list in sync. Each line contains 64 hexadecimal digits, whitespace and a case-sensitive path in the archive. Use `.` for the required archive checksum. On update, depup downloads the selected package, computes the checksums without extracting to disk, and changes them with the version. Both the download and the combined uncompressed files are limited to 64 MiB each. A missing file or a failed download prevents that update. Verify publisher identity separately before distributing binaries.
 
@@ -375,7 +385,7 @@ Only dependencies on GitHub URLs with a version requirement are processed. Non-G
 
 Tool versions declared in [mise](https://mise.jdx.dev) config files go through the same workflow as every other language (detect → parse → judge → write). Version lists come from `mise ls-remote <tool> --json`, so every backend mise supports (core / aqua / ubi / asdf / `npm:` / `cargo:` / `go:` / `pipx:` …) works out of the box. On Windows, version lookup also works with `.cmd` and `.bat` shims on `PATH`.
 
-depup does not answer mise's confirmation prompts for you (it does not pass `MISE_YES`). When mise needs to ask whether to trust a config file or install a plugin, `mise ls-remote` fails and the tool is reported as a fetch failure. Run `mise trust` or install the plugin yourself first. Fetching version lists, including with `--dry-run`, should not change mise's trust records or install plugins without confirmation.
+depup does not answer mise's confirmation prompts or set `MISE_YES`. If `mise ls-remote` reports an untrusted configuration, depup skips that manifest and prints one warning on stderr, even when several tools are affected. Review the configuration and run `mise trust` only if you trust it. Other failures, including prompts to install a plugin, are still reported per tool. These rules also apply to `--dry-run`.
 
 #### Files
 
@@ -433,9 +443,9 @@ After refreshing, depup checks that platform download metadata is present, the r
 
 #### mise and the Age Filter
 
-When `[settings] minimum_release_age` is **explicitly set**, depup treats it as a [project policy](usage.md#resolution-priority), just like pnpm's and Bun's `minimumReleaseAge`, so it takes precedence over the CLI `--age`. Only a value written in a config file counts; mise's built-in 24-hour default is ignored. The syntax is shown under [Supported `minimumReleaseAge` Sources](usage.md#supported-minimumreleaseage-sources).
+When `[settings] minimum_release_age` is **explicitly set**, depup treats it as a [project policy](usage.md#resolution-priority), just like pnpm's and Bun's `minimumReleaseAge`, so it can extend the CLI `--age`. Only a value written in a config file counts; mise's built-in 24-hour default is ignored. The syntax is shown under [Supported `minimumReleaseAge` Sources](usage.md#supported-minimumreleaseage-sources).
 
-> **Caution**: mise's `m` means **minutes** (humantime convention), unlike depup's `--age 1m`, which means one month. `minimum_release_age = "1m"` is read as one minute, and because a project policy overrides the CLI `--age`, it effectively disables the age filter unless pnpm or Bun sets a larger value. Write `"1M"` or `"30d"` for one month.
+> **Caution**: mise's `m` means **minutes** (humantime convention), unlike depup's `--age 1m`, which means one month. `minimum_release_age = "1m"` is read as one minute, and cannot shorten a longer user cooldown. Write `"1M"` or `"30d"` for one month.
 
 depup runs `mise ls-remote` in each manifest's scope and passes the resolved cutoff with `--minimum-release-age <timestamp>`. It also reads explicit global, local, and per-tool ages and the environment, preserving constraints stricter than depup's own value. Per-tool values are combined into the strictest age for that scope. With `--no-age`, user/global ages and `MISE_MINIMUM_RELEASE_AGE` are ignored; explicit project, local, per-tool, custom-file, and environment overlay constraints are preserved. When age is disabled without project constraints, depup passes `0`. For a tool covered by [an owner or package rule](configuration.md#trust-owners-and-packages-by-source), depup also queries with `0` and adds only versions matching the rule. The regular cutoff still applies to `mise install`. Filtered candidates can differ by scope, so they use mise's own cache rather than depup's shared version cache. `minimum_release_age_excludes` is not applied by depup; if it is set, depup prints a warning.
 
