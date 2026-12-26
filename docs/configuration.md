@@ -105,7 +105,7 @@ packages = ["pnpm"]
 packages = ["@team/widget"]
 ```
 
-- `owners` requires a nonempty list of current owners. **Every owner** must be trusted on that source. depup checks again on the next run. An unknown, empty or incomplete response leaves the normal waiting period in place.
+- `owners` requires a nonempty list of current owners. **Every owner** must be trusted on that source. For PyPI and RubyGems, the list must also include every current maintainer because maintainers can publish releases. depup checks again on the next run. An unknown, empty or incomplete response leaves the normal waiting period in place.
 - `packages` grants an independent exception. The example permits all versions of `foo` and version `1.2.3` of `bar` regardless of who owns them, including future owners. Use the project settings below to limit an owner grant to particular versions.
 - Current owners can differ from the publisher of a release. To require publisher verification, use only the [publisher rule](#age-exemptions-by-verified-publisher) for that package. Exemptions affect age alone. OSV, pins, version constraints and explicit project cooldowns still apply.
 
@@ -130,10 +130,10 @@ An existing `github = ["example-dev"]` under `[age_exempt]` keeps its original p
 
 | Source | Names to list in `owners` |
 |---|---|
-| `pypi` | [PyPI](https://docs.pypi.org/api/json/#ownership) usernames with the `Owner` role. Include an owning organization separately as `org:pypa`. The `Maintainer` role is excluded. |
+| `pypi` | [PyPI](https://docs.pypi.org/api/json/#ownership) usernames of all `Owner` and `Maintainer` accounts. Include an owning organization separately as `org:pypa`. |
 | `crates-io` | Logins from the [owners list](https://doc.rust-lang.org/cargo/reference/registry-web-api.html#owners-list). Use the full `github:org:team` name for teams. |
 | `npm` | [npm owner](https://docs.npmjs.com/cli/commands/npm-owner/) accounts from the registry's top-level `maintainers` list. |
-| `rubygems` | [RubyGems](https://guides.rubygems.org/rubygems-org-api/) handles with the `owner` role. |
+| `rubygems` | [RubyGems](https://guides.rubygems.org/rubygems-org-api/) handles of all `owner` and `maintainer` accounts. |
 | `packagist` | All package `maintainers` reported by [Packagist](https://packagist.org/apidoc). |
 | `go`, `swift`, `github-actions`, `github` | Current owner of the matching repository from the [GitHub API](https://docs.github.com/en/rest/repos/repos#get-a-repository). Go covers modules under `github.com/owner/repo`. |
 | `mise` | GitHub owners for `github:owner/repo` and `ubi:owner/repo`. Explicit `npm:`, `cargo:`, `pipx:`, `gem:` and `go:` keys use `owners` from the corresponding source. |
