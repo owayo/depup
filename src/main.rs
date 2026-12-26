@@ -60,7 +60,26 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     let global_config = GlobalConfig::load();
     // age はプロジェクト設定 (pnpm/bun の minimumReleaseAge) と統合判定するため
     // orchestrator 側の build_filter で最終解決する。main では生の CLI 値を保持。
-    args.osv = !args.github_actions && resolve_osv(args.osv, args.no_osv, global_config.as_ref());
+    if args.submodules {
+        for (requested, option) in [
+            (args.osv, "--osv"),
+            (args.no_osv, "--no-osv"),
+            (args.no_osv_risk_tradeoff, "--no-osv-risk-tradeoff"),
+            (args.include_pinned, "--include-pinned"),
+        ] {
+            if requested {
+                eprintln!("Warning: {option} has no effect with --submodules");
+            }
+        }
+        if !args.submodule_tags && args.max_change.is_some() {
+            eprintln!(
+                "Warning: --max-change has no effect on submodule branches. Use --submodule-tags to compare versions."
+            );
+        }
+    }
+    args.osv = !args.submodules
+        && !args.github_actions
+        && resolve_osv(args.osv, args.no_osv, global_config.as_ref());
     // プロジェクトごとの mise の更新幅に適用するため、CLI の明示指定を保持する。
     let orchestrator_args = args.clone();
     args.max_change = resolve_max_change(args.max_change, global_config.as_ref());
@@ -82,10 +101,12 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
                 eprintln!("Age filter: (resolved by orchestrator from project / config / default)")
             }
         }
-        eprintln!(
-            "OSV vulnerability check: {}",
-            if args.osv { "enabled" } else { "disabled" }
-        );
+        if !args.submodules {
+            eprintln!(
+                "OSV vulnerability check: {}",
+                if args.osv { "enabled" } else { "disabled" }
+            );
+        }
     }
 
     // .depup モノレポ設定を確認

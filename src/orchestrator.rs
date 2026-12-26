@@ -762,10 +762,7 @@ impl Orchestrator {
 
     /// プログレス表示オプション付きで更新ワークフローを実行する
     pub async fn run_with_progress(&self, show_progress: bool) -> OrchestratorResult {
-        if self.args.submodules {
-            return crate::submodules::run(&self.args).await;
-        }
-        if self.args.github_actions {
+        if self.args.submodules || self.args.github_actions {
             let scope = age::project_scope_root(&self.args.path);
             let dir = self
                 .args
@@ -791,6 +788,16 @@ impl Orchestrator {
                 }
             }
             let github = GitHubTagsAdapter::new(self.client.clone());
+            if self.args.submodules {
+                return crate::submodules::run(
+                    &self.args,
+                    &filter,
+                    self.evaluated_at,
+                    &self.git_remote,
+                    &github,
+                )
+                .await;
+            }
             let hub = crate::registry::docker_hub::DockerHub::new(&self.client);
             return github_actions::run(&self.args, &filter, self.evaluated_at, &github, hub).await;
         }

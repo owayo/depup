@@ -136,11 +136,11 @@ pub struct CliArgs {
     #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "nuget", "mise", "install", "submodules"])]
     pub github_actions: bool,
 
-    /// Git サブモジュールだけを更新する（既定は追跡ブランチの先端）
+    /// Git サブモジュールだけを age に従って更新する（既定は追跡ブランチの先端。OSV は対象外）
     #[arg(long, conflicts_with_all = ["node", "python", "rust_lang", "go", "ruby", "php", "java", "swift", "nuget", "mise", "install"])]
     pub submodules: bool,
 
-    /// --submodules の更新先にリモートの最新の番号付きタグ（1.2.3、v1.2.3 など）を使う
+    /// --submodules の更新先に age と明示した --max-change を満たす最新の番号付きタグを使う
     #[arg(long, requires = "submodules")]
     pub submodule_tags: bool,
 
