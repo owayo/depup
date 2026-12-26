@@ -1,7 +1,8 @@
 //! PyPI がアップロード時に検証した Trusted Publishing の証明を配布ファイルに結び付ける。
 //! 作者名・プロジェクトのリンク・パッケージ名と同名のアカウントは根拠にしない。
 use super::HttpClient;
-use crate::update::{AgeExemption, AgeExemptions, Source};
+use super::pypi::{deserialize_upload_time, latest_known_upload};
+use crate::update::{AgeExemption, AgeExemptions, Source, VersionInfo};
 use base64::prelude::*;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, stream};
@@ -44,7 +45,8 @@ struct File {
     filename: String,
     url: String,
     digests: Digests,
-    upload_time_iso_8601: DateTime<Utc>,
+    #[serde(default, deserialize_with = "deserialize_upload_time")]
+    upload_time_iso_8601: Option<DateTime<Utc>>,
     yanked: bool,
 }
 #[derive(Deserialize)]
@@ -145,7 +147,7 @@ impl PypiReleases {
         now: DateTime<Utc>,
         verify: bool,
         cache: Option<&crate::update::owners::OwnerCache>,
-    ) -> Option<(Self, Vec<crate::update::VersionInfo>)> {
+    ) -> Option<(Self, Vec<VersionInfo>)> {
         if !super::is_valid_pypi_package_name(name) {
             return None;
         }
@@ -157,27 +159,40 @@ impl PypiReleases {
         if let Some(cache) = cache {
             cache.record(Source::Pypi, name, super::owners::pypi(&metadata.ownership));
         }
+        Self::from_releases(client, name, metadata.releases, cutoff, now, verify).await
+    }
+
+    async fn from_releases(
+        client: &HttpClient,
+        name: &str,
+        raw: BTreeMap<String, Vec<File>>,
+        cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+        verify: bool,
+    ) -> Option<(Self, Vec<VersionInfo>)> {
         let mut releases = BTreeMap::new();
         let mut versions = Vec::new();
-        for (version, mut files) in metadata.releases {
-            // PyPIAdapter と同じく yank 済みしかない版を除き、最初の upload を版の日付に使う。
-            if files.iter().any(|file| !file.yanked) {
-                versions.push(crate::update::VersionInfo::with_released_at(
-                    &version,
-                    files.iter().map(|f| f.upload_time_iso_8601).min(),
-                ));
-            }
+        for (version, mut files) in raw {
             files.retain(|file| !file.yanked);
-            if files.is_empty()
+            if files.is_empty() {
+                continue;
+            }
+            // 通常の版一覧にもキャッシュするので、証明の検査前に PyPIAdapter と同じ日時を求める。
+            let latest = latest_known_upload(files.iter().map(|f| f.upload_time_iso_8601));
+            versions.push(VersionInfo::with_released_at(&version, latest));
+            let Some(latest) = latest else {
+                // 日時不明の版は候補に残すが、age の例外には使わない。
+                continue;
+            };
+            if latest > now
                 || version.parse::<pep440_rs::Version>().is_err()
                 || !version
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-+!".contains(&b))
                 || files.iter().any(|file| {
-                    file.upload_time_iso_8601 > now
-                        || !file
-                            .url
-                            .starts_with("https://files.pythonhosted.org/packages/")
+                    !file
+                        .url
+                        .starts_with("https://files.pythonhosted.org/packages/")
                         || file.url.rsplit('/').next() != Some(&file.filename)
                         || !file
                             .filename
@@ -189,15 +204,15 @@ impl PypiReleases {
             {
                 continue;
             }
-            let publisher = if verify && files.iter().any(|f| f.upload_time_iso_8601 > cutoff) {
+            let publisher = if verify && latest > cutoff {
                 publisher(client, name, &version, &files).await
             } else {
                 None
             };
             let files = files
                 .into_iter()
-                .map(|f| (f.url, (f.digests.sha256, f.upload_time_iso_8601)))
-                .collect();
+                .map(|f| Some((f.url, (f.digests.sha256, f.upload_time_iso_8601?))))
+                .collect::<Option<_>>()?;
             releases.insert(version, Release { files, publisher });
         }
         versions.sort();
@@ -235,8 +250,60 @@ impl PypiReleases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{domain::Language, update::VersionInfo};
+    use crate::domain::Language;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn cached_versions_use_all_non_yanked_uploads() {
+        let file = |filename: &str, date: Option<&str>, yanked: bool| {
+            let mut value = json!({
+                "filename": filename,
+                "url": format!("https://files.pythonhosted.org/packages/{filename}"),
+                "digests": { "sha256": "a".repeat(64) },
+                "yanked": yanked,
+            });
+            if let Some(date) = date {
+                value["upload_time_iso_8601"] = json!(date);
+            }
+            value
+        };
+        let old = file("sample.tar.gz", Some("2024-10-16T00:00:00Z"), false);
+        let wheel = "2025-01-04T00:00:00Z";
+        let raw = serde_json::from_value(json!({
+            "1.0": [
+                old,
+                file("later.whl", Some(wheel), false),
+                file("withdrawn.whl", Some("2025-02-01T00:00:00Z"), true),
+                file("unknown.whl", None, true)
+            ],
+            "1.1": [old, file("missing.whl", None, false)],
+            "1.2": [old, file("invalid.whl", Some("not-a-date"), false)],
+            "1.3": [file("yanked.whl", Some(wheel), true)],
+            "1.4": []
+        }))
+        .unwrap();
+        let now = "2025-03-01T00:00:00Z".parse().unwrap();
+        let (releases, versions) = PypiReleases::from_releases(
+            &HttpClient::new().unwrap(),
+            "sample",
+            raw,
+            now,
+            now,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let latest = wheel.parse::<DateTime<Utc>>().unwrap();
+        let dates: Vec<_> = versions
+            .iter()
+            .map(|v| (v.version.as_str(), v.released_at))
+            .collect();
+        assert_eq!(dates, [("1.0", Some(latest)), ("1.1", None), ("1.2", None)]);
+        assert_eq!(releases.0.len(), 1);
+        assert_eq!(releases.0["1.0"].files.len(), 2);
+        assert_eq!(releases.0["1.0"].latest(), latest);
+    }
 
     #[test]
     fn requires_the_publication_statement_for_this_artifact() {

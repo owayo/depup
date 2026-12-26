@@ -53,10 +53,30 @@ struct PyPIResponse {
 #[derive(Debug, Deserialize)]
 struct ReleaseInfo {
     /// リリースファイルのアップロード時刻
-    upload_time_iso_8601: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_upload_time")]
+    upload_time_iso_8601: Option<DateTime<Utc>>,
     /// PEP 592: このファイルが yank されているか (欠損時は false)
     #[serde(default)]
     yanked: bool,
+}
+
+/// 1 件の不正な日付でパッケージ全体の読み取りに失敗しないようにする。
+pub(super) fn deserialize_upload_time<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DateTime<Utc>>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.and_then(|date| date.parse().ok()))
+}
+
+/// 後から追加された wheel も age を満たすよう、非 yank ファイルの最新日時を使う。
+/// 1 件でも日時を確認できなければ、その版の公開日は不明とする。
+pub(super) fn latest_known_upload(
+    uploads: impl Iterator<Item = Option<DateTime<Utc>>>,
+) -> Option<DateTime<Utc>> {
+    let mut latest = None;
+    for upload in uploads {
+        latest = latest.max(Some(upload?));
+    }
+    latest
 }
 
 impl PyPIAdapter {
@@ -92,20 +112,13 @@ impl PyPIAdapter {
         Ok(())
     }
 
-    /// リリースファイル群から最も早いアップロード時刻を取得する
-    ///
-    /// `upload_time_iso_8601` を読めるファイルが 1 件も無い場合は `None` を返し、
-    /// 呼び出し側で UNIX_EPOCH (= 「十分古い」) へフォールバックする。以前はリリースごと
-    /// 捨てていたため、公開日不明のバージョンが無言で候補から消えて更新を取りこぼしていた。
-    /// `Utc::now()` をフォールバックに使うと、デフォルト有効の age フィルタ (1w) が
-    /// 「リリース直後」とみなして永久に除外してしまう。
-    /// packagist / go_proxy / github_tags と同じ「日付不明 = UNIX_EPOCH」方針に揃える。
-    fn earliest_upload_time(files: &[ReleaseInfo]) -> Option<DateTime<Utc>> {
-        files
-            .iter()
-            .filter_map(|file| file.upload_time_iso_8601.as_deref())
-            .filter_map(|time| time.parse::<DateTime<Utc>>().ok())
-            .min()
+    fn latest_upload_time(files: &[ReleaseInfo]) -> Option<DateTime<Utc>> {
+        latest_known_upload(
+            files
+                .iter()
+                .filter(|file| !file.yanked)
+                .map(|file| file.upload_time_iso_8601),
+        )
     }
 }
 
@@ -136,9 +149,7 @@ impl RegistryAdapter for PyPIAdapter {
                 continue;
             }
 
-            // リリースファイルの中から最も早いアップロード時刻を取得
-            // 欠落・不正な場合は日時不明として保持する。
-            let released_at = Self::earliest_upload_time(&release_files);
+            let released_at = Self::latest_upload_time(&release_files);
             versions.push(VersionInfo::with_released_at(&version, released_at));
         }
 
@@ -257,45 +268,44 @@ mod tests {
 
     /// 公開日を読めないリリースは日時不明として保持し、候補からは捨てない。
     #[test]
-    fn test_earliest_upload_time_missing_is_unknown() {
+    fn test_latest_upload_time_missing_is_unknown() {
         // upload_time_iso_8601 が欠損
         let json = r#"[{"yanked": false}]"#;
         let files: Vec<ReleaseInfo> = serde_json::from_str(json).unwrap();
-        assert_eq!(PyPIAdapter::earliest_upload_time(&files), None);
+        assert_eq!(PyPIAdapter::latest_upload_time(&files), None);
 
         // 日付として解釈できない値
         let json = r#"[{"upload_time_iso_8601": "not-a-date", "yanked": false}]"#;
         let files: Vec<ReleaseInfo> = serde_json::from_str(json).unwrap();
-        assert_eq!(PyPIAdapter::earliest_upload_time(&files), None);
+        assert_eq!(PyPIAdapter::latest_upload_time(&files), None);
     }
 
     #[test]
-    fn test_earliest_upload_time_picks_oldest_file() {
-        // 正常なエントリの日付は従来どおり「最も早いアップロード時刻」を保持する
+    fn test_latest_upload_time_includes_added_wheels_but_ignores_yanked_files() {
         let json = r#"[
-            {"upload_time_iso_8601": "2023-03-01T00:00:00Z", "yanked": false},
-            {"upload_time_iso_8601": "2023-01-01T00:00:00Z", "yanked": false},
-            {"upload_time_iso_8601": "2023-02-01T00:00:00Z", "yanked": false}
+            {"upload_time_iso_8601": "2024-10-16T00:00:00Z"},
+            {"upload_time_iso_8601": "2025-01-04T00:00:00Z"},
+            {"upload_time_iso_8601": "2024-10-17T00:00:00Z"},
+            {"upload_time_iso_8601": "2025-02-01T00:00:00Z", "yanked": true},
+            {"yanked": true}
         ]"#;
         let files: Vec<ReleaseInfo> = serde_json::from_str(json).unwrap();
         assert_eq!(
-            PyPIAdapter::earliest_upload_time(&files),
-            Some("2023-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            PyPIAdapter::latest_upload_time(&files),
+            Some("2025-01-04T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
         );
     }
 
     #[test]
-    fn test_earliest_upload_time_ignores_unparsable_entries() {
-        // 一部だけ壊れている場合は読めるものから最古を選ぶ
-        let json = r#"[
-            {"upload_time_iso_8601": "garbage", "yanked": false},
-            {"upload_time_iso_8601": "2023-05-01T00:00:00Z", "yanked": false}
-        ]"#;
-        let files: Vec<ReleaseInfo> = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            PyPIAdapter::earliest_upload_time(&files),
-            Some("2023-05-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
-        );
+    fn test_latest_upload_time_is_unknown_if_any_file_is_undated() {
+        for json in [
+            r#"[{"upload_time_iso_8601": "2023-05-01T00:00:00Z"}, {}]"#,
+            r#"[{"upload_time_iso_8601": "garbage"}, {"upload_time_iso_8601": "2023-05-01T00:00:00Z"}]"#,
+        ] {
+            let files: Vec<ReleaseInfo> = serde_json::from_str(json).unwrap();
+            assert!(PyPIAdapter::is_release_installable(&files));
+            assert_eq!(PyPIAdapter::latest_upload_time(&files), None);
+        }
     }
 
     /// バグ回帰テスト: パッケージ名を URL パスへ連結する前に PEP 503 の名前規則で検証する。

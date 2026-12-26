@@ -181,6 +181,8 @@ For Bun workspaces, depup parses and updates root `package.json` catalog definit
 
 ### Python
 
+For each PyPI release, depup uses the latest upload time among files that have not been yanked. A wheel added later extends the waiting period for the whole release. If any of these files lacks a valid timestamp, the release date is unknown.
+
 To keep an older minimum for library users while updating development dependencies, select one group by its full path in `pyproject.toml`.
 
 ```toml
@@ -313,6 +315,8 @@ Quoted `go.mod` module paths and versions, such as `require "golang.org/x/text" 
 `go.mod` updates preserve the original LF or CRLF line endings in both single-line and block `require` declarations.
 
 ### Ruby
+
+A RubyGems version needs a non-yanked generic `ruby` gem to be a candidate. depup uses the latest upload across all non-yanked platforms for that version. A missing or invalid timestamp on any of them makes the release date unknown.
 
 When a Gemfile pairs `~>` with an explicit upper bound, depup keeps the number of segments in the lower bound. For example, selecting `2.3.4` changes `gem 'example', '< 3', '~> 1.2'` to `gem 'example', '< 3', '~> 2.3'`.
 
