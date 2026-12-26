@@ -32,8 +32,9 @@ struct NpmPackageResponse {
     /// ディストリビューションタグ (latest, next 等)
     #[serde(rename = "dist-tags")]
     dist_tags: HashMap<String, String>,
-    /// バージョンごとの公開時刻情報
-    time: HashMap<String, String>,
+    /// 公開日時が欠けたり型が違ったりしても、versions にある版は判定に渡す。
+    #[serde(default)]
+    time: Value,
     /// 利用可能なバージョン
     ///
     /// 非推奨の判定に必要な値だけを保持し、dependencies / dist 等は読み捨てる。
@@ -86,7 +87,7 @@ impl NpmVersionMetadata {
 }
 
 impl NpmPackageResponse {
-    /// 更新候補を公開時刻付きのバージョン一覧へ変換する。
+    /// 更新候補を公開日時の有無を保ったバージョン一覧へ変換する。
     fn into_versions(self) -> Vec<VersionInfo> {
         // dist-tags から公式の "latest" バージョンを取得
         // npm が安定版とみなすバージョン
@@ -106,12 +107,12 @@ impl NpmPackageResponse {
                 continue;
             }
 
-            // このバージョンの公開時刻を取得
-            if let Some(time_str) = self.time.get(&version)
-                && let Ok(released_at) = time_str.parse::<DateTime<Utc>>()
-            {
-                versions.push(VersionInfo::new(&version, released_at));
-            }
+            let released_at = self
+                .time
+                .get(&version)
+                .and_then(Value::as_str)
+                .and_then(|time| time.parse().ok());
+            versions.push(VersionInfo::with_released_at(version, released_at));
         }
 
         // バージョンでソート
@@ -488,7 +489,7 @@ mod tests {
         assert_eq!(response.versions.len(), 2);
         assert!(response.versions.contains_key("1.0.0"));
         assert!(response.versions.contains_key("1.1.0"));
-        assert_eq!(response.time.len(), 3);
+        assert_eq!(response.time.as_object().unwrap().len(), 3);
     }
 
     /// レジストリの非推奨メタデータを経由して minor 更新先を決める回帰テスト。
@@ -583,12 +584,52 @@ mod tests {
                 .iter()
                 .map(|v| v.version.as_str())
                 .collect::<Vec<_>>(),
-            ["1.0.0", "1.1.0", "1.2.0", "1.3.0-beta.2"]
+            ["1.0.0", "1.1.0", "1.2.0", "1.3.0-beta.2", "1.4.0", "1.5.0"]
         );
         assert_eq!(
             versions[1].released_at,
             Some("2024-02-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
         );
+        assert_eq!(versions[4].released_at, None);
+        assert_eq!(versions[5].released_at, None);
+    }
+
+    #[test]
+    fn undated_versions_are_eligible_only_without_age() {
+        use crate::domain::{SkipReason, UpdateResult};
+        use crate::manifest::{ManifestParser, PackageJsonParser};
+        use crate::update::{UpdateFilter, UpdateJudge};
+        use serde_json::json;
+        use std::time::Duration;
+
+        let deps = PackageJsonParser
+            .parse(r#"{"dependencies":{"pkg":"^1.0.0"}}"#)
+            .unwrap();
+        let no_age = UpdateJudge::new(UpdateFilter::new());
+        let with_age =
+            UpdateJudge::new(UpdateFilter::new().with_min_age(Duration::from_secs(86400)));
+        for mut metadata in [
+            json!({"time": {"1.0.0": "2024-01-01T00:00:00Z"}}),
+            json!({"time": {"1.1.0": "not a date"}}),
+            json!({"time": {"1.1.0": 42}}),
+            json!({"time": null}),
+            json!({}),
+        ] {
+            metadata["dist-tags"] = json!({"latest": "1.1.0"});
+            metadata["versions"] = json!({"1.0.0": {}, "1.1.0": {}});
+            let response: NpmPackageResponse = serde_json::from_value(metadata).unwrap();
+            let versions = response.into_versions();
+            assert!(matches!(
+                no_age.judge(&deps[0], &versions),
+                UpdateResult::Update { new_version, released_at: None, .. }
+                    if new_version == "1.1.0"
+            ));
+            assert!(matches!(
+                with_age.judge(&deps[0], &versions),
+                UpdateResult::Skip { reason: SkipReason::ReleaseDateUnknown(version), .. }
+                    if version == "1.1.0"
+            ));
+        }
     }
 
     #[test]

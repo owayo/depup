@@ -155,6 +155,8 @@ For `package.json` (including Bun catalogs) and `composer.json`, JSON-escaped se
 
 ### Node.js
 
+depup reads each npm version's publication date from the registry's `time` field. If the timestamp is missing or invalid, the version remains eligible when the age filter is off. When the filter is on and the missing date prevents an update, depup reports `release date unavailable for <version>`.
+
 When updating an npm [x-range](https://github.com/npm/node-semver#ranges), depup keeps the operator, spacing, leading `v`, and wildcard spelling. With `2.3.4` available, `>=  v1.2.X` becomes `>=  v2.3.X`. An upper bound can come first. For example, `<3 >=1.x` becomes `<3 >=2.x` even if `3.0.0` is available. depup recognizes standalone `>1.x`, `<2.x`, and `<=2.x` but leaves them unchanged because they have no inclusive lower bound.
 
 Only a wildcard in the numeric part of a version counts. In `>=1.0.0-next.1 <1.0.0-rc.x`, both `next.1` and `rc.x` are prerelease labels. An `x` in build metadata such as `+build.x.1` also belongs to the label.
