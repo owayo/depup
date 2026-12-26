@@ -502,7 +502,7 @@ impl UpdateJudge {
         // (`mise ls-remote java` は 3000 件超のうち大半が `temurin-` /
         // `graalvm-community-` / `zulu-` などの接頭辞付き)。接頭辞を無視して
         // 最新を選ぶと `temurin-21` の利用者が `zulu-27` へ飛ばされるため、
-        // 現在版と同じ接頭辞の候補だけに絞り、比較・書き戻しに使う数値部へ揃える。
+        // 同じベンダー・OTP ビルドの候補だけに絞り、比較・書き戻しに使う数値部へ揃える。
         let mise_normalized;
         let available_versions = if dependency.language == Language::Mise {
             mise_normalized = mise_flavor_candidates(dependency, available_versions);
@@ -1109,8 +1109,10 @@ fn mise_flavor_candidates(dependency: &Dependency, versions: &[VersionInfo]) -> 
     versions
         .iter()
         .filter_map(|info| {
-            let (candidate_flavor, core) = crate::parser::split_mise_flavor(&info.version)?;
-            (candidate_flavor == flavor)
+            let (prefix, core, suffix) = crate::parser::split_mise_flavor(&info.version)?;
+            // バックエンドによってタグ先頭の v は省略される。ベンダーと OTP は一致が必要。
+            let same_vendor = prefix == flavor || matches!((prefix, flavor), ("v", "") | ("", "v"));
+            (same_vendor && suffix == dependency.version_spec.suffix.as_deref())
                 .then(|| VersionInfo::with_released_at(core, info.released_at))
         })
         .collect()
@@ -4534,6 +4536,59 @@ mod tests {
             .parse(raw)
             .expect("parsable mise version");
         Dependency::new(name, spec, false, Language::Mise)
+    }
+
+    #[test]
+    fn mise_otp_release_stays_on_the_selected_build() {
+        let judge = UpdateJudge::new(UpdateFilter::new());
+        let versions = ["1.20.5", "1.20.5-otp-28", "1.20.6-otp-29"].map(VersionInfo::undated);
+        for current in ["1.20.5", "1.20.5-otp-28", "1.20.5-otp-27"] {
+            let dep = make_mise_dependency("elixir", current);
+            assert!(!judge.judge(&dep, &versions).is_update(), "{current}");
+        }
+    }
+
+    #[test]
+    fn mise_updates_preserve_otp_and_v_spelling_in_both_manifests() {
+        use crate::manifest::{ManifestParser, MiseParser};
+
+        let judge = UpdateJudge::new(UpdateFilter::new());
+        for (input, candidates, expected) in [
+            (
+                "elixir  1.20.5-otp-28 # build\n",
+                ["1.20.6-otp-28", "1.21.0", "1.22.0-rc.1-otp-28"],
+                "elixir  1.20.6-otp-28 # build\n",
+            ),
+            (
+                "[tools]\nshellcheck = 'v0.10.0'\n",
+                ["0.11.0", "v0.12.0-rc.1", "other-1.0.0"],
+                "[tools]\nshellcheck = 'v0.11.0'\n",
+            ),
+            (
+                "[tools]\n'go:example.org/tool' = 'prefix:v1.2'\n",
+                ["v1.3.4", "v1.4.0-otp-29", "v1.4.0-rc.1"],
+                "[tools]\n'go:example.org/tool' = 'prefix:v1.3'\n",
+            ),
+            (
+                "shellcheck 0.10.0\n",
+                ["v0.11.0", "v0.12.0-rc.1", "vendor-1.0.0"],
+                "shellcheck 0.11.0\n",
+            ),
+        ] {
+            let deps = MiseParser.parse(input).unwrap();
+            assert_eq!(deps.len(), 1, "{input}");
+            let dep = &deps[0];
+            let versions = candidates.map(VersionInfo::undated);
+            let UpdateResult::Update { new_version, .. } = judge.judge(dep, &versions) else {
+                panic!("expected update for {input}");
+            };
+            let written = MiseParser
+                .update_version(input, &dep.name, &new_version)
+                .unwrap();
+            assert_eq!(written, expected);
+            let updated = MiseParser.parse(&written).unwrap();
+            assert!(!judge.judge(&updated[0], &versions).is_update());
+        }
     }
 
     #[test]

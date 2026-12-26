@@ -1,7 +1,7 @@
 //! グローバル設定ファイル (`~/.config/depup/config.toml`) のローダ
 //!
 //! ユーザー単位の age・公開者の例外・OSV・変更レベルのデフォルトを定義する。
-//! ファイルが無い場合は初回読み込み時にコメント付きの雛形を自動生成する
+//! 通常実行時に設定が無ければコメント付きの雛形を自動生成する。dry-run とロック監査は読み取りだけを行う
 //! (生成に失敗してもツールの動作は続行され、組み込みデフォルトが使われる)。
 
 use serde::Deserialize;
@@ -32,7 +32,7 @@ pub const DEFAULT_OSV: bool = true;
 pub const DEFAULT_CONFIG_CONTENT: &str = r#"# depup global configuration
 # https://github.com/owayo/depup
 #
-# This file is auto-generated on first run.
+# depup creates this file on the first run without --dry-run or --audit-lock.
 # Edit values below to override depup's built-in defaults.
 
 # Default age filter applied to every depup run.
@@ -145,6 +145,15 @@ impl GlobalConfig {
         Self::load_from(&Self::default_path())
     }
 
+    /// dry-run とロック監査用。既定の設定がなければディレクトリもファイルも作らない。
+    pub fn load_existing() -> Option<Self> {
+        let path = Self::default_path();
+        if matches!(path.try_exists(), Ok(false)) {
+            return None;
+        }
+        Self::read_with_warnings(&path)
+    }
+
     /// 指定パスから設定を読み込む。存在しなければ自動生成する。
     pub fn load_from(path: &Path) -> Option<Self> {
         if !path.exists()
@@ -158,6 +167,10 @@ impl GlobalConfig {
             return None;
         }
 
+        Self::read_with_warnings(path)
+    }
+
+    fn read_with_warnings(path: &Path) -> Option<Self> {
         match Self::read_from(path) {
             Ok(config) => {
                 for warning in config.value_warnings() {

@@ -388,7 +388,11 @@ Files are saved through atomic replacement using a separate temporary file for e
 
 depup only rewrites the dependency declarations it parsed. Other sections of a manifest are left untouched even when they contain package names and versions — for example `overrides` in `package.json`, `replace` / `provide` / `conflict` in `composer.json`, and metadata tables in `Cargo.toml` or `pyproject.toml` ([Ecosystem Details](ecosystems.md#ecosystem-details) lists the exact sections). When a value is rewritten, the surrounding syntax is kept; in TOML manifests, both basic strings (`"..."`) and literal strings (`'...'`) keep their quote style.
 
-If the same dependency key is declared more than once in a manifest, or several dependencies share one Gradle version variable or version-catalog `version.ref`, depup cannot tell which declaration to change. It refuses the write and reports an error (exit code 2) rather than silently changing a declaration that should stay as it is, such as a pinned one. The error is reported once per dependency, even when several of its declarations had an update. In `Cargo.toml`, declarations that point to the same source with an identically written version count as one dependency and are rewritten together, so they are not refused (see [Rust](ecosystems.md#rust)). Updates that leave the manifest as written, such as a Cargo git dependency that follows a branch, are never refused.
+When duplicate dependency keys or a shared Gradle build script variable make the write ambiguous, depup refuses it and reports an error (exit code 2). This protects declarations such as pinned dependencies. The error is reported once per dependency, even when several of its declarations had an update.
+
+In a Gradle version catalog, aliases with identical coordinates and `version.ref` count as one dependency. Every dependency sharing the reference must be eligible for the same update.
+
+In `Cargo.toml`, declarations that point to the same source with an identically written version count as one dependency and are rewritten together, so they are not refused (see [Rust](ecosystems.md#rust)). Updates that leave the manifest as written, such as a Cargo git dependency that follows a branch, are never refused.
 
 Python requirements with identical constraints and options across groups are updated together by default. To check for duplicates and update declarations in a single group, use [`--python-group`](ecosystems.md#python), for example `depup --python-group dependency-groups.dev --only httpx`.
 

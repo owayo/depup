@@ -4,7 +4,7 @@ Set your defaults in `~/.config/depup/config.toml`, narrow exceptions and set mi
 
 ## Global Configuration File
 
-On its first run, depup creates `~/.config/depup/config.toml`, which lists the default settings with explanatory comments; it never overwrites an existing file. Edit it to change the defaults for every project. A command-line flag still wins for a single run (see the priority lists in [Filtering Candidates](usage.md#filtering-candidates)).
+With `--dry-run` or `--audit-lock`, depup reads an existing configuration file and uses the built-in defaults if the file is missing. The first run without either flag creates `~/.config/depup/config.toml` with documented defaults if the file does not exist. Edit it to change the defaults for every project. A command-line flag still wins for a single run (see the priority lists in [Filtering Candidates](usage.md#filtering-candidates)).
 
 The path is the same on every OS: `.config/depup/config.toml` under your home directory (on Windows, `%USERPROFILE%\.config\depup\config.toml`).
 
@@ -14,7 +14,7 @@ The generated file looks like this:
 # depup global configuration
 # https://github.com/owayo/depup
 #
-# This file is auto-generated on first run.
+# depup creates this file on the first run without --dry-run or --audit-lock.
 # Edit values below to override depup's built-in defaults.
 
 # Default age filter applied to every depup run.

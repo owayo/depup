@@ -57,7 +57,11 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
 
     // グローバル設定 (~/.config/depup/config.toml) を読み込み、
     // CLI > config > 組み込みデフォルトの優先順位で age / osv を確定する。
-    let global_config = GlobalConfig::load();
+    let global_config = if args.dry_run || args.audit_lock {
+        GlobalConfig::load_existing()
+    } else {
+        GlobalConfig::load()
+    };
     // age はプロジェクト設定 (pnpm/bun の minimumReleaseAge) と統合判定するため
     // orchestrator 側の build_filter で最終解決する。main では生の CLI 値を保持。
     if args.submodules {
