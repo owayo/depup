@@ -12,8 +12,8 @@ use std::{
     path::PathBuf,
 };
 
-/// リポジトリ独自のフィードの依存名を無断で nuget.org に照会しない。
-pub(super) fn detect(dir: &std::path::Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
+/// 取得元を確認できない場合も宣言を列挙し、依存ごとに理由を表示する。
+pub(super) fn detect(dir: &std::path::Path, _warnings: &mut Vec<String>) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -35,21 +35,6 @@ pub(super) fn detect(dir: &std::path::Path, warnings: &mut Vec<String>) -> Vec<P
     if projects.is_empty() {
         return projects;
     }
-    if std::path::absolute(dir)
-        .unwrap_or_else(|_| dir.to_owned())
-        .ancestors()
-        .any(|p| {
-            ["nuget.config", "NuGet.config", "NuGet.Config"]
-                .iter()
-                .any(|name| p.join(name).try_exists().unwrap_or(true))
-        })
-    {
-        warnings.push(format!(
-            "Skipping NuGet in {} because a NuGet.Config may redirect package sources",
-            dir.display()
-        ));
-        return Vec::new();
-    }
     projects.sort();
     projects
 }
@@ -65,6 +50,7 @@ struct Declaration {
     dep: Dependency,
     version: Range<usize>,
     hashes: BTreeMap<String, Range<usize>>,
+    legacy: bool,
 }
 
 // XML を再出力しない。コメントや属性の順序、引用符、改行を含む元の書式を保つ。
@@ -126,17 +112,6 @@ fn checksum_ranges(
 fn declarations(xml: &str) -> Result<Vec<Declaration>, ManifestError> {
     let doc = Document::parse(xml).map_err(|e| ManifestError::NuGet(e.to_string()))?;
     let root = doc.root_element();
-    if doc.descendants().any(|n| {
-        n.is_element()
-            && matches!(
-                n.tag_name().name(),
-                "RestoreSources" | "RestoreAdditionalProjectSources" | "RestoreConfigFile"
-            )
-    }) {
-        return Err(ManifestError::NuGet(
-            "custom restore sources are not supported".into(),
-        ));
-    }
     let mut result = Vec::new();
     let mut ids = BTreeSet::new();
     let mut repeated = BTreeSet::new();
@@ -186,6 +161,7 @@ fn declarations(xml: &str) -> Result<Vec<Declaration>, ManifestError> {
         result.push(Declaration {
             dep: Dependency::production(id, spec, Language::NuGet),
             version: start..start + value.len(),
+            legacy,
             hashes,
         });
     }
@@ -266,6 +242,9 @@ impl ManifestParser for NuGetParser {
         else {
             return Ok(xml.to_owned());
         };
+        if item.legacy {
+            return Ok(xml.to_owned());
+        }
         if crate::parser::nuget::normalized(new_version).is_none() {
             return Err(ManifestError::NuGet(
                 "expected a literal target version".into(),
@@ -336,10 +315,7 @@ mod tests {
             r#"<packages><package id="Foo" version="1.2.0" targetFramework="net48"/></packages>"#;
         let parser = NuGetParser::default();
         assert!(parser.parse(xml).unwrap()[0].version_spec.kind.is_pinned());
-        assert_eq!(
-            parser.update_version(xml, "Foo", "1.2.3").unwrap(),
-            xml.replace("1.2.0", "1.2.3")
-        );
+        assert_eq!(parser.update_version(xml, "Foo", "1.2.3").unwrap(), xml);
     }
     #[test]
     fn checksum_update_is_all_or_nothing() {

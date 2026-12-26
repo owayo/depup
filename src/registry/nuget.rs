@@ -2,6 +2,7 @@ use super::{HttpClient, RegistryAdapter, is_valid_registry_id_segment};
 use crate::parser::nuget::{compare, normalized};
 use crate::{domain::Language, error::RegistryError, update::VersionInfo};
 use async_trait::async_trait;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -93,23 +94,29 @@ impl RegistryAdapter for NuGetAdapter {
             .client
             .get_json(&format!("{base}/index.json"), package, self.registry_name())
             .await?;
-        let mut versions = Vec::new();
-        for page in index.items {
-            let items = match page.items {
-                Some(items) => items,
-                None => {
-                    // 大きいパッケージではページへの参照だけが返る。
-                    if !page.url.starts_with(&format!("{base}/page/")) {
-                        return Err(invalid(package, "unexpected registration page"));
-                    }
-                    let full: Page = self
-                        .client
-                        .get_json(&page.url, package, self.registry_name())
-                        .await?;
-                    full.items
-                        .ok_or_else(|| invalid(package, "missing registration entries"))?
+        // 版の一覧は複数のマニフェストで共有するため、現在版にかかわらず全ページをそろえる。
+        let prefix = format!("{base}/page/");
+        let prefix = prefix.as_str();
+        let pages = stream::iter(index.items)
+            .map(|page| async move {
+                if let Some(items) = page.items {
+                    return Ok(items);
                 }
-            };
+                if !page.url.starts_with(prefix) {
+                    return Err(invalid(package, "unexpected registration page"));
+                }
+                let full: Page = self
+                    .client
+                    .get_json(&page.url, package, self.registry_name())
+                    .await?;
+                full.items
+                    .ok_or_else(|| invalid(package, "missing registration entries"))
+            })
+            .buffer_unordered(4)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut versions = Vec::new();
+        for items in pages {
             append(&mut versions, &id, items)?;
         }
         versions.sort_by(|a, b| compare(&a.version, &b.version));
