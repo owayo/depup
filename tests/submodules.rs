@@ -1,5 +1,8 @@
 //! 実際の Git を使い、ローカルの取得元だけでサブモジュールの更新を検証する。
 
+#[cfg(unix)]
+mod support;
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -99,6 +102,64 @@ impl Fixture {
     fn head(&self, path: &str) -> String {
         git(&self.parent.join(path), &["rev-parse", "HEAD"])
     }
+}
+
+/// Git はローカルの取得元だけを使い、起動時の SSH 設定と標準入力を記録する。
+#[cfg(unix)]
+#[test]
+fn remote_commands_respect_each_submodules_ssh_config_and_close_stdin() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.parent,
+        &["config", "core.sshCommand", "parent-ssh"],
+    );
+    git(
+        &fixture.parent.join(OTHER),
+        &["config", "core.sshCommand", "custom-ssh"],
+    );
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("commands");
+    support::write_script(
+        &bin.path().join("git"),
+        r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        ls-remote|fetch)
+            if read -r line; then exit 99; fi
+            echo "$arg $GIT_TERMINAL_PROMPT ${GIT_SSH_COMMAND-unset}" >> "$COMMAND_LOG"
+            break
+            ;;
+    esac
+done
+PATH="$ORIGINAL_PATH" exec git "$@"
+"#,
+        0o755,
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    let paths = std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&path));
+    let output = Command::new(env!("CARGO_BIN_EXE_depup"))
+        .current_dir(&fixture.parent)
+        .arg("--submodules")
+        .env("COMMAND_LOG", &log)
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("ORIGINAL_PATH", path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_COMMAND")
+        .stdin(fs::File::open(fixture.parent.join(".gitmodules")).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(log).unwrap(),
+        concat!(
+            "ls-remote 0 ssh -o ControlMaster=no -o BatchMode=yes\n",
+            "fetch 0 ssh -o ControlMaster=no -o BatchMode=yes\n",
+            "ls-remote 0 unset\n",
+            "fetch 0 unset\n",
+        )
+    );
 }
 
 #[test]

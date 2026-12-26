@@ -36,7 +36,7 @@ pub(crate) use crates_io::index_releases;
 pub use crates_io::{
     CratesIoAdapter, CratesIoRateLimit, IndexDependency, IndexDependencyKind, PublishedRelease,
 };
-pub(crate) use git_remote::{GitAge, redact_url, valid_trusted_git_url};
+pub(crate) use git_remote::{GitAge, batch_ssh_command, redact_url, valid_trusted_git_url};
 pub use git_remote::{GitRemote, GitRemoteError, GitRemoteRefs, parse_ls_remote_output};
 pub use github_tags::GitHubTagsAdapter;
 pub use go_proxy::GoProxyAdapter;
