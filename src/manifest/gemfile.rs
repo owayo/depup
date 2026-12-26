@@ -47,10 +47,11 @@ static GEM_RE: LazyLock<Regex> = LazyLock::new(|| {
 // バージョンなし `gem` 宣言へバージョンを挿入できる形かを判定する正規表現。
 // 末尾コンテキストは 行末 / コメント `#` / `)` / オプション (`, require:` / `, :require =>`) /
 // 行末条件修飾子 (`gem 'wdm' if Gem.win_platform?`) に限定する。
+// オプションのコロンの直後にもう一つコロンが続く場合は、Pins::RAKE などの定数なので除く。
 // 先頭を `^` で固定し、インデントは capture 1 に含めて書き戻し時に復元する。
 static VERSIONLESS_GEM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^(\s*gem(?:\s+|\s*\(\s*))(['"])([^'"]+)(['"])(\s*(?:(?:\)\s*)?(?:#|$)|,\s*(?::\w+\s*=>|\w+\s*:)|(?:\)\s*)?(?:if|unless)\b))"#,
+        r#"^(\s*gem(?:\s+|\s*\(\s*))(['"])([^'"]+)(['"])(\s*(?:(?:\)\s*)?(?:#|$)|,\s*(?::\w+\s*=>|\w+\s*:(?:[^:]|$))|(?:\)\s*)?(?:if|unless)\b))"#,
     )
     .unwrap()
 });
@@ -1737,6 +1738,37 @@ gem 'pg', '~> 1.5'
         let deps = parse(content).unwrap();
         let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["pg"]);
+    }
+
+    #[test]
+    fn skips_namespaced_gem_version_expressions() {
+        for line in [
+            r#"gem "rake", Pins::RAKE"#,
+            "gem('rake', Tools::Pins::RAKE, require: false)",
+            "gem 'rake', Pins::RAKE.to_s if enabled?",
+        ] {
+            assert!(parse(line).unwrap().is_empty(), "{line}");
+            assert!(
+                GemfileParser
+                    .update_version(line, "rake", "13.4.2")
+                    .is_err(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_keyword_options_with_colons_in_the_value() {
+        let line = "gem 'rake', group: :test, require: Pins::LOAD";
+        let deps = parse(line).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert!(deps[0].is_dev);
+        assert_eq!(
+            GemfileParser
+                .update_version(line, "rake", "13.4.2")
+                .unwrap(),
+            "gem 'rake', '13.4.2', group: :test, require: Pins::LOAD"
+        );
     }
 
     /// hash-rocket の無害なオプション付きバージョンなし gem には version を挿入できる。
