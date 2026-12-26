@@ -368,28 +368,47 @@ async fn update_one(
             "--",
         ];
         let output = git_output(&dir, &args).await?;
-        let head = git(&dir, &["rev-parse", "--verify", "HEAD"]).await;
-        let reached_target = head
-            .as_ref()
-            .is_ok_and(|head| head.trim_ascii_end() == target);
         if let Err(error) = check_git_status(&output, &args) {
-            if reached_target {
+            if git(&dir, &["rev-parse", "--verify", "HEAD"])
+                .await
+                .is_ok_and(|head| head.trim_ascii_end() == target)
+            {
                 return Err(
                     error.context(format!("HEAD reached {target} despite a checkout error"))
                 );
             }
             return Err(error);
         }
-        ensure!(
-            reached_target,
-            "could not verify that checkout reached {target}"
-        );
+        // Git が成功して HEAD が進んでも、ファイルの置換や入れ子の更新が残る場合がある。
+        verify_checkout(&dir, target).await.with_context(|| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut message =
+                format!("could not verify the working tree after checkout of {target}");
+            if !stderr.trim().is_empty() {
+                message.push_str(": ");
+                message.push_str(stderr.trim());
+            }
+            message
+        })?;
     }
     Ok(SubmoduleOutcome::Updated {
         from,
         to: commit,
         reference,
     })
+}
+
+async fn verify_checkout(dir: &Path, target: &str) -> Result<()> {
+    if let Some(reason) = local_changes(dir, target).await? {
+        // 新しい .gitmodules の取得先には自動で接続しない。
+        let hint = if dir.join(".gitmodules").is_file() {
+            ". If a nested submodule is out of date, review .gitmodules and run git submodule update --init --recursive inside this submodule"
+        } else {
+            ""
+        };
+        bail!("{reason}{hint}");
+    }
+    Ok(())
 }
 
 async fn git_worktree_root(dir: &Path) -> Result<PathBuf> {

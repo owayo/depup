@@ -143,7 +143,9 @@ With `--submodule-tags`, pass `--max-change patch` or `--max-change minor` to li
 
 depup skips uninitialized or dirty submodules, staged or locally changed pointers, and updates it cannot verify as fast-forwards. Dry-run leaves the submodule’s object database unchanged. If the target commit is missing locally, depup checks ancestry when applying the update.
 
-depup checks out the new commit with a detached `HEAD`. Review the unstaged pointer changes with `git diff --submodule=log`, then stage and commit the desired paths in the parent repository. To initialize a missing checkout, run `git submodule update --init -- <path>` in the parent repository first.
+depup checks out the new commit with a detached `HEAD`. It verifies both the commit and the working tree. If files or nested submodules still differ, depup reports a failure even if Git returned success. Review `.gitmodules` before running `git submodule update --init --recursive` inside the affected submodule. depup leaves this step to you.
+
+Review the unstaged pointer changes with `git diff --submodule=log`, then stage and commit the desired paths in the parent repository. To initialize a missing checkout, run `git submodule update --init -- <path>` in the parent repository first.
 
 ## Ecosystem Details
 
