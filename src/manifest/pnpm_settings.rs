@@ -1,6 +1,6 @@
 //! pnpm ワークスペース設定の読み取り
 //!
-//! 以下の優先順で pnpm 設定を読み取る:
+//! 各ファイルで明示された待機期間のうち最長のものを使う。
 //! - .npmrc (minimum-release-age=14400 / minimum-release-age = 10d) - 裸の数値は分単位
 //! - pnpm-workspace.yaml (minimumReleaseAge: 14400) - 値は分単位
 //! - package.json (pnpm.minimumReleaseAge / pnpm.settings.minimumReleaseAge) - 数値は分単位
@@ -19,7 +19,7 @@ pub struct PnpmSettings {
 impl PnpmSettings {
     /// ディレクトリから pnpm 設定を読み取る
     ///
-    /// 優先順に確認する:
+    /// 以下のファイルを確認する。
     /// 1. .npmrc (minimum-release-age 設定)
     /// 2. pnpm-workspace.yaml (minimumReleaseAge、分単位)
     /// 3. package.json の設定（pnpm.minimumReleaseAge / pnpm.settings.minimumReleaseAge）
@@ -33,10 +33,10 @@ impl PnpmSettings {
 
     /// minimumReleaseAge を値の出所 (ファイル名) 付きで読み取る
     ///
-    /// 優先順は `from_dir` と同じ: .npmrc > pnpm-workspace.yaml > package.json。
+    /// 待機期間が同じなら .npmrc、ワークスペース、package.json の順に出所を示す。
     /// 通知メッセージなどで「どのファイル由来の設定か」を表示する用途に使う。
     ///
-    /// 優先する設定を読めない・解釈できないときは `None` を返し、後の順位の設定へ黙って
+    /// 設定を読めない・解釈できないときは `None` を返し、弱い設定へ黙って
     /// 落ちない (#167。どの言語の処理でも、エラーは
     /// [`Self::checked_minimum_release_age_with_source`] で報告する)。
     pub fn minimum_release_age_with_source(dir: &Path) -> Option<(Duration, &'static str)> {
@@ -46,17 +46,63 @@ impl PnpmSettings {
     }
 
     /// 指定なしと、設定の読取・解釈失敗を区別する。
-    /// 有効な値の優先順位は既存の読み取り経路と同じ。
     pub(crate) fn checked_minimum_release_age_with_source(
         dir: &Path,
     ) -> Result<Option<(Duration, &'static str)>, String> {
+        let mut strictest = None;
         for source in [".npmrc", "pnpm-workspace.yaml", "package.json"] {
-            if let Some(age) = checked_release_age(dir, source)? {
-                return Ok(Some((age, source)));
+            if let Some(age) = checked_release_age(dir, source)?
+                && strictest.is_none_or(|(old, _)| age > old)
+            {
+                strictest = Some((age, source));
             }
         }
-        Ok(None)
+        Ok(strictest)
     }
+}
+
+/// 直下のキーだけを調べ、子のマッピングや文字列の中の同名キーを無視する。
+pub(super) fn yaml_setting(text: &str, name: &str) -> Result<Option<String>, String> {
+    use saphyr_parser::{Event, Parser};
+    let mut depth = 0;
+    let mut key = true;
+    let mut selected = false;
+    let mut found = None;
+    for item in Parser::new_from_str(text) {
+        let (event, _) = item.map_err(|e| e.to_string())?;
+        match event {
+            Event::SequenceStart(..) if depth == 0 => return Err("expected a mapping".into()),
+            Event::MappingStart(..) | Event::SequenceStart(..) => {
+                if depth == 1 {
+                    if selected {
+                        return Err(format!("invalid {name}"));
+                    }
+                    key = !key;
+                }
+                depth += 1;
+            }
+            Event::MappingEnd | Event::SequenceEnd => depth -= 1,
+            Event::Scalar(value, ..) if depth == 1 => {
+                if key {
+                    selected = value == name;
+                } else if selected {
+                    if found.replace(value.to_string()).is_some() {
+                        return Err(format!("duplicate {name}"));
+                    }
+                    selected = false;
+                }
+                key = !key;
+            }
+            Event::Alias(..) if depth == 1 => {
+                if selected {
+                    return Err(format!("invalid {name}"));
+                }
+                key = !key;
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
 }
 
 /// 期間文字列をパースする。形式: Nd (日), Nw (週), Nm (月)
@@ -192,11 +238,13 @@ fn checked_release_age(dir: &Path, source: &str) -> Result<Option<Duration>, Str
     let (_, content) = super::split_utf8_bom(&content);
     let raw = match source {
         ".npmrc" => npmrc_value(content, "minimum-release-age"),
-        "pnpm-workspace.yaml" => content.lines().find_map(|line| {
-            line.trim()
-                .strip_prefix("minimumReleaseAge:")
-                .map(|value| value.split('#').next().unwrap_or(value).trim().to_string())
-        }),
+        "pnpm-workspace.yaml" => yaml_setting(content, "minimumReleaseAge")
+            .map_err(|e| format!("invalid {source}: {e}"))?,
+        // age のキーがなければ、Actions だけの実行で無関係な JSON の構文を
+        // 検査しない。キーの一部が Unicode エスケープならデコードしてから調べる。
+        "package.json" if !content.contains("minimumReleaseAge") && !content.contains(r"\u") => {
+            return Ok(None);
+        }
         _ => {
             let json: serde_json::Value = serde_json::from_str(content)
                 .map_err(|error| format!("invalid {source}: {error}"))?;
@@ -340,12 +388,30 @@ mod tests {
     }
 
     #[test]
-    fn checked_settings_keep_valid_source_priority() {
+    fn unrelated_json_does_not_mask_project_age() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join(".npmrc"), "minimum-release-age=10").unwrap();
+        let path = dir.join("package.json");
+        std::fs::write(&path, "{").unwrap();
+        let read = || PnpmSettings::checked_minimum_release_age_with_source(dir);
+        assert_eq!(read().unwrap(), Some((Duration::from_secs(600), ".npmrc")));
+        std::fs::write(&path, r#"{"pnpm":{"minimumRelease\u0041ge":20}}"#).unwrap();
+        assert_eq!(
+            read().unwrap(),
+            Some((Duration::from_secs(1200), "package.json"))
+        );
+        std::fs::write(&path, r#"{"pnpm":{"minimumReleaseAge":"#).unwrap();
+        assert!(read().unwrap_err().contains("package.json"));
+    }
+
+    #[test]
+    fn checked_settings_use_the_longest_duration() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join(".npmrc"), "minimum-release-age=1w\n").unwrap();
         std::fs::write(
             temp.path().join("pnpm-workspace.yaml"),
-            "minimumReleaseAge: 30d\n",
+            "nested:\n  minimumReleaseAge: 1\n'minimumReleaseAge': 30d\n",
         )
         .unwrap();
         std::fs::write(
@@ -355,7 +421,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             PnpmSettings::checked_minimum_release_age_with_source(temp.path()).unwrap(),
-            Some((Duration::from_secs(7 * 86400), ".npmrc"))
+            Some((Duration::from_secs(30 * 86400), "pnpm-workspace.yaml"))
         );
         std::fs::remove_file(temp.path().join(".npmrc")).unwrap();
         assert_eq!(
@@ -572,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pnpm_settings_workspace_yaml_priority_over_package_json() {
+    fn test_pnpm_settings_keeps_stricter_package_json_than_workspace() {
         let dir = create_temp_dir();
         // pnpm-workspace.yaml と package.json の両方に設定がある
         fs::write(
@@ -593,15 +659,14 @@ mod tests {
         .unwrap();
 
         let settings = PnpmSettings::from_dir(dir.path());
-        // pnpm-workspace.yaml が package.json より優先される
         assert_eq!(
             settings.minimum_release_age,
-            Some(Duration::from_secs(14400 * 60))
+            Some(Duration::from_secs(14 * 86400))
         );
     }
 
     #[test]
-    fn test_pnpm_settings_npmrc_takes_priority() {
+    fn test_pnpm_settings_keeps_stricter_package_json_than_npmrc() {
         let dir = create_temp_dir();
         // .npmrc と package.json の両方に設定がある
         fs::write(dir.path().join(".npmrc"), "minimum-release-age=10d\n").unwrap();
@@ -618,10 +683,9 @@ mod tests {
         .unwrap();
 
         let settings = PnpmSettings::from_dir(dir.path());
-        // .npmrc が優先される
         assert_eq!(
             settings.minimum_release_age,
-            Some(Duration::from_secs(10 * 86400))
+            Some(Duration::from_secs(14 * 86400))
         );
     }
 

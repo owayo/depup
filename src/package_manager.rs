@@ -37,6 +37,67 @@ pub struct PreparedInstall {
     /// 子プロセスの PATH の先頭に置くディレクトリ。mise が入れ直したパッケージマネージャーを
     /// 起動するときに、lifecycle script が名前で呼んでも同じ版に届くようにする (#237)
     pub path_prefix: Option<PathBuf>,
+    /// 相対時間しか渡せない場合も、子プロセスを起動する時点で境界を計算する。
+    pub resolution_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn resolution_age(pm: &str, version: &str, age: Duration) -> Option<(&'static str, String)> {
+    let version = version
+        .split_whitespace()
+        .find_map(|s| semver::Version::parse(s).ok())?;
+    let seconds = age
+        .as_secs()
+        .saturating_add(u64::from(age.subsec_nanos() > 0));
+    match pm {
+        "cargo" if version >= semver::Version::new(1, 100, 0) => Some((
+            "CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE",
+            format!("{seconds} seconds"),
+        )),
+        "yarn" if version >= semver::Version::new(4, 10, 0) => Some((
+            "YARN_NPM_MINIMAL_AGE_GATE",
+            seconds.div_ceil(60).to_string(),
+        )),
+        _ => None,
+    }
+}
+
+impl PreparedInstall {
+    fn apply_cutoff(&self, command: &mut Command) {
+        let Some(cutoff) = self.resolution_cutoff else {
+            return;
+        };
+        match self.package_manager {
+            "npm" | "pip" => {
+                let name = if self.package_manager == "npm" {
+                    "npm_config_before"
+                } else {
+                    "PIP_UPLOADED_PRIOR_TO"
+                };
+                command.env(
+                    name,
+                    cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                );
+            }
+            "cargo" | "yarn" => {
+                // 未対応の版に未知の設定を渡さない。版が分からない場合も既存の監査は行う。
+                let mut probe = Command::new(&self.program);
+                if let Some(path) = self.path_prefix.as_deref().and_then(prepend_path) {
+                    probe.env("PATH", path);
+                }
+                if let Ok(output) = probe.current_dir(&self.directory).arg("--version").output()
+                    && output.status.success()
+                    && let Some((name, value)) = resolution_age(
+                        self.package_manager,
+                        &String::from_utf8_lossy(&output.stdout),
+                        (chrono::Utc::now() - cutoff).to_std().unwrap_or_default(),
+                    )
+                {
+                    command.env(name, value);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// mise が入れ直した Node のパッケージマネージャーの実体 (#237)。
@@ -273,7 +334,21 @@ impl SystemPackageManager {
         }
         // 特定のツール設定を持つ pyproject.toml をチェック
         if working_dir.join("pyproject.toml").exists() {
-            // pyproject.toml がある場合は pip をデフォルトにする
+            if std::fs::read_to_string(working_dir.join("pyproject.toml"))
+                .ok()
+                .and_then(|text| {
+                    toml::from_str::<toml::Value>(crate::manifest::split_utf8_bom(&text).1).ok()
+                })
+                .is_some_and(|data| {
+                    data.get("tool")
+                        .and_then(|v| v.get("uv"))
+                        .and_then(|v| v.get("workspace"))
+                        .is_some()
+                })
+            {
+                return Some("uv");
+            }
+            // 専用の指定がない単独のプロジェクトは pip を使う。
             return Some("pip");
         }
         if working_dir.join("requirements.txt").exists() {
@@ -727,6 +802,21 @@ impl SystemPackageManager {
             package_manager: pm,
             argv: command_parts,
             env: self.get_install_env(pm, policy.install_min_age()),
+            // 全体を解き直す Cargo では、既に固定した若い版まで下がる。個別の例外を
+            // 表せない場合も、従来どおり解決後の監査で判定する。
+            resolution_cutoff: match pm {
+                "cargo"
+                    if matches!(
+                        scope,
+                        InstallScope::CargoWorkspace | InstallScope::Packages(_)
+                    ) && policy.exemptions.is_empty() =>
+                {
+                    policy.cutoff()
+                }
+                "npm" | "yarn" if policy.exemptions.npm_packages().is_empty() => policy.cutoff(),
+                "pip" if policy.exemptions.is_empty() => policy.cutoff(),
+                _ => None,
+            },
             path_prefix: None,
         }))
     }
@@ -762,6 +852,7 @@ impl SystemPackageManager {
                 version.into(),
             ],
             env: vec![],
+            resolution_cutoff: None,
             program: resolve_program(script, directory),
             path_prefix: None,
         })
@@ -798,6 +889,7 @@ impl SystemPackageManager {
         if let Some(path) = prepared.path_prefix.as_deref().and_then(prepend_path) {
             command.env("PATH", path);
         }
+        prepared.apply_cutoff(&mut command);
         let output = command.output();
         match output {
             Ok(output) => {
@@ -1382,6 +1474,21 @@ mod tests {
                 "wrapper --gradle-version 9.8.0"
             ]
         );
+    }
+
+    #[test]
+    fn resolver_cutoffs_round_up_and_require_supported_tools() {
+        let age = Duration::new(60, 1);
+        assert_eq!(
+            resolution_age("cargo", "cargo 1.100.0 (abc)", age)
+                .unwrap()
+                .1,
+            "61 seconds"
+        );
+        assert!(resolution_age("cargo", "cargo 1.99.0", age).is_none());
+        assert_eq!(resolution_age("yarn", "4.10.0", age).unwrap().1, "2");
+        assert!(resolution_age("yarn", "4.9.9", age).is_none());
+        assert!(resolution_age("cargo", "unknown", age).is_none());
     }
 
     #[test]

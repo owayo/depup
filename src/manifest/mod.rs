@@ -28,7 +28,7 @@ pub use nuget::NuGetParser;
 mod package_json;
 mod package_swift;
 mod pnpm_settings;
-mod pnpm_workspace;
+pub(crate) mod pnpm_workspace;
 mod pyproject_toml;
 mod tool_versions;
 mod writer;

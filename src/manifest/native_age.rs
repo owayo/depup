@@ -54,9 +54,7 @@ pub(crate) fn native_min_age(
         values.extend(read_age_values(language, &path)?);
     }
     if language == Language::Python {
-        let system_dirs = std::env::var_os("XDG_CONFIG_DIRS")
-            .map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>())
-            .unwrap_or_else(|| vec![PathBuf::from("/etc")]);
+        let system_dirs = uv_system_dirs();
         for system_dir in system_dirs {
             values.extend(read_age_values(language, &system_dir.join("uv/uv.toml"))?);
         }
@@ -160,9 +158,7 @@ pub(crate) fn restrict_pypi(dir: &Path, rules: &mut crate::update::AgeExemptions
         .collect();
     paths.extend(global_config_path(Language::Python));
     paths.extend(std::env::var_os("UV_CONFIG_FILE").map(|path| dir.join(path)));
-    let system = std::env::var_os("XDG_CONFIG_DIRS")
-        .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
-        .unwrap_or_else(|| vec![PathBuf::from("/etc")]);
+    let system = uv_system_dirs();
     paths.extend(system.iter().map(|dir| dir.join("uv/uv.toml")));
     for path in paths {
         if !public {
@@ -232,6 +228,24 @@ pub(crate) fn restrict_pypi(dir: &Path, rules: &mut crate::update::AgeExemptions
     }
 }
 
+#[cfg(windows)]
+fn uv_system_dirs() -> Vec<PathBuf> {
+    let base = std::env::var_os("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let drive = std::env::var("SYSTEMDRIVE").unwrap_or_else(|_| "C:".into());
+            PathBuf::from(format!(r"{drive}\ProgramData"))
+        });
+    vec![base]
+}
+
+#[cfg(not(windows))]
+fn uv_system_dirs() -> Vec<PathBuf> {
+    std::env::var_os("XDG_CONFIG_DIRS")
+        .map(|dirs| std::env::split_paths(&dirs).collect())
+        .unwrap_or_else(|| vec![PathBuf::from("/etc")])
+}
+
 pub(crate) fn global_config_path(language: Language) -> Option<PathBuf> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -244,6 +258,12 @@ pub(crate) fn global_config_path(language: Language) -> Option<PathBuf> {
                     .map(|dir| PathBuf::from(dir).join("config.toml"))
             })
             .or_else(|| config_home.map(|home| home.join("mise/config.toml"))),
+        #[cfg(windows)]
+        Language::Python => std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+            .map(|dir| dir.join("uv/uv.toml")),
+        #[cfg(not(windows))]
         Language::Python => config_home.map(|home| home.join("uv/uv.toml")),
         _ => None,
     }

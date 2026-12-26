@@ -330,6 +330,12 @@ impl InstallTransactions {
             .map_err(Clone::clone)
             .and_then(|(policy, scope)| match &selection {
                 Some((directory, manager)) => {
+                    if *manager=="npm"
+                        && pm.detect_node_pm_with_source(directory)==Some(("npm","package.json"))
+                        && job.manifests.iter().any(|path|path.parent().is_some_and(|parent|
+                            identity(parent)!=identity(directory))) {
+                        return Err("Cannot determine the workspace package manager. Declare packageManager or provide a lockfile before installing.".into());
+                    }
                     pm.prepare_resolved_install(job.language, directory, manager, policy, scope)
                 }
                 None => Ok(None),
@@ -1018,6 +1024,42 @@ impl InstallTransactions {
         self.units[unit].failure.is_none().then_some(result)
     }
 
+    /// 監査対象の npm は、スクリプトを実行せず解決結果だけを先に作る。
+    pub(super) fn stage_npm(&mut self) {
+        for task in &mut self.tasks {
+            if let Ok(Some(command)) = &mut task.command
+                && command.package_manager == "npm"
+                && command.argv.get(1).is_some_and(|arg| arg == "install")
+            {
+                command.argv.extend([
+                    "--package-lock-only".into(),
+                    "--ignore-scripts".into(),
+                    "--package-lock=true".into(),
+                ]);
+            }
+        }
+    }
+
+    pub(super) fn materialize_npm(
+        &mut self,
+        runner: &mut impl FnMut(&PreparedInstall) -> InstallResult,
+    ) {
+        for index in 0..self.tasks.len() {
+            let Ok(Some(command)) = &self.tasks[index].command else {
+                continue;
+            };
+            if command.package_manager != "npm"
+                || !command.argv.iter().any(|arg| arg == "--package-lock-only")
+            {
+                continue;
+            }
+            // execute_task は監査で失敗した単位を飛ばし、監査中に lock が変わっていないことも確かめる。
+            let mut install = command.clone();
+            install.argv = vec!["npm".into(), "ci".into()];
+            self.execute_task(index, Some(install), runner);
+        }
+    }
+
     pub(super) fn materialize_nodes(
         &mut self,
         mut runner: impl FnMut(&PreparedInstall) -> InstallResult,
@@ -1530,8 +1572,12 @@ fn managed_files(manager: &str, directory: &Path) -> Vec<PathBuf> {
         "./gradlew" | "./gradlew.bat" => &GRADLE_WRAPPER_FILES,
         _ => &[],
     };
-    let files: Vec<_> = names.iter().map(|name| directory.join(name)).collect();
-
+    let mut files: Vec<_> = names.iter().map(|name| directory.join(name)).collect();
+    if manager == "go"
+        && let Some(root) = directory.ancestors().find(|d| d.join("go.work").is_file())
+    {
+        files.push(root.join("go.work.sum"));
+    }
     files
 }
 
