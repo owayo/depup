@@ -68,6 +68,11 @@ pub(super) fn plugin_marker(id: &str) -> String {
     format!("{id}:{id}.gradle.plugin")
 }
 
+pub(crate) fn plugin_id_from_marker(package: &str) -> Option<&str> {
+    let (id, artifact) = package.split_once(':')?;
+    (artifact.strip_suffix(".gradle.plugin") == Some(id)).then_some(id)
+}
+
 struct PluginVersion<'a> {
     id: &'a str,
     spec: VersionSpec,
@@ -187,12 +192,9 @@ pub(super) fn update_version(
     new_version: &str,
     parser: &dyn VersionParser,
 ) -> Result<Option<String>, ManifestError> {
-    let Some((id, artifact)) = package.split_once(':') else {
+    let Some(id) = plugin_id_from_marker(package) else {
         return Ok(None);
     };
-    if artifact.strip_suffix(".gradle.plugin") != Some(id) {
-        return Ok(None);
-    }
     let mut matches = plugin_versions(content, parser)
         .into_iter()
         .filter(|plugin| plugin.id == id);

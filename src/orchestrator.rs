@@ -647,9 +647,7 @@ impl Orchestrator {
         osv_baseline: Option<&str>,
     ) {
         let FetchedVersions { dep, versions, .. } = fetched;
-        let (Some(checker), Some(ecosystem)) =
-            (self.osv_checker.as_ref(), dep.language.osv_ecosystem())
-        else {
+        let Some((checker, ecosystem)) = self.osv_for_package(dep.language, &dep.name) else {
             return;
         };
         let UpdateResult::Update {
@@ -690,20 +688,20 @@ impl Orchestrator {
         // OSV チェック: judge で採用しようとした候補だけを問い合わせる。
         // 脆弱なら、その候補を除外して再 judge するループで安全な候補に
         // 自然にフォールバックする (1 依存あたり通常 1〜2 API call で済む)。
-        // Swift など osv_ecosystem() == None の言語はスキップ。
+        // OSV の照会先を特定できない依存にはチェック済みの印を付けない。
         let mut osv_warnings = Vec::new();
-        let result = match (self.osv_checker.as_ref(), dep.language.osv_ecosystem()) {
-            (Some(checker), Some(eco)) => {
+        let result = match self.osv_for_package(dep.language, &dep.name) {
+            Some((checker, ecosystem)) => {
                 let mut context = OsvJudgeContext {
                     checker,
-                    ecosystem: eco,
+                    ecosystem,
                     bar,
                     warnings: &mut osv_warnings,
                     baseline: osv_baseline.as_deref(),
                 };
                 judge_with_osv(self, adapter, judge, &dep, versions, &mut context).await
             }
-            _ => Ok(judge.judge_with_requires_python(&dep, &versions, requires_python.as_ref())),
+            None => Ok(judge.judge_with_requires_python(&dep, &versions, requires_python.as_ref())),
         };
         let result = match result {
             Ok(result) => result,

@@ -78,6 +78,37 @@ async fn run(
     .unwrap()
 }
 
+#[tokio::test]
+async fn gradle_plugin_markers_do_not_get_an_osv_check_mark() {
+    let mut orchestrator = Orchestrator::new(CliArgs::parse_from(["depup", "--osv"])).unwrap();
+    orchestrator.osv_checker = Some(OsvChecker::mock(&[("1.0.1", Ok(OsvCheck::Safe))]));
+    let judge = UpdateJudge::with_time(UpdateFilter::new().with_include_pinned(true), now());
+    for (name, checked) in [
+        ("org.example:org.example.gradle.plugin", false),
+        ("org.example:other.gradle.plugin", true),
+        ("gradle:wrapper", true),
+    ] {
+        let fetched = FetchedVersions {
+            dep: Dependency::production(
+                name,
+                VersionSpec::new(VersionSpecKind::Exact, "1.0.0", "1.0.0"),
+                Language::Java,
+            ),
+            versions: vec![version("1.0.0", 30), version("1.0.1", 20)],
+            requires_python: None,
+        };
+        let result = orchestrator
+            .judge_fetched(fetched, &OfflineRegistry, &judge, None, None)
+            .await;
+        assert!(result.osv_warnings.is_empty());
+        assert_eq!(result.name, name);
+        assert!(
+            matches!(result.outcome, UpdateResult::Update { osv_checked, .. } if osv_checked == checked),
+            "{name}"
+        );
+    }
+}
+
 fn blocked(result: &UpdateResult) -> &OsvBlocked {
     let UpdateResult::Skip {
         reason: SkipReason::KnownVulnerabilities(diagnostic),
