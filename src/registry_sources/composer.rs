@@ -49,7 +49,7 @@ impl ComposerSources {
     /// `manifest` (composer.json) の `repositories` を読む。
     pub(crate) fn from_manifest(manifest: &Path, content: &str) -> Self {
         let mut sources = Self::default();
-        let json: Value = match serde_json::from_str(content) {
+        let json: Value = match serde_json::from_str(crate::manifest::split_utf8_bom(content).1) {
             Ok(json) => json,
             Err(error) => {
                 sources
@@ -239,8 +239,9 @@ fn path_names(base: &Path, url: Option<&str>) -> Result<BTreeSet<String>, String
         let manifest = directory.join("composer.json");
         let content = std::fs::read_to_string(&manifest)
             .map_err(|error| format!("could not read {}: {error}", manifest.display()))?;
-        let definition: Value = serde_json::from_str(&content)
-            .map_err(|error| format!("could not parse {}: {error}", manifest.display()))?;
+        let definition: Value =
+            serde_json::from_str(crate::manifest::split_utf8_bom(&content).1)
+                .map_err(|error| format!("could not parse {}: {error}", manifest.display()))?;
         names.extend(
             supplied_names(&definition)
                 .ok_or_else(|| format!("{} has no name", manifest.display()))?,

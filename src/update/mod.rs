@@ -723,7 +723,7 @@ impl UpdateJudge {
             .into_iter()
             .filter(|info| !within.iter().any(|kept| std::ptr::eq(*kept, *info)))
             .collect();
-        within.sort_by(|a, b| compare_dependency_versions(dependency, &b.version, &a.version));
+        within.sort_by(|a, b| compare_candidates(dependency, b, a));
         beyond.sort_by(|a, b| compare_dependency_versions(dependency, &a.version, &b.version));
         ReleaseDateCandidates { within, beyond }
     }
@@ -1004,13 +1004,22 @@ fn apply_max_change_filter<'a>(
 /// `-jre` / `-android` は「安定版 qualifier」なのでプレリリース判定には掛からず、
 /// Gradle の version ordering では非数値どうしが辞書順で比較されるため
 /// 同一数値版なら必ず `jre > android` になる。
-fn java_flavor_marker(version: &str) -> Option<&'static str> {
-    const FLAVOR_MARKERS: [&str; 2] = ["jre", "android"];
-    let tail = version.rsplit(['-', '.']).next()?;
-    FLAVOR_MARKERS
-        .iter()
-        .find(|marker| tail.eq_ignore_ascii_case(marker))
-        .copied()
+fn java_flavor_marker(version: &str) -> Option<&str> {
+    static FLAVOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)[.-](android|jre[0-9]*|jdk[0-9]+|groovy-[0-9.]+|(?:[0-9.x]+-)?compat)$",
+        )
+        .unwrap()
+    });
+    FLAVOR.captures(version)?.get(1).map(|part| part.as_str())
+}
+
+/// 年月日で始まる古いビルド番号を、通常のメジャー番号と比較しない。
+fn maven_date_build(version: &str) -> bool {
+    let head = version.split(['.', '-']).next().unwrap_or_default();
+    head.len() == 8
+        && head.bytes().all(|b| b.is_ascii_digit())
+        && chrono::NaiveDate::parse_from_str(head, "%Y%m%d").is_ok()
 }
 
 /// 現在版が flavor 付きなら、同じ flavor の候補だけを残す。
@@ -1032,12 +1041,23 @@ fn apply_java_flavor_filter<'a>(
     if dependency.language != Language::Java {
         return candidates;
     }
-    let Some(flavor) = java_flavor_marker(dependency.version()) else {
-        return candidates;
-    };
+    let current = dependency.version();
+    let flavor = java_flavor_marker(current);
+    let date_build = maven_date_build(current);
     candidates
         .into_iter()
-        .filter(|v| java_flavor_marker(&v.version) == Some(flavor))
+        .filter(|v| {
+            if v.version.starts_with(['.', '-', '_'])
+                || (!date_build && maven_date_build(&v.version))
+            {
+                return false;
+            }
+            match (flavor, java_flavor_marker(&v.version)) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            }
+        })
         .collect()
 }
 
@@ -1181,6 +1201,25 @@ pub(crate) fn current_version_info<'a>(
     aliases.next().is_none().then_some(first)
 }
 
+fn compare_candidates(
+    dependency: &Dependency,
+    a: &VersionInfo,
+    b: &VersionInfo,
+) -> std::cmp::Ordering {
+    let compare = |x: &str, y: &str| compare_dependency_versions(dependency, x, y);
+    let stable_upgrade = |v: &VersionInfo| {
+        compare(&v.version, dependency.version()).is_gt()
+            && !is_language_prerelease(dependency.language, &v.version)
+    };
+    if is_language_prerelease(dependency.language, dependency.version()) {
+        stable_upgrade(a)
+            .cmp(&stable_upgrade(b))
+            .then_with(|| compare(&a.version, &b.version))
+    } else {
+        compare(&a.version, &b.version)
+    }
+}
+
 /// 最新候補を選び、ダウングレード防止・更新先制約フォーマット可否を判定して結果を返す。
 fn select_latest_candidate(
     dependency: &Dependency,
@@ -1189,10 +1228,10 @@ fn select_latest_candidate(
     max_change: Option<crate::domain::ChangeLevel>,
     current_released_at: Option<DateTime<Utc>>,
 ) -> UpdateResult {
-    // 言語ごとの比較規則で最新の更新候補を選ぶ
+    // 現在版より新しい安定版を優先し、なければ次のプレリリースも候補に残す。
     let latest = allowed
         .iter()
-        .max_by(|a, b| compare_dependency_versions(dependency, &a.version, &b.version))
+        .max_by(|a, b| compare_candidates(dependency, a, b))
         .unwrap();
 
     // 現在版が最新以上ならダウングレードを防いでスキップする
@@ -1340,6 +1379,27 @@ mod tests {
     fn make_version_info(version: &str, days_ago: i64) -> VersionInfo {
         let released_at = Utc::now() - chrono::Duration::days(days_ago);
         VersionInfo::new(version, released_at)
+    }
+
+    #[test]
+    fn updates_stay_with_the_release_line_and_build_target() {
+        let judge = UpdateJudge::new(UpdateFilter::new().with_include_pinned(true));
+        for (language, current, wrong, expected) in [
+            (Language::Java, "3.2.2", "20040902.021138", "3.2.3"),
+            (Language::Java, "5.2.5", ".8.2", "5.3.0"),
+            (Language::Java, "12.4.2.jre8", "13.6.3.jre11", "13.6.3.jre8"),
+            (Language::Java, "1.18.16-jdk5", "1.18.18", "1.18.17-jdk5"),
+            (Language::Java, "0.8.0", "0.9.1-0.6.x-compat", "0.9.1"),
+            (Language::Node, "1.0.0-rc.1", "2.0.0-alpha.1", "1.0.0"),
+        ] {
+            let dep = make_dependency("example", current, language, true);
+            let versions = [wrong, expected].map(|v| make_version_info(v, 30));
+            let result = judge.judge(&dep, &versions);
+            assert!(
+                matches!(&result, UpdateResult::Update { new_version, .. } if new_version == expected),
+                "{current} {result:?}"
+            );
+        }
     }
 
     fn fixed_time() -> DateTime<Utc> {
@@ -3385,7 +3445,11 @@ mod tests {
             make_version_info("3.0.0-rc.1", 30),
             make_version_info("3.0.0-rc.2", 20),
         ];
-        match judge.judge(&dep, &versions) {
+        // 安定版があればそれを選び、安定版が無い場合に上限直前の RC を選ぶ。
+        assert!(
+            matches!(judge.judge(&dep, &versions), UpdateResult::Update { new_version, .. } if new_version == "2.1.0")
+        );
+        match judge.judge(&dep, &versions[2..]) {
             UpdateResult::Update { new_version, .. } => assert_eq!(new_version, "3.0.0-rc.1"),
             other => panic!("{other:?}"),
         }
