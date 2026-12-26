@@ -853,9 +853,43 @@ fn parse_npm_snapshot(value: &Value) -> Result<LockSnapshot, String> {
         if package.get("link").and_then(Value::as_bool) == Some(true) {
             continue;
         }
+        if npm_bundle_has_audited_parent(path, package, packages) {
+            continue;
+        }
         collect_package(&mut snapshot, alias, package);
     }
     Ok(snapshot)
+}
+
+/// npm は同梱した依存の resolved を省く。入れ子の同梱も、監査対象の
+/// tarball にたどり着く場合だけその公開日で検証する。
+fn npm_bundle_has_audited_parent<'a>(
+    mut path: &str,
+    mut package: &'a Value,
+    packages: &'a serde_json::Map<String, Value>,
+) -> bool {
+    while package.get("inBundle").and_then(Value::as_bool) == Some(true)
+        && package.get("resolved").is_none()
+    {
+        let Some((parent, _)) = path.rsplit_once("/node_modules/") else {
+            break;
+        };
+        let Some(record) = packages.get(parent) else {
+            break;
+        };
+        if record.get("link").and_then(Value::as_bool) == Some(true) {
+            break;
+        }
+        if let (Some(source), Some(version)) =
+            (record["resolved"].as_str(), record["version"].as_str())
+        {
+            return (parent.starts_with("node_modules/") || parent.contains("/node_modules/"))
+                && public_tarball_package(source, version).is_some();
+        }
+        path = parent;
+        package = record;
+    }
+    false
 }
 
 fn collect_package(snapshot: &mut LockSnapshot, alias: &str, package: &Value) {
