@@ -131,7 +131,11 @@ depup --submodules --submodule-tags --only third_party/example --dry-run --diff
 depup --submodules --submodule-tags --only third_party/example
 ```
 
-depup compares three dot-separated numbers, so `3.10.0` wins over `3.9.99`. An optional `v` or `V` prefix is allowed. Dates such as `2018-02-26` and `2026.12.12` (a four-digit year followed by a valid month and day), prereleases and other suffixes are excluded. Both lightweight and annotated tags resolve to the commit they point to. This mode ignores the branch setting and skips the submodule if no remote tag matches.
+depup compares three dot-separated numbers, so `3.10.0` wins over `3.9.99`. An optional `v` or `V` prefix is allowed. Hyphenated dates such as `2018-02-26`, prereleases and other suffixes are excluded.
+
+For each submodule, depup checks the numbered tags that start with a four-digit year after removing the optional prefix. If all of them are valid dates, depup ignores them. If any is not a date, depup treats the whole series as versions. For example, when both `2024.3.0` and `2024.3.12` exist, depup prefers `2024.3.12`.
+
+Both lightweight and annotated tags resolve to the commit they point to. This mode ignores the branch setting and skips the submodule if no remote tag matches.
 
 The waiting period applies to both modes, including dry runs. The default is one week. The global `age` setting, `--age`, `--no-age` and project minimum release age follow the same precedence as for dependencies. depup checks the resolved remote URL and commit, and the tag in tag mode, using the same dates and [age exemptions as Cargo Git dependencies](configuration.md#cargo-git-dependencies). It skips the submodule if it cannot verify the age or if the branch tip is too recent. For tags, depup tries the next lower version when a tag is too recent and checks up to 20 candidates.
 
