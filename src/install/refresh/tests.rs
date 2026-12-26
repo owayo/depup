@@ -303,7 +303,11 @@ impl Verification for FakeVerification {
             std::fs::write(&path, &after).unwrap();
             return (
                 LockAgeAuditResult::default(),
-                Some(AuditReceipt { before, after }),
+                Some(AuditReceipt {
+                    before,
+                    after,
+                    rollback_timed_out: false,
+                }),
             );
         }
         (

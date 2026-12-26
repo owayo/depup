@@ -54,10 +54,15 @@ pub(crate) fn read_audit_lock(path: &Path) -> Result<(String, RegistryLockEntrie
 /// 反復することで連鎖を解消するが、無限ループを避けるため上限を設ける。
 const MAX_ENFORCE_LOCK_AGE_PASSES: usize = 5;
 
-/// lock ごとの差し戻しと最終全件検証に、それぞれ与える時間の上限。
+/// lock ごとの差し戻しの初期予算と、それとは独立した最終全件検証の上限。
 /// 候補取得 API の待機が全件検証やまとめ解きの枠を食い潰さないよう分ける。
 /// 全件検証は sparse index の公開日を並列取得し、未完了なら成功にしない。
 pub const LOCK_AGE_AUDIT_BUDGET: Duration = Duration::from_secs(180);
+
+/// 高負荷でも差し戻しの件数を確保する。完了した単独コマンドの所要時間だけ
+/// 期限を延ばす。遅い 1 件や解決の繰り返しで無制限に待たない (#279)。
+const MAX_ROLLBACK_BUDGET: Duration = Duration::from_secs(600);
+const MAX_EXTENSION_PER_UPDATE: Duration = Duration::from_secs(30);
 
 /// age 監査の差し戻しで起動する `cargo update -p --precise` 1 回あたりの上限。
 ///
@@ -115,6 +120,8 @@ pub enum RemainingAge {
 pub(crate) struct AuditReceipt {
     pub(crate) before: Vec<u8>,
     pub(crate) after: Vec<u8>,
+    /// 通常の install で独立した更新を再試行するための印。エラーの文言では判定しない。
+    pub(crate) rollback_timed_out: bool,
 }
 
 impl LockAgeAuditResult {
@@ -253,7 +260,7 @@ pub(crate) struct LockAgeAudit<'a> {
     pub(crate) adapter: &'a (dyn RegistryAdapter + Send + Sync),
     /// cargo の起動設定
     pub(crate) cargo: &'a CargoCommand,
-    /// 監査全体の時間予算
+    /// 差し戻しの初期予算と最終検証それぞれの時間枠
     pub(crate) budget: Duration,
 }
 
@@ -570,6 +577,7 @@ struct AuditState {
     problems: Vec<String>,
     started: Instant,
     deadline: Instant,
+    rollback_timed_out: bool,
     installed_lock: String,
     admitted: HashSet<(String, String)>,
     /// 通常候補には混ぜない。取得失敗も空で覚え、lock ごとに繰り返し照会しない。
@@ -600,6 +608,7 @@ impl AuditState {
             problems: Vec::new(),
             started,
             deadline: started + budget,
+            rollback_timed_out: false,
             installed_lock: String::new(),
             admitted: HashSet::new(),
             yanked_before: HashMap::new(),
@@ -609,6 +618,18 @@ impl AuditState {
             #[cfg(test)]
             frozen_clock: false,
         }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(self.started)
+            .saturating_sub(self.elapsed())
+    }
+
+    fn credit_update_time(&mut self, elapsed: Duration) {
+        let available =
+            (self.started + MAX_ROLLBACK_BUDGET).saturating_duration_since(self.deadline);
+        self.deadline += elapsed.min(MAX_EXTENSION_PER_UPDATE).min(available);
     }
 
     fn elapsed(&self) -> Duration {
@@ -679,6 +700,15 @@ impl<'a> LockAgeAuditor<'a> {
         self
     }
 
+    /// 最初の走査で差し戻しの時間を使い切る。最終検証の時計には影響しない。
+    #[cfg(test)]
+    pub(crate) fn with_exhausted_budget(mut self) -> Self {
+        self.elapsed_offset = Some(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            self.input.budget.as_millis() as u64,
+        )));
+        self.with_frozen_clock()
+    }
+
     /// 検査・差し戻しを反復し、最終 lock の状態から結果を確定する。
     #[cfg(test)]
     pub(crate) async fn run(&self, bar: Option<&ProgressBar>) -> LockAgeAuditResult {
@@ -713,14 +743,16 @@ impl<'a> LockAgeAuditor<'a> {
                 };
             }
         }
-        let snapshot =
-            match snapshot::AuditSnapshot::capture(self.input, &state.installed_lock).await {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    state.problems.push(error);
-                    return self.finalize(state, bar, receipt).await;
-                }
-            };
+        let snapshot = match snapshot::AuditSnapshot::capture(self.input, &state.installed_lock)
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                state.rollback_timed_out = matches!(error, super::scratch::CargoError::TimedOut(_));
+                state.problems.push(error.to_string());
+                return self.finalize(state, bar, receipt).await;
+            }
+        };
         // 最後の一巡は差し戻さず、直前の解決で入った版を検証する。
         for pass_index in 0..=MAX_ENFORCE_LOCK_AGE_PASSES {
             let verify_only = pass_index == MAX_ENFORCE_LOCK_AGE_PASSES;
@@ -753,6 +785,7 @@ impl<'a> LockAgeAuditor<'a> {
             if let Some(bar) = bar {
                 bar.set_position(outcome.completed as u64);
             }
+            state.rollback_timed_out |= outcome.budget_exhausted;
             if outcome.budget_exhausted || verify_only || !outcome.any_downgraded {
                 break;
             }
@@ -771,6 +804,8 @@ impl<'a> LockAgeAuditor<'a> {
             self.recover_partial(&mut state, bar).await;
         }
         if !state.problems.is_empty() {
+            // 復元中のエラーや外部変更が重なったときは install を分割しない。
+            state.rollback_timed_out = false;
             snapshot.restore(&mut state);
         }
         self.finalize(state, bar, receipt).await
@@ -791,7 +826,6 @@ impl<'a> LockAgeAuditor<'a> {
             baseline,
             preferred,
             adapter,
-            budget,
             ..
         } = *self.input;
         let lock_path = project_dir.join("Cargo.lock");
@@ -833,8 +867,8 @@ impl<'a> LockAgeAuditor<'a> {
 
         'audit: for (index, (name, version)) in targets.iter().enumerate() {
             let versions = std::slice::from_ref(version);
-            let elapsed = state.elapsed();
-            if elapsed >= budget {
+            let remaining = state.remaining();
+            if remaining.is_zero() {
                 // 予算切れ: 監査済みの調整は活かしつつ打ち切る。確かめられなかった件数は
                 // 最後に最終の lock から数える
                 outcome.budget_exhausted = true;
@@ -847,8 +881,7 @@ impl<'a> LockAgeAuditor<'a> {
                 b.set_message(format!("Auditing {}", name));
             }
             // 公開日の取得も残り予算で打ち切る (HTTP クライアント側の上限は予算より長い)
-            let fetched =
-                tokio::time::timeout(budget - elapsed, self.versions.fetch(adapter, name)).await;
+            let fetched = tokio::time::timeout(remaining, self.versions.fetch(adapter, name)).await;
             let Ok(fetched) = fetched else {
                 outcome.budget_exhausted = true;
                 break;
@@ -878,7 +911,7 @@ impl<'a> LockAgeAuditor<'a> {
                 })
             }) {
                 // check と install の間に公開された版を、古いキャッシュだけで未確認にしない。
-                let remaining = budget.saturating_sub(state.elapsed());
+                let remaining = state.remaining();
                 match tokio::time::timeout(
                     remaining,
                     self.versions.refresh(adapter, name, versions),
@@ -931,7 +964,7 @@ impl<'a> LockAgeAuditor<'a> {
                     })
                 {
                     if !state.yanked_before.contains_key(name) {
-                        let remaining = budget.saturating_sub(state.elapsed());
+                        let remaining = state.remaining();
                         let fetched =
                             tokio::time::timeout(remaining, adapter.fetch_yanked_versions(name))
                                 .await;
@@ -1011,10 +1044,7 @@ impl<'a> LockAgeAuditor<'a> {
         bar: Option<&ProgressBar>,
     ) -> Result<(), String> {
         let LockAgeAudit {
-            project_dir,
-            cargo,
-            budget,
-            ..
+            project_dir, cargo, ..
         } = *self.input;
         let lock_path = project_dir.join("Cargo.lock");
         let RollbackCandidate {
@@ -1059,7 +1089,7 @@ impl<'a> LockAgeAuditor<'a> {
         // 試すより、条件が変わった後に十分な時間を与えて再試行する。
         // まとめ解きを待っている crate があるときは、その分の時間も残す
         // (1 件ずつの試行だけで予算を使い切らない)
-        let remaining = budget.saturating_sub(state.elapsed());
+        let remaining = state.remaining();
         let reserve = if outcome.prioritize_singles || outcome.together.is_empty() {
             Duration::ZERO
         } else {
@@ -1084,6 +1114,7 @@ impl<'a> LockAgeAuditor<'a> {
         }
         // 差し戻しの `cargo update` にも残り予算を渡す。ここでクランプしないと
         // 予算切れ直前に始まった 1 件が上限を大きく踏み越える
+        let started = state.elapsed();
         let status = run_cargo_update_precise(
             cargo,
             project_dir,
@@ -1093,6 +1124,9 @@ impl<'a> LockAgeAuditor<'a> {
             remaining.min(CARGO_UPDATE_TIMEOUT),
         )
         .await;
+        if !matches!(status, LockAgeStatus::NotAttempted(_)) {
+            state.credit_update_time(state.elapsed().saturating_sub(started));
+        }
         // cargo が成功を返しても lock が変わったとは限らない (directory source
         // への置き換えでは `--precise` が何もせずに exit 0 で終わる)。lock を
         // 読み直し、実際に今の版から外れたことを確かめてから差し戻しとして数える
@@ -1148,6 +1182,7 @@ impl<'a> LockAgeAuditor<'a> {
                 );
             }
             LockAgeStatus::NotAttempted(message) => {
+                state.rollback_timed_out = true;
                 // タイムアウトだけでは解決の衝突と断定できないが、後の走査で同じ lock と
                 // 対象を再試行してはならない。
                 state.alone_failures.insert(
@@ -1221,17 +1256,14 @@ impl<'a> LockAgeAuditor<'a> {
         bar: Option<&ProgressBar>,
     ) -> Result<(), String> {
         let LockAgeAudit {
-            project_dir,
-            cargo,
-            budget,
-            ..
+            project_dir, cargo, ..
         } = *self.input;
         let lock_path = project_dir.join("Cargo.lock");
         // 同じパスの 1 件ずつの差し戻しで lock は変わっているので、直前の状態で判定する
         let (content, _) = read_audit_lock(&lock_path)?;
         state.changes.observe(&content);
         let fingerprint = together_fingerprint(&content, &outcome.together);
-        let remaining = budget.saturating_sub(state.elapsed());
+        let remaining = state.remaining();
         if remaining < MIN_TOGETHER_SLICE {
             for candidate in &outcome.together {
                 state.log.record_if_absent(
@@ -1323,6 +1355,7 @@ impl<'a> LockAgeAuditor<'a> {
                     // 時間切れは cargo の失敗ではない。1 件ずつで衝突した理由があれば
                     // それを残し、無ければ試さなかったことを記録する
                     TogetherOutcome::NotAttempted(reason) => {
+                        state.rollback_timed_out = true;
                         let status = match state
                             .alone_failures
                             .get(&key)
@@ -1386,6 +1419,7 @@ impl<'a> LockAgeAuditor<'a> {
             mut problems,
             changes,
             installed_lock,
+            rollback_timed_out,
             yanked_before,
             ..
         } = state;
@@ -1549,6 +1583,7 @@ impl<'a> LockAgeAuditor<'a> {
             *receipt = Some(AuditReceipt {
                 before: installed_lock.into_bytes(),
                 after: content.into_bytes(),
+                rollback_timed_out,
             });
         }
         LockAgeAuditResult {

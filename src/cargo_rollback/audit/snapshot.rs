@@ -1,6 +1,6 @@
 //! age の選択的復元を安全に完了できない場合の最終的な復元手段。
 use super::*;
-use crate::cargo_rollback::scratch::workspace_manifest_paths;
+use crate::cargo_rollback::scratch::{CargoError, workspace_manifest_paths};
 use crate::file_snapshot::{FileGuard, FileState, save_recovery_copy, write_checked};
 use inventory::{Inventory, manifest_inventory};
 
@@ -15,24 +15,29 @@ pub(super) struct AuditSnapshot {
 }
 
 impl AuditSnapshot {
-    pub(super) async fn capture(input: &LockAgeAudit<'_>, content: &str) -> Result<Self, String> {
-        let lock = FileGuard::capture(&input.project_dir.join("Cargo.lock"))
-            .map_err(|error| error.to_string())?;
-        let inventory = manifest_inventory(lock.alias.parent().expect("audit lock has a parent"))?;
-        let start = lock.read().map_err(|error| error.to_string())?;
+    pub(super) async fn capture(
+        input: &LockAgeAudit<'_>,
+        content: &str,
+    ) -> Result<Self, CargoError> {
+        let failed = |error: std::io::Error| CargoError::Failed(error.to_string());
+        let lock = FileGuard::capture(&input.project_dir.join("Cargo.lock")).map_err(failed)?;
+        let inventory = manifest_inventory(lock.alias.parent().expect("audit lock has a parent"))
+            .map_err(CargoError::Failed)?;
+        let start = lock.read().map_err(failed)?;
         if start.bytes.as_deref() != Some(content.as_bytes()) {
-            return Err("Cargo.lock changed while taking the age audit snapshot".into());
+            return Err(CargoError::Failed(
+                "Cargo.lock changed while taking the age audit snapshot".into(),
+            ));
         }
         let manifests = async {
-            let root = FileGuard::capture(&input.project_dir.join("Cargo.toml"))
-                .map_err(|error| error.to_string())?;
-            let before = root.read().map_err(|error| error.to_string())?;
+            let root = FileGuard::capture(&input.project_dir.join("Cargo.toml")).map_err(failed)?;
+            let before = root.read().map_err(failed)?;
             // 読み取り専用の監査では、マニフェストのない lock も確認できる。
             let paths = if before.bytes.is_some() {
                 workspace_manifest_paths(
                     input.project_dir,
                     input.cargo,
-                    input.budget.min(Duration::from_secs(10)),
+                    input.budget.min(CARGO_UPDATE_TIMEOUT),
                 )
                 .await?
             } else {
@@ -40,11 +45,11 @@ impl AuditSnapshot {
             };
             let mut files = vec![(root, before)];
             for path in paths {
-                let guard = FileGuard::capture(&path).map_err(|error| error.to_string())?;
-                let state = guard.read().map_err(|error| error.to_string())?;
+                let guard = FileGuard::capture(&path).map_err(failed)?;
+                let state = guard.read().map_err(failed)?;
                 files.push((guard, state));
             }
-            Ok::<_, String>(files)
+            Ok::<_, CargoError>(files)
         }
         .await?;
         Ok(Self {

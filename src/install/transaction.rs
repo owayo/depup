@@ -1919,6 +1919,7 @@ fn print_backup(
     }
 }
 
+mod cargo;
 mod line_endings;
 mod managers;
 pub(crate) use managers::inherited_config;

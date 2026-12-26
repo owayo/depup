@@ -127,8 +127,15 @@ fn cargo_scope(
         }
         Err(error) => return Err(format!("Cannot read pre-install Cargo.lock: {error}")),
     };
+    cargo_scope_from_lock(&content, manifests)
+}
+
+pub(super) fn cargo_scope_from_lock(
+    content: &str,
+    manifests: &[&ManifestUpdateResult],
+) -> Result<InstallScope, String> {
     let lock: toml::Value =
-        toml::from_str(&content).map_err(|_| "Cannot parse pre-install Cargo.lock".to_string())?;
+        toml::from_str(content).map_err(|_| "Cannot parse pre-install Cargo.lock".to_string())?;
     let entries = lock
         .get("package")
         .and_then(toml::Value::as_array)
@@ -139,7 +146,7 @@ fn cargo_scope(
     }) {
         return Err("Pre-install Cargo.lock contains an invalid package".into());
     }
-    let packages = parse_lock_packages(&content);
+    let packages = parse_lock_packages(content);
     let mut selectors = BTreeSet::new();
     for manifest in manifests {
         for update in manifest.updates() {

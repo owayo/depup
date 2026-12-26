@@ -231,7 +231,8 @@ impl ScratchWorkspace {
             &canonical_root.join(MANIFEST_FILE),
             timeout,
         )
-        .await?;
+        .await
+        .map_err(|error| error.to_string())?;
         let plan = CopyPlan::new(&canonical_root, &metadata)?;
 
         let dir =
@@ -387,7 +388,7 @@ async fn read_metadata(
     cwd: &Path,
     manifest: &Path,
     timeout: Duration,
-) -> Result<Metadata, String> {
+) -> Result<Metadata, CargoError> {
     let args = [
         OsStr::new("metadata"),
         OsStr::new("--no-deps"),
@@ -396,12 +397,12 @@ async fn read_metadata(
         OsStr::new("--manifest-path"),
         manifest.as_os_str(),
     ];
-    let stdout = cargo
-        .run(cwd, &args, timeout)
-        .await
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&stdout)
-        .map_err(|e| format!("failed to parse the output of `cargo metadata`: {e}"))
+    let stdout = cargo.run(cwd, &args, timeout).await?;
+    serde_json::from_str(&stdout).map_err(|e| {
+        CargoError::Failed(format!(
+            "failed to parse the output of `cargo metadata`: {e}"
+        ))
+    })
 }
 
 /// workspace の member (cargo metadata の packages の並び順)
@@ -422,10 +423,11 @@ pub(super) async fn workspace_manifest_paths(
     root: &Path,
     cargo: &CargoCommand,
     timeout: Duration,
-) -> Result<Vec<PathBuf>, String> {
-    let root = canonical_path(root).map_err(|error| error.to_string())?;
+) -> Result<Vec<PathBuf>, CargoError> {
+    let root = canonical_path(root).map_err(|error| CargoError::Failed(error.to_string()))?;
     let metadata = read_metadata(cargo, &root, &root.join(MANIFEST_FILE), timeout).await?;
-    Ok(CopyPlan::new(&root, &metadata)?
+    Ok(CopyPlan::new(&root, &metadata)
+        .map_err(CargoError::Failed)?
         .manifests
         .into_iter()
         .map(|manifest| manifest.original)

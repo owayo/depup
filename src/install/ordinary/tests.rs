@@ -16,6 +16,7 @@ use std::time::Duration;
 
 mod excluded_git;
 mod git_age;
+mod timeout;
 
 fn old() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
@@ -37,6 +38,7 @@ struct Fixed {
     node_audit: Mutex<Option<NodeLockAuditResult>>,
     /// ほかのプロセスが書き換える状況として、監査の直後に Cargo.lock を編集する。
     edit_after_audit: bool,
+    expire_rollback: bool,
     /// Node の確認に渡された pnpm の実行ファイル (確認の名前と組で記録する)
     programs: Mutex<Vec<(&'static str, PathBuf)>>,
 }
@@ -49,6 +51,7 @@ impl Fixed {
             node_baseline: baseline,
             node_audit: Mutex::new(Some(audit)),
             edit_after_audit: false,
+            expire_rollback: false,
             programs: Mutex::default(),
         }
     }
@@ -77,9 +80,11 @@ impl Checks for Fixed {
         };
         let versions = crate::registry::versions::VersionFetcher::new(4, 1);
         let mut receipt = None;
-        let result = LockAgeAuditor::new(&input, &versions, false)
-            .run_tracked(None, &mut receipt)
-            .await;
+        let mut auditor = LockAgeAuditor::new(&input, &versions, false);
+        if self.expire_rollback {
+            auditor = auditor.with_exhausted_budget();
+        }
+        let result = auditor.run_tracked(None, &mut receipt).await;
         if self.edit_after_audit {
             let path = lock.directory.join("Cargo.lock");
             let content = std::fs::read_to_string(&path).unwrap();
@@ -350,6 +355,7 @@ fn rust_run_with(requirement: &str, locked_leaf: &str, repointing: bool) -> Rust
             node_baseline: NodeBaseline::Known(BTreeSet::new()),
             node_audit: Mutex::new(None),
             edit_after_audit: false,
+            expire_rollback: false,
             programs: Mutex::default(),
         },
     }
