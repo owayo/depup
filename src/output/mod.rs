@@ -13,9 +13,24 @@ pub use diff::DiffFormatter;
 pub use json::JsonFormatter;
 pub use text::TextFormatter;
 
-use crate::domain::{ManifestUpdateResult, UpdateSummary};
+use crate::domain::{Dependency, Language, ManifestUpdateResult, UpdateSummary};
 use crate::orchestrator::OrchestratorResult;
 use std::io::Write;
+
+/// mise の比較で取り除いたタグの v と OTP ビルドを更新前後・スキップともに表示する。
+fn registry_version(dependency: &Dependency, updated: Option<&str>) -> String {
+    let spec = &dependency.version_spec;
+    if dependency.language == Language::Mise {
+        let prefix = match spec.prefix.as_deref() {
+            Some("v" | "prefix:v") => "v",
+            _ => "",
+        };
+        let version = updated.unwrap_or(&spec.version);
+        let suffix = spec.suffix.as_deref().unwrap_or_default();
+        return format!("{prefix}{version}{suffix}");
+    }
+    updated.map_or_else(|| spec.display_version(), str::to_owned)
+}
 
 /// 診断の単語や advisory ID を切らずに折り返す。
 pub(crate) fn write_wrapped(

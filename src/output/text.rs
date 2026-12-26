@@ -461,9 +461,7 @@ impl TextFormatter {
                         )?;
                     } else {
                         // バージョンなしの依存には "-" を表示。
-                        // 更新先はレジストリが返す生の値なので、現在版も同じ書式
-                        // (Go なら `v` 付き) に揃える
-                        let current_version = dependency.version_spec.display_version();
+                        let current_version = super::registry_version(dependency, None);
                         let old_version = if current_version.is_empty() {
                             "-"
                         } else {
@@ -472,7 +470,7 @@ impl TextFormatter {
                         self.format_update_line(
                             &dependency.name,
                             old_version,
-                            new_version,
+                            &super::registry_version(dependency, Some(new_version)),
                             is_dev,
                             *released_at,
                             dependency.variable_name.as_deref(),
@@ -1014,7 +1012,7 @@ impl TextFormatter {
                 groups.entry(key).or_default().push(SkipPackageInfo {
                     name: dependency.name.clone(),
                     // 更新行の表示と書式を揃える (Go なら `v` 付き)
-                    version: dependency.version_spec.display_version(),
+                    version: super::registry_version(dependency, None),
                     released_at: *released_at,
                 });
             }

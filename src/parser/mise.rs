@@ -8,6 +8,8 @@
 //! | `26.7.0` | 完全一致 | `Exact` として最新版へ更新 |
 //! | `26` / `26.7` | 前方一致の最新 | `Prefix` としてセグメント数を保って更新 |
 //! | `prefix:26` | 明示的な前方一致 | `Prefix`。`prefix:` を保持して更新 |
+//! | `v0.10.0` | タグ形式 | 元の `v` を保持して更新 |
+//! | `1.20.5-otp-28` | OTP 別ビルド | 同じ OTP 向けの版だけで更新 |
 //! | `temurin-21.0.5` | ベンダー付きバージョン | ベンダーを接頭辞として保持し数値部を更新 |
 //! | `latest` / `lts` | 常に最新 / LTS | 意味が変わらないので更新対象外 |
 //! | `ref:master` | VCS ref からビルド | バージョンではないので更新対象外 |
@@ -43,7 +45,20 @@ const EXACT_SEGMENT_COUNT: usize = 3;
 /// mise のバージョン指定パーサ
 pub struct MiseVersionParser;
 
-/// ベンダー接頭辞とバージョン数値部を分割する。
+/// ベンダー接頭辞や版の先頭の `v` を分け、末尾の OTP ビルド指定だけを接尾辞にする。
+/// `1.20.0-rc.1-otp-28` の `-rc.1` は比較とプレリリース判定に残す。
+pub(crate) fn split_mise_flavor(value: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (prefix, version) = split_mise_prefix(value)?;
+    if let Some((core, otp)) = version.rsplit_once("-otp-")
+        && !otp.is_empty()
+        && otp.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some((prefix, core, Some(&version[core.len()..])));
+    }
+    Some((prefix, version, None))
+}
+
+/// 数値から始まる版は接頭辞なし。`v` 直後が数字なら `v` だけを接頭辞にする。
 ///
 /// `-` の直後が ASCII 数字になる最初の位置で切る。最後の `-` で切ると
 /// `temurin-21.0.5-b1` が `temurin-21.0.5-` / `b1` に割れてしまうため、
@@ -54,9 +69,11 @@ pub struct MiseVersionParser;
 /// - `truffleruby+graalvm-24.1.1` → `("truffleruby+graalvm-", "24.1.1")`
 /// - `26.7.0` → `("", "26.7.0")` (接頭辞なし)
 /// - `jruby-dev` → `None` (数値部が無く、更新できない)
-pub(crate) fn split_mise_flavor(value: &str) -> Option<(&str, &str)> {
-    if value.is_empty() {
-        return None;
+fn split_mise_prefix(value: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = value.strip_prefix('v')
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Some(("v", rest));
     }
     if value.starts_with(|c: char| c.is_ascii_digit()) {
         return Some(("", value));
@@ -160,13 +177,13 @@ impl VersionParser for MiseVersionParser {
             return None;
         }
 
-        let (flavor, version) = split_mise_flavor(body)?;
+        let (flavor, version, suffix) = split_mise_flavor(body)?;
         let numeric_segments = numeric_segment_count(version)?;
 
         let kind = if !selector.is_empty() {
             // 明示的な `prefix:` は常に前方一致
             VersionSpecKind::Prefix
-        } else if is_exact_version(version, numeric_segments) {
+        } else if suffix.is_some() || is_exact_version(version, numeric_segments) {
             VersionSpecKind::Exact
         } else {
             VersionSpecKind::Prefix
@@ -176,6 +193,9 @@ impl VersionParser for MiseVersionParser {
         let mut spec = VersionSpec::new(kind, raw, version);
         if !prefix.is_empty() {
             spec = spec.with_prefix(prefix);
+        }
+        if let Some(suffix) = suffix {
+            spec = spec.with_suffix(suffix);
         }
         Some(spec)
     }
@@ -310,22 +330,31 @@ mod tests {
 
     #[test]
     fn test_split_mise_flavor() {
-        assert_eq!(split_mise_flavor("26.7.0"), Some(("", "26.7.0")));
+        let spec = parse("v1.20.0-rc.1-otp-28").unwrap();
+        assert_eq!(spec.version, "1.20.0-rc.1");
+        assert_eq!(spec.format_updated("1.20.0"), "v1.20.0-otp-28");
+        assert_eq!(parse("1.20.0-otp-28-dev").unwrap().suffix, None);
+        assert_eq!(parse("1.20.0-otp-").unwrap().suffix, None);
+    }
+
+    #[test]
+    fn test_split_mise_prefix() {
+        assert_eq!(split_mise_prefix("26.7.0"), Some(("", "26.7.0")));
         assert_eq!(
-            split_mise_flavor("temurin-21.0.5"),
+            split_mise_prefix("temurin-21.0.5"),
             Some(("temurin-", "21.0.5"))
         );
         assert_eq!(
-            split_mise_flavor("graalvm-community-17.0.7"),
+            split_mise_prefix("graalvm-community-17.0.7"),
             Some(("graalvm-community-", "17.0.7"))
         );
         // 数値部の後ろにハイフンが続いても最初の数値開始位置で切る
         assert_eq!(
-            split_mise_flavor("temurin-21.0.5-b1"),
+            split_mise_prefix("temurin-21.0.5-b1"),
             Some(("temurin-", "21.0.5-b1"))
         );
-        assert_eq!(split_mise_flavor("jruby-dev"), None);
-        assert_eq!(split_mise_flavor(""), None);
+        assert_eq!(split_mise_prefix("jruby-dev"), None);
+        assert_eq!(split_mise_prefix(""), None);
     }
 
     #[test]

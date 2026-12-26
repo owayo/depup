@@ -289,10 +289,8 @@ impl JsonFormatter {
                 cargo_requirement: cargo_requirement.clone(),
                 name: dependency.name.clone(),
                 kind: "registry",
-                // `to` はレジストリが返す生の値なので、`from` も同じ書式
-                // (Go なら `v` 付き) に揃える
-                from: dependency.version_spec.display_version(),
-                to: new_version.clone(),
+                from: super::registry_version(dependency, None),
+                to: super::registry_version(dependency, Some(new_version)),
                 dev: dependency.is_dev,
                 source: None,
                 reference: None,
@@ -350,7 +348,7 @@ impl JsonFormatter {
                         name: dependency.name.clone(),
                         // `updates[].from` とテキストの出力と同じく元の表記 (Go の `v1.6.0`) を出す。
                         // 以前は比較用の版を出していたので `v` が落ち、同じ依存の書式が割れていた (#179)
-                        version: dependency.version_spec.display_version(),
+                        version: super::registry_version(dependency, None),
                         reason: Self::skip_reason_to_string(reason),
                         released_at: released_at.map(|d| d.to_rfc3339()),
                         osv: match reason {
@@ -605,6 +603,33 @@ mod tests {
             JsonFormatter::skip_reason_to_string(&SkipReason::Excluded),
             "excluded"
         );
+    }
+
+    #[test]
+    fn mise_reports_keep_the_written_v_and_otp_build() {
+        for (current, candidate, target) in [
+            ("v0.10.0", "0.11.0", "v0.11.0"),
+            ("1.20.5-otp-28", "1.20.6", "1.20.6-otp-28"),
+        ] {
+            let spec = crate::parser::get_parser(Language::Mise)
+                .parse(current)
+                .unwrap();
+            let dep = Dependency::production("tool", spec, Language::Mise);
+            let mut manifest =
+                ManifestUpdateResult::new(PathBuf::from("mise.toml"), Language::Mise);
+            manifest.add_result(UpdateResult::skip_already_latest(dep.clone()));
+            manifest.add_result(UpdateResult::update(dep, candidate));
+            let output = JsonFormatter::new(Verbosity::Verbose).manifest_to_json(&manifest);
+            assert_eq!(output.skips[0].version, current);
+            assert_eq!(output.updates[0].from, current);
+            assert_eq!(output.updates[0].to, target);
+            let mut text = Vec::new();
+            crate::output::TextFormatter::with_color(Verbosity::Verbose, false, false)
+                .format_manifest(&manifest, &mut text)
+                .unwrap();
+            let text = String::from_utf8(text).unwrap();
+            assert!(text.contains(&format!("{current} -> {target}")), "{text}");
+        }
     }
 
     /// 回帰テスト (#179): スキップの `version` も、`updates[].from` と同じく元の表記
