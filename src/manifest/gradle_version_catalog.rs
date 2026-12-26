@@ -86,50 +86,6 @@ fn replace_toml_string_member(line: &str, key: &str, new_value: &str) -> Option<
     ))
 }
 
-fn replace_toml_assignment_string(line: &str, key: &str, new_value: &str) -> Option<String> {
-    let pattern = format!(r#"(^\s*{}\s*=\s*)(['"])([^'"]*)(['"])"#, regex::escape(key));
-    let re = Regex::new(&pattern).ok()?;
-    let caps = re.captures(line)?;
-    let whole = caps.get(0)?;
-    let prefix = caps.get(1)?.as_str();
-    let quote = caps.get(2)?.as_str();
-    let suffix = caps.get(4)?.as_str();
-    let replacement = format!("{prefix}{quote}{new_value}{suffix}");
-
-    Some(format!(
-        "{}{}{}",
-        &line[..whole.start()],
-        replacement,
-        &line[whole.end()..]
-    ))
-}
-
-fn replace_catalog_coordinate_version(
-    line: &str,
-    group: &str,
-    artifact: &str,
-    new_version: &str,
-) -> Option<String> {
-    let pattern = format!(
-        r#"(['"]){}:{}:([^'"]+)(['"])"#,
-        regex::escape(group),
-        regex::escape(artifact)
-    );
-    let re = Regex::new(&pattern).ok()?;
-    let caps = re.captures(line)?;
-    let whole = caps.get(0)?;
-    let quote = caps.get(1)?.as_str();
-    let suffix = caps.get(3)?.as_str();
-    let replacement = format!("{quote}{group}:{artifact}:{new_version}{suffix}");
-
-    Some(format!(
-        "{}{}{}",
-        &line[..whole.start()],
-        replacement,
-        &line[whole.end()..]
-    ))
-}
-
 /// 行頭のキーが TOML のキーとして `keys` (dotted key の要素の並び) のとき、値の開始位置を返す。
 /// 引用符付きのキーや点の前後の空白も、parse (toml クレート) と同じく読む
 fn assignment_value_start(line: &str, keys: &[&str]) -> Option<usize> {
@@ -139,11 +95,8 @@ fn assignment_value_start(line: &str, keys: &[&str]) -> Option<usize> {
 }
 
 /// `key = "..."` の文字列の中身を `new_value` に置き換えた行
-fn replace_assignment_string_value(
-    line: &str,
-    value_start: usize,
-    new_value: &str,
-) -> Option<String> {
+fn replace_assignment_string_value(line: &str, keys: &[&str], new_value: &str) -> Option<String> {
+    let value_start = assignment_value_start(line, keys)?;
     let (start, end) = quoted_value_span(line, value_start)?;
     Some(format!("{}{new_value}{}", &line[..start], &line[end..]))
 }
@@ -152,10 +105,10 @@ fn replace_assignment_string_value(
 fn replace_inline_member_value(
     line: &str,
     value_start: usize,
+    end: usize,
     member: &str,
     new_value: &str,
 ) -> Option<String> {
-    let end = toml_inline_table_end(line, value_start)?;
     let (start, value_end) = toml_inline_table_string_value(line, value_start, end, member)?;
     Some(format!(
         "{}{new_value}{}",
@@ -164,11 +117,25 @@ fn replace_inline_member_value(
     ))
 }
 
-fn line_starts_toml_assignment(line: &str, key: &str) -> bool {
-    let pattern = format!(r#"^\s*{}\s*="#, regex::escape(key));
-    Regex::new(&pattern)
-        .map(|re| re.is_match(line))
-        .unwrap_or(false)
+/// 座標は代入された文字列内だけを照合し、引用符付きキーや行末コメントには触れない。
+fn replace_catalog_coordinate_version(
+    line: &str,
+    value_start: usize,
+    group: &str,
+    artifact: &str,
+    new_version: &str,
+) -> Option<String> {
+    let (start, end) = quoted_value_span(line, value_start)?;
+    let (found_group, found_artifact, old_version) = split_catalog_coordinate(&line[start..end])?;
+    if (found_group, found_artifact) != (group, artifact) {
+        return None;
+    }
+    let version_start = end - old_version.len();
+    Some(format!(
+        "{}{new_version}{}",
+        &line[..version_start],
+        &line[end..]
+    ))
 }
 
 /// 検出と書き換えで同じキーの並びを使い、区切りのドットと引用符内のドットを区別する。
@@ -427,11 +394,23 @@ fn replace_version_alias_line(
     if let Some(member) = update_member {
         // dotted key の rich version (`alias.prefer = "..."`)。parse は `[versions]` の
         // `alias.<member>` を rich version として読むので、書き換えも同じキーを探す (#171)
-        if let Some(value_start) = assignment_value_start(line, &[alias, member]) {
-            return replace_assignment_string_value(line, value_start, formatted_version);
+        if let Some(replaced) =
+            replace_assignment_string_value(line, &[alias, member], formatted_version)
+        {
+            return Some(replaced);
         }
-        if line_starts_toml_assignment(line, alias) {
-            *in_target_block = line.contains('{') && !line.contains('}');
+        if let Some(value_start) = assignment_value_start(line, &[alias]) {
+            let end = toml_inline_table_end(line, value_start);
+            *in_target_block = end.is_none();
+            if let Some(end) = end {
+                return replace_inline_member_value(
+                    line,
+                    value_start,
+                    end,
+                    member,
+                    formatted_version,
+                );
+            }
             return replace_toml_string_member(line, member, formatted_version);
         }
 
@@ -446,11 +425,7 @@ fn replace_version_alias_line(
         return None;
     }
 
-    if line_starts_toml_assignment(line, alias) {
-        replace_toml_assignment_string(line, alias, formatted_version)
-    } else {
-        None
-    }
+    replace_assignment_string_value(line, &[alias], formatted_version)
 }
 
 /// version catalog の行走査による書き換え共通処理。
@@ -557,23 +532,18 @@ fn replace_library_dotted_line(
     if let Some(member) = entry.version.update_member {
         // `alias.version = { strictly = "...", prefer = "..." }` の inline table の rich version (#171)
         if let Some(value_start) = assignment_value_start(line, &[entry.alias.as_str(), "version"])
-            && line[value_start..].starts_with('{')
+            && let Some(end) = toml_inline_table_end(line, value_start)
         {
-            return replace_inline_member_value(line, value_start, member, formatted_version);
+            return replace_inline_member_value(line, value_start, end, member, formatted_version);
         }
-        let member_key = format!("{}.version.{}", entry.alias, member);
-        if line_starts_toml_assignment(line, &member_key) {
-            return replace_toml_assignment_string(line, &member_key, formatted_version);
-        }
-        return None;
+        return replace_assignment_string_value(
+            line,
+            &[&entry.alias, "version", member],
+            formatted_version,
+        );
     }
 
-    let version_key = format!("{}.version", entry.alias);
-    if line_starts_toml_assignment(line, &version_key) {
-        replace_toml_assignment_string(line, &version_key, formatted_version)
-    } else {
-        None
-    }
+    replace_assignment_string_value(line, &[&entry.alias, "version"], formatted_version)
 }
 
 fn replace_library_assignment_line(
@@ -584,11 +554,30 @@ fn replace_library_assignment_line(
     formatted_version: &str,
     in_target_block: &mut bool,
 ) -> Option<String> {
-    if line_starts_toml_assignment(line, &entry.alias) {
-        *in_target_block = line.contains('{') && !line.contains('}');
-
-        return replace_catalog_coordinate_version(line, group, artifact, formatted_version)
-            .or_else(|| replace_library_version_value(line, entry, formatted_version));
+    if let Some(value_start) = assignment_value_start(line, &[&entry.alias]) {
+        if !line[value_start..].starts_with('{') {
+            return replace_catalog_coordinate_version(
+                line,
+                value_start,
+                group,
+                artifact,
+                formatted_version,
+            );
+        }
+        let end = toml_inline_table_end(line, value_start);
+        *in_target_block = end.is_none();
+        if let Some(end) = end
+            && entry.version.update_member.is_none()
+        {
+            return replace_inline_member_value(
+                line,
+                value_start,
+                end,
+                "version",
+                formatted_version,
+            );
+        }
+        return replace_library_version_value(line, entry, formatted_version);
     }
 
     if *in_target_block {
@@ -987,6 +976,42 @@ other = { module = "org.example:a", version = "1.0.0" }
             .unwrap()
             .unwrap();
         assert_eq!(updated, "[libraries]\njunit = \"junit:junit:4.13.3\"\n");
+    }
+
+    #[test]
+    fn coordinate_update_preserves_alias_spelling_and_comments() {
+        for alias in ["junit", "'junit'", "\"junit\"", "'junit.core'"] {
+            let catalog = |version: &str| {
+                format!(
+                    "[libraries]\r\n\
+                     # {alias} = 'junit:junit:4.13.2'\r\n\
+                     \"other\" = 'other:other:4.13.2' # 'junit:junit:4.13.2'\r\n\
+                     \t{alias}  =  'junit:junit:{version}' # 'junit:junit:4.13.2'"
+                )
+            };
+            let input = catalog("4.13.2");
+            assert_eq!(find(&input, "junit:junit").version_spec.version, "4.13.2");
+            let updated = update_version(&input, "junit:junit", "4.13.3")
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated, catalog("4.13.3"));
+            assert_eq!(find(&updated, "junit:junit").version_spec.version, "4.13.3");
+        }
+    }
+
+    #[test]
+    fn quoted_aliases_update_only_the_declared_version() {
+        for input in [
+            "[libraries]\n'junit' = { module = 'junit:junit', version = '4.13.2' } # 'junit:junit:0'\n",
+            "[versions]\n\"junit.core\" = '4.13.2'\n[libraries]\n'junit' = { module = 'junit:junit', version.ref = 'junit.core' }\n",
+            "[libraries]\n'junit'.module = 'junit:junit'\n'junit.version' = 'other:other:0'\n'junit' . version = '4.13.2'\n",
+            "[versions]\n'core' = { 'require' = '4.13.2' } # require = '0'\n[libraries]\n'junit' = { module = 'junit:junit', version.ref = 'core' }\n",
+        ] {
+            assert_eq!(
+                update_version(input, "junit:junit", "4.13.3").unwrap(),
+                Some(input.replace("4.13.2", "4.13.3"))
+            );
+        }
     }
 
     #[test]
