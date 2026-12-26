@@ -140,6 +140,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
     let output = Command::new(env!("CARGO_BIN_EXE_depup"))
         .current_dir(&fixture.parent)
         .arg("--submodules")
+        .arg("--no-age")
         .env("COMMAND_LOG", &log)
         .env("PATH", std::env::join_paths(paths).unwrap())
         .env("ORIGINAL_PATH", path)
@@ -166,7 +167,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
 fn preview_and_update_gitlinks_in_a_subdirectory_without_staging() {
     let fixture = Fixture::new();
     let modules = fs::read(fixture.parent.join(".gitmodules")).unwrap();
-    let preview = fixture.json(&["--dry-run", "third_party"], 0);
+    let preview = fixture.json(&["--no-age", "--dry-run", "third_party"], 0);
     assert_eq!(preview["summary"]["updates"], 1);
     assert_eq!(preview["submodules"][0]["path"], SUBMODULE);
     assert_eq!(preview["submodules"][0]["from"], fixture.old);
@@ -175,13 +176,16 @@ fn preview_and_update_gitlinks_in_a_subdirectory_without_staging() {
     assert_eq!(fixture.head(SUBMODULE), fixture.old);
     assert_eq!(git(&fixture.parent, &["status", "--porcelain"]), "");
 
-    let diff = fixture.depup(&["--dry-run", "--diff", "--only", SUBMODULE]);
+    let diff = fixture.depup(&["--no-age", "--dry-run", "--diff", "--only", SUBMODULE]);
     assert!(diff.status.success(), "{diff:?}");
     let diff = String::from_utf8(diff.stdout).unwrap();
     assert!(diff.contains(&format!("-Subproject commit {}", fixture.old)));
     assert!(diff.contains(&format!("+Subproject commit {}", fixture.new)));
 
-    let updated = fixture.json(&["--only", SUBMODULE, "--exclude", SUBMODULE], 0);
+    let updated = fixture.json(
+        &["--no-age", "--only", SUBMODULE, "--exclude", SUBMODULE],
+        0,
+    );
     assert_eq!(updated["summary"]["updates"], 1);
     assert_eq!(updated["submodules"][0]["status"], "updated");
     assert_eq!(fixture.head(SUBMODULE), fixture.new);
@@ -201,7 +205,7 @@ fn preview_and_update_gitlinks_in_a_subdirectory_without_staging() {
         "new"
     );
 
-    let repeated = fixture.json(&["--only", SUBMODULE], 0);
+    let repeated = fixture.json(&["--no-age", "--only", SUBMODULE], 0);
     assert_eq!(repeated["summary"]["updates"], 0);
     assert_eq!(
         repeated["submodules"][0]["reason"],
@@ -230,13 +234,14 @@ fn version_tags_preview_and_checkout_the_peeled_commit_before_unreleased_changes
         git(upstream, &["tag", tag]);
     }
 
-    let default = fixture.json(&["--dry-run", "--only", SUBMODULE], 0);
+    let default = fixture.json(&["--no-age", "--dry-run", "--only", SUBMODULE], 0);
     assert_eq!(default["submodules"][0]["to"], tip);
     git(
         &fixture.parent,
         &["config", "submodule.source-alias.branch", "missing-branch"],
     );
     let diff = fixture.depup(&[
+        "--no-age",
         "--submodule-tags",
         "--only",
         SUBMODULE,
@@ -261,7 +266,7 @@ fn version_tags_preview_and_checkout_the_peeled_commit_before_unreleased_changes
             .success()
     );
 
-    let result = fixture.json(&["--submodule-tags", "--only", SUBMODULE], 0);
+    let result = fixture.json(&["--no-age", "--submodule-tags", "--only", SUBMODULE], 0);
     assert_eq!(result["summary"]["updates"], 1);
     assert_eq!(result["submodules"][0]["reference"], "refs/tags/3.10.0");
     assert_eq!(result["submodules"][0]["to"], fixture.new);
@@ -278,7 +283,7 @@ fn version_tags_preview_and_checkout_the_peeled_commit_before_unreleased_changes
 fn version_tags_require_a_remote_release_and_preserve_local_changes_and_history() {
     let fixture = Fixture::new();
     let module = fixture.parent.join(SUBMODULE);
-    let args = ["--submodule-tags", "--only", SUBMODULE];
+    let args = ["--no-age", "--submodule-tags", "--only", SUBMODULE];
     git(&module, &["tag", "99.0.0"]);
     git(&fixture.upstream, &["tag", "2.0.0-beta.1"]);
     let skipped = fixture.json(&args, 0);
@@ -334,17 +339,17 @@ fn honors_parent_branch_configuration_and_preserves_local_state() {
         &["commit", "-m", "Track held branch in .gitmodules"],
     );
     assert_eq!(
-        fixture.json(&["--dry-run", "--only", SUBMODULE], 0)["summary"]["skips"],
+        fixture.json(&["--no-age", "--dry-run", "--only", SUBMODULE], 0)["summary"]["skips"],
         1
     );
     git(parent, &["config", "submodule.source-alias.branch", "."]);
-    let preview = fixture.json(&["--dry-run", "--only", SUBMODULE], 0);
+    let preview = fixture.json(&["--no-age", "--dry-run", "--only", SUBMODULE], 0);
     assert_eq!(preview["submodules"][0]["reference"], "refs/heads/main");
     assert_eq!(preview["submodules"][0]["to"], fixture.new);
 
     fs::write(module.join("local.txt"), "local work").unwrap();
     git(parent, &["submodule", "deinit", "--", OTHER]);
-    let skipped = fixture.json(&[], 0);
+    let skipped = fixture.json(&["--no-age"], 0);
     assert_eq!(skipped["summary"]["skips"], 2);
     assert_eq!(
         skipped["submodules"][0]["reason"],
@@ -367,28 +372,157 @@ fn honors_parent_branch_configuration_and_preserves_local_state() {
         parent,
         &["config", "submodule.source-alias.branch", "missing-branch"],
     );
-    let failed = fixture.json(&["--only", SUBMODULE], 2);
+    let failed = fixture.json(&["--no-age", "--only", SUBMODULE], 2);
     assert_eq!(failed["summary"]["failed"], 1);
     assert_eq!(failed["submodules"][0]["status"], "failed");
     assert_eq!(fixture.head(SUBMODULE), fixture.old);
 
     git(parent, &["config", "submodule.source-alias.branch", "main"]);
     assert_eq!(
-        fixture.json(&["--only", SUBMODULE], 0)["summary"]["updates"],
+        fixture.json(&["--no-age", "--only", SUBMODULE], 0)["summary"]["updates"],
         1
     );
     git(parent, &["add", "--", SUBMODULE]);
-    let staged = fixture.json(&["--only", SUBMODULE], 0);
+    let staged = fixture.json(&["--no-age", "--only", SUBMODULE], 0);
     assert_eq!(
         staged["submodules"][0]["reason"],
         "submodule pointer has staged changes"
     );
     git(parent, &["commit", "-m", "Record new submodule pointer"]);
     git(parent, &["config", "submodule.source-alias.branch", "held"]);
-    let rewind = fixture.json(&["--only", SUBMODULE], 0);
+    let rewind = fixture.json(&["--no-age", "--only", SUBMODULE], 0);
     assert_eq!(
         rewind["submodules"][0]["reason"],
         "remote commit is not a verified fast-forward"
     );
     assert_eq!(fixture.head(SUBMODULE), fixture.new);
+}
+
+#[test]
+fn branch_age_blocks_checkout_and_unused_options_are_reported() {
+    let fixture = Fixture::new();
+    let result = fixture.json(&["--only", SUBMODULE, "--age", "1w"], 0);
+    assert_eq!(result["submodules"][0]["status"], "skipped");
+    assert!(
+        result["submodules"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("age")
+    );
+    assert_eq!(fixture.head(SUBMODULE), fixture.old);
+
+    let output = fixture.depup(&[
+        "--dry-run",
+        "--only",
+        SUBMODULE,
+        "--verbose",
+        "--osv",
+        "--max-change",
+        "patch",
+        "--include-pinned",
+        "--no-osv-risk-tradeoff",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for flag in [
+        "--max-change",
+        "--osv",
+        "--include-pinned",
+        "--no-osv-risk-tradeoff",
+    ] {
+        assert!(stderr.contains(&format!("Warning: {flag} ")), "{stderr}");
+    }
+    assert!(!stderr.contains("OSV vulnerability check:"), "{stderr}");
+}
+
+#[tokio::test]
+async fn branch_uses_default_global_and_exempt_age_policies() {
+    use clap::Parser;
+    use depup::cli::CliArgs;
+    use depup::domain::SubmoduleOutcome;
+    use depup::orchestrator::Orchestrator;
+
+    let fixture = Fixture::new();
+    let url = reqwest::Url::from_file_path(&fixture.upstream).unwrap();
+    // macOS の /var と /private/var のような一時ディレクトリの別名で照合が変わらないようにする。
+    git(
+        &fixture.parent.join(SUBMODULE),
+        &["remote", "set-url", "origin", url.as_str()],
+    );
+    let exempt = format!(
+        "[age_exempt.git]\npackages = [{{ name = '{url}', version = '{}' }}]",
+        fixture.new
+    );
+    for (config, update) in [("", false), ("age = '2w'", false), (&exempt, true)] {
+        let mut args =
+            CliArgs::parse_from(["depup", "--submodules", "--only", SUBMODULE, "--dry-run"]);
+        args.path = fixture.parent.clone();
+        let result = Orchestrator::new(args)
+            .unwrap()
+            .with_global_config(Some(toml::from_str(config).unwrap()))
+            .run()
+            .await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let modules = result.summary.submodules.unwrap();
+        match &modules[0].outcome {
+            SubmoduleOutcome::Updated { to, .. } if update => assert_eq!(to, &fixture.new),
+            SubmoduleOutcome::Skipped { reason } if !update => {
+                assert!(reason.contains("age"), "{reason}")
+            }
+            outcome => panic!("{config}: {outcome:?}"),
+        }
+    }
+}
+
+#[test]
+fn tags_require_a_clear_baseline_and_apply_change_and_age_limits() {
+    let fixture = Fixture::new();
+    let upstream = &fixture.upstream;
+    let preview = |limit| {
+        fixture.json(
+            &[
+                "--submodule-tags",
+                "--only",
+                SUBMODULE,
+                "--dry-run",
+                "--no-age",
+                "--max-change",
+                limit,
+            ],
+            0,
+        )
+    };
+    git(&fixture.parent.join(SUBMODULE), &["tag", "v1.0.0"]);
+    git(upstream, &["tag", "V1.0.1"]);
+    git(upstream, &["tag", "-a", "1.0.2", "-m", "New annotation"]);
+    git(upstream, &["tag", "1.1.0"]);
+    git(upstream, &["tag", "v2.0.0"]);
+    assert_eq!(preview("patch")["summary"]["skips"], 1);
+
+    git(
+        upstream,
+        &["tag", "-a", "v1.0.0", "-m", "Baseline", &fixture.old],
+    );
+    for (limit, expected) in [("patch", "1.0.2"), ("minor", "1.1.0"), ("major", "v2.0.0")] {
+        assert_eq!(
+            preview(limit)["submodules"][0]["reference"],
+            format!("refs/tags/{expected}")
+        );
+    }
+    let update = fixture.json(
+        &[
+            "--submodule-tags",
+            "--only",
+            SUBMODULE,
+            "--age",
+            "1w",
+            "--max-change",
+            "patch",
+        ],
+        0,
+    );
+    assert_eq!(update["submodules"][0]["status"], "skipped", "{update}");
+    assert_eq!(fixture.head(SUBMODULE), fixture.old);
+    git(upstream, &["tag", "1.2.0", &fixture.old]);
+    assert_eq!(preview("patch")["summary"]["skips"], 1);
 }

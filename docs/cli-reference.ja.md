@@ -31,8 +31,8 @@ depup [OPTIONS] [PATH]
 | `--swift` | | Swift の依存関係のみ更新 |
 | `--mise` | | mise（mise.toml / .tool-versions）のツールバージョンのみ更新 |
 | `--github-actions` | | [GitHub Actions](ecosystems.ja.md#github-actions) の `uses` と、ジョブやサービスで使う Docker Hub の公開イメージを固定・更新。`--only` と `--exclude` には `owner/repo` またはタグとダイジェストを除いたイメージ名を指定。言語フィルター・`--submodules`・`--install` とは併用不可 |
-| `--submodules` | | [Git サブモジュール](ecosystems.ja.md#git-サブモジュール)のみ更新。`--only` と `--exclude` にはリポジトリルートからの相対パスを指定。言語フィルター・`--install` とは併用不可 |
-| `--submodule-tags` | | `--submodules` と併用し、サブモジュールごとにリモートの版番号が最大のタグを選択。該当するタグがなければスキップ |
+| `--submodules` | | [Git サブモジュール](ecosystems.ja.md#git-サブモジュール)だけを age に従って更新。OSV は対象外。`--only` と `--exclude` にはリポジトリルートからの相対パスを指定。言語フィルター・`--install` とは併用不可 |
+| `--submodule-tags` | | `--submodules` と併用し、age と明示した `--max-change` を満たすリモートタグのうち版番号が最大のものを選択。該当するタグがなければスキップ |
 | `--exclude <PKG>` | | 指定したパッケージを除外（複数指定可） |
 | `--only <PKG>` | | 指定したパッケージのみ更新（複数指定可） |
 | `--include-pinned` | | 固定指定も更新対象に含める |

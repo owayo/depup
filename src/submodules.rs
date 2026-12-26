@@ -1,22 +1,44 @@
 //! Git サブモジュールの作業ツリーを、親リポジトリの gitlink を基準に更新する。
 
 use crate::cli::CliArgs;
-use crate::domain::{SubmoduleOutcome, SubmoduleResult, UpdateSummary};
+use crate::domain::{ChangeLevel, SubmoduleOutcome, SubmoduleResult, UpdateSummary, cutoff_from};
 use crate::orchestrator::{OrchestratorError, OrchestratorResult};
-use crate::registry::parse_ls_remote_output;
+use crate::registry::{
+    GitAge, GitHubTagsAdapter, GitRemote, GitRemoteRefs, parse_ls_remote_output,
+};
 use crate::update::{UpdateFilter, compare_semver_versions};
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 use tokio::process::Command;
 
-pub(crate) async fn run(args: &CliArgs) -> OrchestratorResult {
+struct Policy<'a> {
+    filter: &'a UpdateFilter,
+    cutoff: Option<DateTime<Utc>>,
+    git: &'a GitRemote,
+    github: &'a GitHubTagsAdapter,
+}
+
+pub(crate) async fn run(
+    args: &CliArgs,
+    filter: &UpdateFilter,
+    now: DateTime<Utc>,
+    git: &GitRemote,
+    github: &GitHubTagsAdapter,
+) -> OrchestratorResult {
+    let policy = Policy {
+        filter,
+        cutoff: filter.min_age.and_then(|age| cutoff_from(now, age)),
+        git,
+        github,
+    };
     let mut summary = UpdateSummary::new(args.dry_run);
     let mut errors = Vec::new();
     let mut results = Vec::new();
-    if let Err(error) = update_submodules(args, &mut results).await {
+    if let Err(error) = update_submodules(args, &policy, &mut results).await {
         errors.push(OrchestratorError::ManifestDetectionError(format!(
             "{}: {error:#}",
             args.path.display()
@@ -30,7 +52,11 @@ pub(crate) async fn run(args: &CliArgs) -> OrchestratorResult {
     }
 }
 
-async fn update_submodules(args: &CliArgs, results: &mut Vec<SubmoduleResult>) -> Result<()> {
+async fn update_submodules(
+    args: &CliArgs,
+    policy: &Policy<'_>,
+    results: &mut Vec<SubmoduleResult>,
+) -> Result<()> {
     let scope = args.path.canonicalize()?;
     let root = git_worktree_root(&scope).await?;
     ensure!(
@@ -46,14 +72,12 @@ async fn update_submodules(args: &CliArgs, results: &mut Vec<SubmoduleResult>) -
     }
 
     let paths = submodule_paths(&root).await?;
-    let filter = UpdateFilter::new()
-        .with_only(args.only.clone())
-        .with_exclude(args.exclude.clone());
+    let filter = policy.filter;
     for (path, key) in paths {
         if !root.join(&path).starts_with(&scope) || !filter.should_process_package(&path) {
             continue;
         }
-        let outcome = match update_one(&root, &key, &path, args).await {
+        let outcome = match update_one(&root, &key, &path, args, policy).await {
             Ok(outcome) => outcome,
             Err(error) => SubmoduleOutcome::Failed {
                 error: format!("{error:#}"),
@@ -142,26 +166,55 @@ fn is_version_tag(tag: &str) -> bool {
     version.find('.') != Some(4) || chrono::NaiveDate::parse_from_str(version, "%Y.%m.%d").is_err()
 }
 
-async fn tag_target(dir: &Path, remote: &str) -> Result<Option<Target>> {
-    // --refs は付けない。注釈付きタグの指すコミットは ^{} の行にある。
-    let output = git(dir, &["ls-remote", "--tags", "--", remote]).await?;
-    let refs = parse_ls_remote_output(&output);
-    let Some(tag) = refs
+// Cargo の Git 依存と同じく、1 件の更新で日時を調べるタグ数に上限を設ける。
+const TAG_DATE_LIMIT: usize = 20;
+
+fn tag_targets(
+    refs: &GitRemoteRefs,
+    from: &str,
+    max_change: Option<ChangeLevel>,
+) -> Result<Vec<Target>, &'static str> {
+    let mut tags: Vec<_> = refs
         .tags
         .keys()
         .filter(|name| is_version_tag(name))
-        // 同じ版の表記が複数あれば辞書順で先の名前を選ぶ。
-        .max_by(|a, b| compare_semver_versions(a, b).then_with(|| b.cmp(a)))
-    else {
-        return Ok(None);
-    };
-    let commit = refs
-        .tag_commit(tag)
-        .context("could not resolve version tag")?;
-    Ok(Some(Target {
-        reference: format!("refs/tags/{tag}"),
-        commit: commit.to_owned(),
-    }))
+        .filter_map(|name| Some((name.as_str(), refs.tag_commit(name)?)))
+        .collect();
+    if tags.is_empty() {
+        return Err("no matching version tag on remote");
+    }
+    if let Some(limit) = max_change {
+        // ローカルだけのタグは基準にしない。同じ版の v/V の違いは重複とみなす。
+        let mut current = tags
+            .iter()
+            .filter(|(_, sha)| *sha == from)
+            .map(|(tag, _)| *tag);
+        let Some(base) = current.next() else {
+            return Err("no remote version tag for the recorded commit to check --max-change");
+        };
+        if current.any(|tag| !compare_semver_versions(tag, base).is_eq()) {
+            return Err(
+                "ambiguous remote version tags for the recorded commit to check --max-change",
+            );
+        }
+        tags.retain(|(tag, _)| {
+            compare_semver_versions(tag, base).is_gt()
+                && ChangeLevel::from_versions(base, tag).is_some_and(|change| change <= limit)
+        });
+        if tags.is_empty() {
+            return Err("no newer version tag allowed by --max-change");
+        }
+    }
+    // 同じ版の表記が複数あれば辞書順で先の名前を選ぶ。
+    tags.sort_unstable_by(|(a, _), (b, _)| compare_semver_versions(b, a).then(a.cmp(b)));
+    Ok(tags
+        .into_iter()
+        .take(TAG_DATE_LIMIT + 1)
+        .map(|(tag, commit)| Target {
+            reference: format!("refs/tags/{tag}"),
+            commit: commit.to_owned(),
+        })
+        .collect())
 }
 
 async fn update_one(
@@ -169,6 +222,7 @@ async fn update_one(
     key: &str,
     path: &str,
     args: &CliArgs,
+    policy: &Policy<'_>,
 ) -> Result<SubmoduleOutcome> {
     let dry_run = args.dry_run;
     let pathspec = format!(":(literal){path}");
@@ -205,23 +259,61 @@ async fn update_one(
         return skip(reason);
     }
 
-    let remote = tracking_remote(&dir).await?;
-    let Target { reference, commit } = if args.submodule_tags {
-        let Some(target) = tag_target(&dir, &remote).await? else {
-            return skip("no matching version tag on remote");
-        };
-        target
+    let (remote, url) = tracking_remote(&dir).await?;
+    let candidates = if args.submodule_tags {
+        // --refs は付けない。注釈付きタグの指すコミットは ^{} の行にある。
+        let output = git(&dir, &["ls-remote", "--tags", "--", &remote]).await?;
+        match tag_targets(&parse_ls_remote_output(&output), &from, args.max_change) {
+            Ok(tags) => tags,
+            Err(reason) => return skip(reason),
+        }
     } else {
-        branch_target(root, key, &dir, &remote).await?
+        vec![branch_target(root, key, &dir, &remote).await?]
+    };
+    let mut selected = None;
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        ensure!(
+            candidate.commit.len() == from.len() && is_object_id(&candidate.commit),
+            "Git did not return a valid object ID for the requested ref"
+        );
+        if candidate.commit == from {
+            return skip(if index == 0 {
+                "already at latest commit"
+            } else {
+                "newer tags are too recent for the configured age"
+            });
+        }
+        if let Some(cutoff) = policy.cutoff {
+            if index == TAG_DATE_LIMIT {
+                return skip("age check stopped at the tag lookup limit");
+            }
+            let tag = candidate.reference.strip_prefix("refs/tags/");
+            match policy
+                .git
+                .age(
+                    policy.github,
+                    &policy.filter.age_exempt,
+                    cutoff,
+                    &url,
+                    &candidate.commit,
+                    tag,
+                )
+                .await
+            {
+                GitAge::Eligible(_) | GitAge::Exempt(_) => {}
+                GitAge::TooNew(_) => continue,
+                GitAge::Unknown => {
+                    return skip("could not verify the age of the remote commit or tag");
+                }
+            }
+        }
+        selected = Some(candidate);
+        break;
+    }
+    let Some(Target { reference, commit }) = selected else {
+        return skip("remote commit or tag is too recent for the configured age");
     };
     let target = commit.as_str();
-    ensure!(
-        target.len() == from.len() && is_object_id(target),
-        "Git did not return a valid object ID for the requested ref"
-    );
-    if target == from {
-        return skip("already at latest commit");
-    }
 
     let object = format!("{target}^{{commit}}");
     let has_target = git_output(&dir, &["cat-file", "-e", &object])
@@ -363,7 +455,7 @@ async fn symbolic_head(dir: &Path) -> Result<Option<String>> {
     Ok(Some(git_stdout(output, &args)?.trim_ascii_end().to_owned()))
 }
 
-async fn tracking_remote(dir: &Path) -> Result<String> {
+async fn tracking_remote(dir: &Path) -> Result<(String, String)> {
     let mut remote = None;
     if let Some(branch) = symbolic_head(dir).await? {
         let branch = branch
@@ -372,14 +464,29 @@ async fn tracking_remote(dir: &Path) -> Result<String> {
         remote = config_value(dir, &["--local"], &format!("branch.{branch}.remote")).await?;
     }
     let remote = remote.unwrap_or_else(|| "origin".into());
-    if remote != "." {
+    let url = if remote == "." {
+        ".".to_owned()
+    } else {
         let output = git_output(dir, &["remote", "get-url", "--", &remote]).await?;
         ensure!(
             output.status.success(),
             "submodule tracking remote is not configured"
         );
-    }
-    Ok(remote)
+        String::from_utf8(output.stdout)
+            .unwrap_or_default()
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()
+    };
+    // Git が実際に使う URL で例外を照合する。ローカルの相対パスはサブモジュールからの
+    // 相対指定なので、日時を一時リポジトリで調べる前に絶対の file URL にする。
+    let url = if !url.is_empty() && (Path::new(&url).is_absolute() || !url.contains(':')) {
+        reqwest::Url::from_file_path(crate::user_path::strip_verbatim_prefix(dir.join(url)))
+            .map(String::from)
+            .unwrap_or_default()
+    } else {
+        url
+    };
+    Ok((remote, url))
 }
 
 async fn submodule_setting(root: &Path, key: &str, setting: &str) -> Result<Option<String>> {
