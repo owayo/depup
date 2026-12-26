@@ -92,9 +92,10 @@ pub fn find_common_major_minor(
 
 /// Tauri パッケージバージョンの同期
 ///
-/// 全ての Tauri パッケージのメジャー.マイナーバージョンが一致することを保証する。
+/// npm と crates.io で共通する系列を探す。各宣言の制約と OSV はオーケストレータが
+/// その系列の候補を判定するときに確かめる。
 pub struct TauriVersionSync {
-    /// @tauri-apps/api の利用可能な npm バージョン (全 npm パッケージに使用)
+    /// 同期先の系列を決める npm パッケージの利用可能なバージョン
     npm_versions: Vec<VersionInfo>,
     /// tauri の利用可能な crates.io バージョン
     crate_versions: Vec<VersionInfo>,
@@ -113,7 +114,7 @@ impl TauriVersionSync {
     ///
     /// ターゲットのクレートバージョンを受け取り、全パッケージが使用すべき
     /// メジャー.マイナーを返す。戻り値は (npm_target_version, crate_target_version)。
-    /// 本番経路は `synchronize_with_current` に置き換え済みで、現在はテスト専用。
+    /// 本番経路は `get_latest_common_version` を使う。現在はテスト専用。
     #[cfg(test)]
     fn get_synchronized_versions(&self, crate_target_version: &str) -> Option<(String, String)> {
         let target_mm = extract_major_minor(crate_target_version)?;
@@ -160,7 +161,9 @@ impl TauriVersionSync {
         }
     }
 
-    /// Tauri パッケージの更新結果を同期する
+    /// Tauri パッケージの更新結果から同期先の候補を求める。
+    /// バージョン文字列だけでは範囲の上限や OSV を保証できないため、
+    /// この戻り値をそのまま書き込みに使わない。
     ///
     /// 現在のバージョンと更新結果を受け取り、バージョンの調整が必要かを判定する。
     /// 戻り値は (npm_target, crate_target) で、Some の場合はバージョンの更新/調整が必要。

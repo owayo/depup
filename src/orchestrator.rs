@@ -867,8 +867,6 @@ impl Orchestrator {
             auditor,
         )
         .await;
-        self.sync_tauri_if_needed(manifests, progress, &mut summary, &mut errors)
-            .await;
         // Cargo の解決単位 (cargo locate-project) は、直接依存どうしの要求の確認と、
         // install の前の確認で同じものを使う。判定は必要になったときに 1 回だけ走る
         let cargo_boundary = self.rust_lock_boundary();
@@ -1143,6 +1141,8 @@ impl Orchestrator {
 
         // errors / manifest_result を順序を保って集約 (progress は並列タスク側で更新済み)
         let mut outcomes = outcomes.into_iter();
+        // summary と同じ順に保持し、Tauri の再判定でも同じ judge と lock の基準版を使う。
+        let mut checked = Vec::with_capacity(ready.len());
         for item in prepared {
             let manifest = match item {
                 Ok(manifest) => manifest,
@@ -1164,8 +1164,11 @@ impl Orchestrator {
                 manifest_result.add_result(result.outcome);
             }
             summary.add_manifest(manifest_result);
+            checked.push(manifest);
         }
         progress.finish_and_clear();
+        self.sync_tauri_if_needed(detected, &checked, progress, summary, errors)
+            .await;
     }
 
     /// check の段で、1 つのマニフェストの依存を確かめる準備をする (マニフェストの順に呼ぶ)。
@@ -1335,6 +1338,7 @@ impl Orchestrator {
     async fn sync_tauri_if_needed(
         &self,
         manifests: &[ManifestInfo],
+        checked: &[PreparedManifest<'_>],
         progress: &mut Progress,
         summary: &mut UpdateSummary,
         errors: &mut Vec<OrchestratorError>,
@@ -1348,7 +1352,7 @@ impl Orchestrator {
         }
         progress.spinner("Synchronizing Tauri versions...");
         for project_dir in projects {
-            self.synchronize_tauri_versions(summary, errors, project_dir)
+            self.synchronize_tauri_versions(summary, checked, errors, project_dir)
                 .await;
         }
         progress.finish_and_clear();
@@ -1953,279 +1957,174 @@ impl Orchestrator {
         Err("could not resolve Maven release dates".to_string())
     }
 
-    /// Tauriパッケージバージョンを同期する (@tauri-apps/api, @tauri-apps/cli, tauri crate)
-    ///
-    /// Tauriビルドエラーを防ぐため、全パッケージのメジャー.マイナーバージョンを
-    /// 一致させる。
+    /// 同期は全宣言の更新先が同じ系列に揃うことを確認してから反映する。
     async fn synchronize_tauri_versions(
         &self,
         summary: &mut UpdateSummary,
+        checked: &[PreparedManifest<'_>],
         errors: &mut Vec<OrchestratorError>,
         project_dir: &Path,
     ) {
-        // Nodeマニフェスト内の全Tauri npmパッケージを検索
-        // 戻り値: Vec<(manifest_idx, result_idx, result, current_version)>
-        let npm_packages: Vec<(usize, usize, UpdateResult, String)> =
-            collect_tauri_packages(summary, project_dir, Language::Node, |name| {
-                TAURI_NPM_PACKAGES.contains(&name)
-            });
-
-        // Rustマニフェスト内のtauri crateを検索
-        let crate_info: Option<(usize, usize, UpdateResult, String)> =
-            collect_tauri_packages(summary, project_dir, Language::Rust, |name| {
-                name == TAURI_CRATE
-            })
-            .into_iter()
-            .next();
-
-        // 同期する相手 (Tauri の npm パッケージか tauri crate) のどちらかが無ければ同期できない
-        // (`synchronize_with_current` は片側が無ければ何もしない)。レジストリへ問い合わせずに
-        // 戻る。以前は両方が無いときだけ戻り、片側だけでも npm と crates.io に問い合わせて、
-        // 失敗すると同期しないのにエラー (exit 2) にしていた (#175)
-        if npm_packages.is_empty() || crate_info.is_none() {
+        let npm = collect_tauri_packages(summary, project_dir, Language::Node, |name| {
+            TAURI_NPM_PACKAGES.contains(&name)
+        });
+        let crates = collect_tauri_packages(summary, project_dir, Language::Rust, |name| {
+            name == TAURI_CRATE
+        });
+        // 片側しかなければ、同期のための問い合わせもしない (#175)。
+        let (Some(&first_npm), Some(&first_crate)) = (npm.first(), crates.first()) else {
+            return;
+        };
+        let original = |(mi, ri): (usize, usize)| &summary.manifests[mi].results[ri];
+        let packages = npm.iter().chain(&crates).copied();
+        if packages.clone().map(original).any(tauri_sync_protected) {
             return;
         }
 
-        // ユーザの明示的なフィルタや判定不能 (--exclude / --only / 言語フィルタ /
-        // pinned / --max-change / fetch・parse 失敗) でスキップされた側があるときは
-        // 同期しない。judge のフィルタ決定を同期が上書きして書き込むのは利用者の
-        // 意図に反するため (AlreadyLatest / NoSuitableVersion のみ上書きを許す)。
-        if npm_packages
-            .iter()
-            .map(|(_, _, r, _)| r)
-            .chain(crate_info.iter().map(|(_, _, r, _)| r))
-            .any(tauri_sync_protected)
+        let effective = |site| {
+            let result = original(site);
+            effective_version(result, result.dependency().version())
+        };
+        let crate_version = effective(first_crate);
+        if packages
+            .clone()
+            .all(|site| same_effective_major_minor(Some(effective(site)), Some(crate_version)))
         {
             return;
         }
 
-        // 最初の npm パッケージの現在バージョンを参照用に取得
-        let npm_current = npm_packages.first().map(|(_, _, _, v)| v.as_str());
-
-        // 保留中の更新後の実効バージョンが既にメジャー.マイナーで一致して
-        // いれば同期不要。
-        //
-        // 判定は npm パッケージ全件で行う。`@tauri-apps/api` と `@tauri-apps/cli` は
-        // パッチ集合差や age フィルタで judge 結果が非対称になりうるため、先頭 1 件
-        // (依存はキー順に並ぶので通常 `api`) の一致だけで打ち切ると、残りのパッケージの
-        // ずれが同期されないまま放置される。
-        let crate_effective = crate_info
-            .as_ref()
-            .map(|(_, _, r, current)| effective_version(r, current));
-        let all_npm_aligned = !npm_packages.is_empty()
-            && npm_packages.iter().all(|(_, _, r, current)| {
-                same_effective_major_minor(Some(effective_version(r, current)), crate_effective)
-            });
-        if all_npm_aligned {
-            return;
-        }
-
-        // バージョンが不一致 - 同期が必要。両レジストリから候補を取得する
-        let Some((npm_versions, crate_versions, cutoff)) =
-            self.fetch_tauri_sync_versions(errors, project_dir).await
+        // レジストリの一覧と age は同期先の系列を決めるためだけに使う。
+        // その系列の版を実際に選べるかは、宣言ごとの judge で改めて確かめる (#283)。
+        let Some(npm_versions) = self
+            .tauri_versions(&checked[first_npm.0], first_npm.1, errors)
+            .await
         else {
             return;
         };
-
-        // 同期ヘルパーを作成し、同期後のバージョンを取得
-        let sync = TauriVersionSync::new(npm_versions, crate_versions.clone());
-
-        let npm_update_result = npm_packages.first().map(|(_, _, r, _)| r);
-        let crate_update_result = crate_info.as_ref().map(|(_, _, r, _)| r);
-
-        let (npm_target_version, crate_target_version) = sync.synchronize_with_current(
-            npm_current,
-            npm_update_result,
-            crate_info.as_ref().map(|(_, _, _, v)| v.as_str()),
-            crate_update_result,
-        );
-
-        // npm 側の調整を全 Tauri npm パッケージへ適用
-        if let Some(ref target) = npm_target_version {
-            self.apply_npm_sync_adjustments(summary, &npm_packages, target, cutoff)
-                .await;
+        let Some(crate_versions) = self
+            .tauri_versions(&checked[first_crate.0], first_crate.1, errors)
+            .await
+        else {
+            return;
+        };
+        let sync = TauriVersionSync::new(npm_versions, crate_versions);
+        let mut adjustments = Vec::new();
+        if let Some((npm_target, crate_target)) = sync.get_latest_common_version() {
+            for (mi, ri) in packages.clone() {
+                let result = original((mi, ri));
+                let manifest = &checked[mi];
+                let target = if manifest.info.language == Language::Rust {
+                    &crate_target
+                } else {
+                    &npm_target
+                };
+                let additional_npm =
+                    manifest.info.language == Language::Node && (mi, ri) != first_npm;
+                let adjustment = match sync_action(result, target, additional_npm) {
+                    SyncAction::Untouched => Some(result.clone()),
+                    SyncAction::Stay => Some(held_for_tauri(result)),
+                    SyncAction::Pick => self.judge_tauri_series(manifest, ri, target, errors).await,
+                };
+                let Some(adjustment) = adjustment else {
+                    break;
+                };
+                // 通常の判定では、OSV が不通でも最初の候補を返すことがある。
+                // 同期ではほかの宣言も動かすので、未検査の版を組に入れない。
+                if self.osv_active()
+                    && matches!(
+                        adjustment,
+                        UpdateResult::Update {
+                            osv_checked: false,
+                            osv_risk_tradeoff: None,
+                            ..
+                        }
+                    )
+                {
+                    break;
+                }
+                adjustments.push(adjustment);
+            }
         }
 
-        // crateバージョンの調整を適用
-        if let Some(ref target) = crate_target_version
-            && let Some((manifest_idx, result_idx, original, _)) = crate_info.as_ref()
-        {
-            apply_sync_adjustment(
-                summary,
-                *manifest_idx,
-                *result_idx,
-                original,
-                target.clone(),
-                self.resolved_age_policy_for(&project_dir.join("src-tauri"))
-                    .cutoff()
-                    .and_then(|cutoff| {
-                        crate_versions
-                            .iter()
-                            .find(|info| &info.version == target)
-                            .filter(|info| info.released_at.is_none_or(|date| date > cutoff))
-                    })
-                    .and_then(|info| {
-                        self.resolved_age_policy_for(&project_dir.join("src-tauri"))
-                            .exemptions
-                            .exemption(Language::Rust, TAURI_CRATE, info)
-                    }),
-            );
+        // 共通系列がない場合も一部の宣言が届かない場合も、更新をまとめて取り消す。
+        // もともと Skip だった宣言の理由は残す。
+        if adjustments.len() != npm.len() + crates.len() {
+            adjustments = packages.clone().map(original).map(held_for_tauri).collect();
+        }
+        for ((mi, ri), outcome) in packages.zip(adjustments) {
+            let manifest = &mut summary.manifests[mi];
+            manifest.results[ri] = outcome;
+            manifest.modified = manifest.has_judged_updates();
         }
     }
 
-    /// Tauri 同期用に npm / crates.io 両レジストリからバージョン一覧を取得し、
-    /// judge と同じ解決済み age の cutoff を適用して返す。
-    ///
-    /// 取得失敗時は `errors` へ積んで `None` を返す (呼び出し側は同期を中止する)。
-    async fn fetch_tauri_sync_versions(
+    /// 通常の確認と同じキャッシュから取り出し、マニフェストごとの age を適用する。
+    async fn tauri_versions(
         &self,
+        manifest: &PreparedManifest<'_>,
+        index: usize,
         errors: &mut Vec<OrchestratorError>,
-        project_dir: &Path,
-    ) -> Option<(
-        Vec<VersionInfo>,
-        Vec<VersionInfo>,
-        Option<chrono::DateTime<chrono::Utc>>,
-    )> {
-        let npm_adapter = self.get_adapter(Language::Node);
-        let crate_adapter = self.get_adapter(Language::Rust);
-
-        // バージョン取得には最初のnpmパッケージ名を使用 (全パッケージでバージョンは共通)
-        let npm_versions = match self
-            .fetch_for_tauri_sync(&*npm_adapter, TAURI_NPM_PACKAGES[0])
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                errors.push(e);
+    ) -> Option<Vec<VersionInfo>> {
+        let dep = &manifest.dependencies[index].dependency;
+        let versions = match self.fetch_versions(&*manifest.adapter, &dep.name).await {
+            Ok(versions) => versions,
+            Err(message) => {
+                errors.push(OrchestratorError::RegistryError {
+                    package: dep.name.clone(),
+                    message: format!("Failed to fetch for Tauri sync: {message}"),
+                });
                 return None;
             }
         };
-
-        let crate_versions = match self
-            .fetch_for_tauri_sync(&*crate_adapter, TAURI_CRATE)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                errors.push(e);
-                return None;
-            }
-        };
-
-        // 同期先の候補にも judge と同じ解決済み age を適用する
-        // (同期が age ポリシーを迂回して新しすぎるバージョンを書かないように)
-        let npm_policy = self
-            .resolved_age_policy_for_language(project_dir, Language::Node)
-            .ok()?;
-        let crate_policy = self.resolved_age_policy_for(&project_dir.join("src-tauri"));
-        let cutoff = npm_policy.cutoff();
-        let crate_cutoff = crate_policy.cutoff();
-        Some((
-            filter_versions_by_cutoff(
-                npm_versions,
-                cutoff,
-                Language::Node,
-                TAURI_NPM_PACKAGES[0],
-                &npm_policy.exemptions,
-            ),
-            filter_versions_by_cutoff(
-                crate_versions,
-                crate_cutoff,
-                Language::Rust,
-                TAURI_CRATE,
-                &crate_policy.exemptions,
-            ),
-            cutoff,
+        Some(filter_versions_by_cutoff(
+            versions,
+            manifest.judge.age_cutoff(),
+            dep.language,
+            &dep.name,
+            manifest.judge.age_exemptions(),
         ))
     }
 
-    /// npm 側の同期調整を全 Tauri npm パッケージへ適用する。
-    ///
-    /// @tauri-apps/api と @tauri-apps/cli はパッチバージョン集合が一致しない
-    /// ことがあるため、パッケージごとに実在するバージョンを選ぶ。
-    async fn apply_npm_sync_adjustments(
+    /// 同期先の系列に絞った候補を通常と同じ条件で判定する。公開日・例外の根拠・
+    /// OSV の判定を含め、judge が返した更新だけを書き込みに使う。
+    async fn judge_tauri_series(
         &self,
-        summary: &mut UpdateSummary,
-        npm_packages: &[(usize, usize, UpdateResult, String)],
+        manifest: &PreparedManifest<'_>,
+        index: usize,
         target: &str,
-        cutoff: Option<chrono::DateTime<chrono::Utc>>,
-    ) {
-        let npm_adapter = self.get_adapter(Language::Node);
-        let npm_pkg_name = TAURI_NPM_PACKAGES[0];
-        for (manifest_idx, result_idx, original, current) in npm_packages {
-            let pkg_name = original.package_name();
-            let dir = summary.manifests[*manifest_idx]
-                .path
-                .parent()
-                .unwrap_or(&self.args.path);
-            let Ok(policy) = self.resolved_age_policy_for_language(dir, Language::Node) else {
-                continue;
-            };
-            let pkg_target = if pkg_name == npm_pkg_name {
-                Some(target.to_string())
-            } else {
-                match other_package_sync(original, current, target) {
-                    OtherPackageSync::Untouched => continue,
-                    OtherPackageSync::Stay => Some(current.clone()),
-                    OtherPackageSync::Pick => {
-                        match self.fetch_versions(&*npm_adapter, pkg_name).await {
-                            Ok(vs) => {
-                                let vs = filter_versions_by_cutoff(
-                                    vs,
-                                    cutoff,
-                                    Language::Node,
-                                    pkg_name,
-                                    &policy.exemptions,
-                                );
-                                pick_sync_version(&vs, target)
-                            }
-                            // フェッチできない場合はこのパッケージの同期を見送る
-                            Err(_) => None,
-                        }
-                    }
-                }
-            };
-            let Some(pkg_target) = pkg_target else {
-                continue;
-            };
-            let mut exemption = None;
-            if let Some(cutoff) = cutoff
-                && let Some(reason) = policy.exemptions.package_or_owner(
-                    crate::update::Source::Npm,
-                    pkg_name,
-                    &pkg_target,
-                )
-                && let Ok(versions) = self.fetch_versions(&*npm_adapter, pkg_name).await
-                && versions.iter().any(|info| {
-                    info.version == pkg_target && info.released_at.is_none_or(|date| date > cutoff)
-                })
-            {
-                exemption = Some(reason);
-            }
-            apply_sync_adjustment(
-                summary,
-                *manifest_idx,
-                *result_idx,
-                original,
-                pkg_target,
-                exemption,
-            );
+        errors: &mut Vec<OrchestratorError>,
+    ) -> Option<UpdateResult> {
+        let pending = &manifest.dependencies[index];
+        let dep = &pending.dependency;
+        let mut versions = self.tauri_versions(manifest, index, errors).await?;
+        let preferred = pick_sync_version(&versions, target)?;
+        // cli に api と同じパッチがあればそれを上限とし、無ければ系列の最新まで許す。
+        versions.retain(|v| {
+            !v.is_prerelease()
+                && crate::tauri_sync::versions_match(&v.version, target)
+                && compare_dependency_versions(dep, &v.version, &preferred).is_le()
+        });
+        let result = self
+            .judge_fetched(
+                FetchedVersions {
+                    dep: dep.clone(),
+                    versions,
+                    requires_python: None,
+                },
+                &*manifest.adapter,
+                &manifest.judge,
+                None,
+                pending.osv_baseline.clone(),
+            )
+            .await;
+        errors.extend(result.osv_warnings);
+        if let Some(message) = result.fetch_error {
+            errors.push(OrchestratorError::RegistryError {
+                package: result.name,
+                message,
+            });
         }
-    }
-
-    /// Tauri 同期用にレジストリからバージョンを取得し、失敗時は
-    /// `RegistryError` に変換して返す (呼び出し側で早期 return する)。
-    async fn fetch_for_tauri_sync(
-        &self,
-        adapter: &(dyn RegistryAdapter + Send + Sync),
-        package: &str,
-    ) -> Result<Vec<VersionInfo>, OrchestratorError> {
-        self.fetch_versions(adapter, package)
-            .await
-            .map_err(|e| OrchestratorError::RegistryError {
-                package: package.to_string(),
-                message: format!("Failed to fetch for Tauri sync: {}", e),
-            })
+        result.outcome.is_update().then_some(result.outcome)
     }
 }
 
@@ -2843,6 +2742,9 @@ use crate::domain::git_urls_match;
 /// 除外したはずの脆弱版を選び直して書き戻し、OSV チェックを無効化したのと
 /// 同じ結果になる。
 fn tauri_sync_protected(result: &UpdateResult) -> bool {
+    if result.dependency().is_git() {
+        return true;
+    }
     match result {
         UpdateResult::Update {
             osv_skipped,
@@ -2881,14 +2783,13 @@ fn same_effective_major_minor(npm_version: Option<&str>, crate_version: Option<&
     }
 }
 
-/// summary 内の指定言語マニフェストから、`is_match` に一致するパッケージの
-/// (manifest_idx, result_idx, 結果のクローン, 現在バージョン) を集める。
+/// summary と判定に使ったマニフェストで共通の (マニフェスト番号, 宣言番号) を集める。
 fn collect_tauri_packages(
     summary: &UpdateSummary,
     project_dir: &Path,
     language: Language,
     is_match: impl Fn(&str) -> bool,
-) -> Vec<(usize, usize, UpdateResult, String)> {
+) -> Vec<(usize, usize)> {
     summary
         .manifests
         .iter()
@@ -2906,77 +2807,44 @@ fn collect_tauri_packages(
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| is_match(r.package_name()))
-                .map(move |(ri, r)| {
-                    let current = r.dependency().version().to_string();
-                    (mi, ri, r.clone(), current)
-                })
+                .map(move |(ri, _)| (mi, ri))
         })
         .collect()
 }
 
-/// Tauri 同期で決定したターゲットバージョンを summary の該当結果へ反映する。
-/// 元が Skip だった場合はマニフェストを modified としてマークする。
-fn apply_sync_adjustment(
-    summary: &mut UpdateSummary,
-    manifest_idx: usize,
-    result_idx: usize,
-    original: &UpdateResult,
-    target: String,
-    exemption: Option<crate::update::AgeExemption>,
-) {
-    // 同期先が現在版と同一なら Update を作らない。
-    // judge 側は「書き換え結果が現在の raw と同一なら AlreadyLatest」という不変条件を
-    // 持つが (phantom update 防止)、Tauri 同期はそれを迂回するため同じ判定をここで行う。
-    // これがないと npm 側が crates.io より先行しているとき `2.9.6 → 2.9.6` が毎回
-    // 「更新」として報告され、writer は何も書かないのに `--install` だけが走る。
-    if original.dependency().version() == target {
-        // judge が新しい major.minor への更新を出していても、反対側がその系列に届かなければ
-        // 今の版に据え置く。以前はここで何もせずに戻り、揃わない更新を書いていた (#154)
-        if original.is_update() {
-            let series = crate::tauri_sync::extract_major_minor(&target).map_or_else(
-                || target.clone(),
-                |(major, minor)| format!("{major}.{minor}"),
-            );
-            let manifest = &mut summary.manifests[manifest_idx];
-            manifest.results[result_idx] =
-                UpdateResult::skip(original.dependency().clone(), SkipReason::TauriSync(series));
-            manifest.modified = manifest.results.iter().any(UpdateResult::is_update);
-        }
-        return;
+/// 同期先に揃えられないときは、更新を取り消し、元のスキップ理由は残す (#154)。
+fn held_for_tauri(original: &UpdateResult) -> UpdateResult {
+    if original.is_skip() {
+        return original.clone();
     }
-
-    let adjusted =
-        UpdateResult::update(original.dependency().clone(), target).with_age_exemption(exemption);
-    summary.manifests[manifest_idx].results[result_idx] = adjusted;
-    if matches!(original, UpdateResult::Skip { .. }) {
-        summary.manifests[manifest_idx].modified = true;
-    }
+    let dep = original.dependency();
+    let series = crate::tauri_sync::extract_major_minor(dep.version()).map_or_else(
+        || dep.version().to_owned(),
+        |(major, minor)| format!("{major}.{minor}"),
+    );
+    UpdateResult::skip(dep.clone(), SkipReason::TauriSync(series))
 }
 
-/// 先頭以外の Tauri npm パッケージ (`@tauri-apps/cli` など) を同期先へどう合わせるか。
+/// 同期先の系列に合わせるために必要な操作。
 #[derive(Debug, PartialEq, Eq)]
-enum OtherPackageSync {
-    /// 実効の版 (更新があれば更新先) が、もう同期先と同じ major.minor にいる
+enum SyncAction {
+    /// すでに揃っている。通常の判定をそのまま使う。
     Untouched,
-    /// 今の版が同期先の major.minor にいて、judge の更新だけが系列を外れている。今の版に留める
+    /// 同期先が現在版と同じか、追加の npm パッケージが同じ系列にいる (#154)。
     Stay,
-    /// 同期先の major.minor の版を、そのパッケージの版の一覧から選ぶ
+    /// 同期先の系列で判定し直す。
     Pick,
 }
 
-/// 同期先 (`target`。先頭のパッケージの版の一覧から選んだ版) に合わせて、ほかのパッケージを
-/// どう扱うかを決める。同期先の版をそのまま当てると、同じ major.minor に揃っている
-/// パッケージを今の版より下げていた (`@tauri-apps/cli` 2.11.5 → 2.11.1。#154)。
-fn other_package_sync(original: &UpdateResult, current: &str, target: &str) -> OtherPackageSync {
-    use crate::tauri_sync::extract_major_minor;
-    let series = extract_major_minor(target);
-    let in_series = |version: &str| series.is_some() && extract_major_minor(version) == series;
-    if in_series(effective_version(original, current)) {
-        OtherPackageSync::Untouched
-    } else if in_series(current) {
-        OtherPackageSync::Stay
+fn sync_action(original: &UpdateResult, target: &str, additional_npm: bool) -> SyncAction {
+    use crate::tauri_sync::versions_match;
+    let current = original.dependency().version();
+    if versions_match(effective_version(original, current), target) {
+        SyncAction::Untouched
+    } else if current == target || (additional_npm && versions_match(current, target)) {
+        SyncAction::Stay
     } else {
-        OtherPackageSync::Pick
+        SyncAction::Pick
     }
 }
 
@@ -3156,7 +3024,10 @@ mod git_helper_tests {
 
     #[test]
     fn test_tauri_sync_protected_reasons() {
-        let dep = git_dep("tauri", GitReference::DefaultBranch);
+        assert!(tauri_sync_protected(&UpdateResult::skip_already_latest(
+            git_dep("tauri", GitReference::DefaultBranch)
+        )));
+        let dep = npm_dep("@tauri-apps/api", "1.0.0");
 
         // 明示的フィルタ・判定不能系は保護される
         for reason in [
@@ -3269,27 +3140,15 @@ mod git_helper_tests {
     /// Issue #154: 同期先が今の版と同じなら、judge が出した新しい major.minor への更新を取り消し、
     /// 据え置いた系列をスキップの理由に残す。元がスキップなら何もしない。
     #[test]
-    fn sync_adjustment_holds_an_update_whose_target_is_the_current_version() {
+    fn tauri_sync_holds_updates_but_preserves_skips() {
         let api = npm_dep("@tauri-apps/api", "2.11.1");
-        let mut manifest = ManifestUpdateResult::new("package.json", Language::Node);
-        manifest.add_result(UpdateResult::update(api.clone(), "2.12.0"));
-        let mut summary = UpdateSummary::new(true);
-        summary.add_manifest(manifest);
-        let original = summary.manifests[0].results[0].clone();
-
-        apply_sync_adjustment(&mut summary, 0, 0, &original, "2.11.1".into(), None);
-
+        let original = UpdateResult::update(api.clone(), "2.12.0");
         assert_eq!(
-            summary.manifests[0].results[0],
+            held_for_tauri(&original),
             UpdateResult::skip(api.clone(), SkipReason::TauriSync("2.11".into()))
         );
-        assert!(!summary.manifests[0].modified);
-
-        // 元がスキップなら、同じ版への同期は何も変えない
         let skipped = UpdateResult::skip_already_latest(api);
-        summary.manifests[0].results[0] = skipped.clone();
-        apply_sync_adjustment(&mut summary, 0, 0, &skipped, "2.11.1".into(), None);
-        assert_eq!(summary.manifests[0].results[0], skipped);
+        assert_eq!(held_for_tauri(&skipped), skipped);
     }
 
     /// Issue #154: 先頭以外の npm パッケージは、もう同期先の major.minor にいれば触らず、
@@ -3298,23 +3157,13 @@ mod git_helper_tests {
     fn other_tauri_packages_are_never_moved_below_their_series() {
         let cli = npm_dep("@tauri-apps/cli", "2.11.5");
         let latest = UpdateResult::skip_already_latest(cli.clone());
-        assert_eq!(
-            other_package_sync(&latest, "2.11.5", "2.11.1"),
-            OtherPackageSync::Untouched
-        );
+        assert_eq!(sync_action(&latest, "2.11.1", true), SyncAction::Untouched);
         let ahead = UpdateResult::update(cli.clone(), "2.12.0");
-        assert_eq!(
-            other_package_sync(&ahead, "2.11.5", "2.11.1"),
-            OtherPackageSync::Stay
-        );
+        assert_eq!(sync_action(&ahead, "2.11.1", true), SyncAction::Stay);
         let older = npm_dep("@tauri-apps/cli", "2.10.3");
         assert_eq!(
-            other_package_sync(
-                &UpdateResult::skip_already_latest(older),
-                "2.10.3",
-                "2.11.1"
-            ),
-            OtherPackageSync::Pick
+            sync_action(&UpdateResult::skip_already_latest(older), "2.11.1", true),
+            SyncAction::Pick
         );
     }
 
@@ -3713,6 +3562,229 @@ mod tests {
                     .contains_key(&missing),
                 "rust_only={rust_only}"
             );
+        }
+    }
+
+    // #283: 実際のマニフェストを読み、同期を経た後の書き込みまで確かめる。
+    async fn run_tauri_sync(
+        dir: &Path,
+        npm: &str,
+        krate: &str,
+        flags: &[&str],
+        npm_versions: &[&str],
+        crate_versions: &[&str],
+        checker: Option<OsvChecker>,
+    ) -> OrchestratorResult {
+        fs::create_dir_all(dir.join("src-tauri")).unwrap();
+        fs::write(dir.join("package.json"), npm).unwrap();
+        fs::write(
+            dir.join("src-tauri/Cargo.toml"),
+            format!(
+                "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\ntauri = '{krate}'\n"
+            ),
+        )
+        .unwrap();
+        let mut orchestrator = Orchestrator::new(make_args_with_path(dir, flags)).unwrap();
+        orchestrator.osv_checker = checker;
+        let released = chrono::Utc::now() - chrono::Duration::days(60);
+        let versions = |items: &[&str]| {
+            items
+                .iter()
+                .map(|v| VersionInfo::new(*v, released))
+                .collect()
+        };
+        {
+            let mut cache = orchestrator.versions.cache.lock().await;
+            for name in TAURI_NPM_PACKAGES {
+                cache.insert((Language::Node, (*name).into()), versions(npm_versions));
+            }
+            cache.insert(
+                (Language::Rust, TAURI_CRATE.into()),
+                versions(crate_versions),
+            );
+        }
+        orchestrator.run().await
+    }
+
+    #[tokio::test]
+    async fn tauri_sync_holds_pending_updates_when_there_is_no_common_series() {
+        let npm = r#"{"dependencies":{"@tauri-apps/api":"^2.9.0"}}"#;
+        for (api_version, crate_version, pending) in [
+            ("2.10.0", "2.9.0", Language::Node),
+            ("2.9.0", "2.10.0", Language::Rust),
+        ] {
+            let root = TempDir::new().unwrap();
+            let result = run_tauri_sync(
+                root.path(),
+                npm,
+                "2.9.0",
+                &["--no-age", "--no-osv"],
+                &[api_version],
+                &[crate_version],
+                None,
+            )
+            .await;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.summary.manifests.len(), 2);
+            for manifest in &result.summary.manifests {
+                assert!(!manifest.modified, "{manifest:?}");
+                let expected = if manifest.language == pending {
+                    SkipReason::TauriSync("2.9".into())
+                } else {
+                    SkipReason::AlreadyLatest
+                };
+                let UpdateResult::Skip { reason, .. } = &manifest.results[0] else {
+                    panic!("{manifest:?}");
+                };
+                assert_eq!(reason, &expected);
+            }
+            assert_eq!(
+                fs::read_to_string(root.path().join("package.json")).unwrap(),
+                npm
+            );
+            let cargo = fs::read_to_string(root.path().join("src-tauri/Cargo.toml")).unwrap();
+            assert!(cargo.contains("tauri = '2.9.0'"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tauri_sync_holds_the_group_when_a_range_or_max_change_blocks_the_series() {
+        for (npm, krate, flags) in [
+            (
+                r#"{"dependencies":{"@tauri-apps/api":">=2.9.0 <2.11.0","@tauri-apps/cli":"^2.9.0"}}"#,
+                "2.9.0",
+                &["--no-age", "--no-osv"][..],
+            ),
+            (
+                r#"{"dependencies":{"@tauri-apps/api":"^2.12.0","@tauri-apps/cli":"^2.12.0"}}"#,
+                "2.11.2",
+                &["--no-age", "--no-osv", "--max-change", "patch"][..],
+            ),
+            (
+                r#"{"dependencies":{"@tauri-apps/api":"^2.9.0","@tauri-apps/cli":">=2.9.0 <2.11.0"}}"#,
+                "2.9.0",
+                &["--no-age", "--no-osv"][..],
+            ),
+        ] {
+            let root = TempDir::new().unwrap();
+            let result = run_tauri_sync(
+                root.path(),
+                npm,
+                krate,
+                flags,
+                &["2.10.0", "2.12.1", "2.13.0"],
+                &["2.11.3", "2.13.1"],
+                None,
+            )
+            .await;
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.summary.manifests.len(), 2);
+            for manifest in &result.summary.manifests {
+                assert!(!manifest.modified, "{manifest:?}");
+                for result in &manifest.results {
+                    assert!(
+                        matches!(result, UpdateResult::Skip {
+                        reason: SkipReason::TauriSync(series), ..
+                    } if result.dependency().version().starts_with(series)),
+                        "{result:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                fs::read_to_string(root.path().join("package.json")).unwrap(),
+                npm
+            );
+            let cargo = fs::read_to_string(root.path().join("src-tauri/Cargo.toml")).unwrap();
+            assert!(cargo.contains(&format!("tauri = '{krate}'")));
+        }
+    }
+
+    #[tokio::test]
+    async fn tauri_sync_checks_the_replacement_with_osv_and_keeps_publication_dates() {
+        for answer in [
+            Ok(OsvCheck::Safe),
+            Ok(OsvCheck::Vulnerable(vec!["TEST-ADVISORY".into()])),
+            Err("unavailable".into()),
+        ] {
+            let safe = matches!(answer, Ok(OsvCheck::Safe));
+            let root = TempDir::new().unwrap();
+            let checker = OsvChecker::mock(&[
+                ("2.9.0", Ok(OsvCheck::Safe)),
+                ("2.12.0", answer),
+                ("2.12.1", Ok(OsvCheck::Safe)),
+                ("2.13.0", Ok(OsvCheck::Safe)),
+            ]);
+            let result = run_tauri_sync(
+                root.path(),
+                r#"{"dependencies":{"@tauri-apps/api":"^2.9.0"}}"#,
+                "2.9.0",
+                &["--osv", "--dry-run", "--quiet"],
+                &["2.9.0", "2.12.0", "2.13.0"],
+                &["2.9.0", "2.12.1"],
+                Some(checker),
+            )
+            .await;
+            assert_eq!(result.summary.manifests.len(), 2);
+            assert_eq!(result.errors.is_empty(), safe, "{:?}", result.errors);
+            for manifest in &result.summary.manifests {
+                let result = &manifest.results[0];
+                if safe {
+                    assert!(
+                        matches!(result, UpdateResult::Update {
+                        new_version, released_at: Some(_), osv_checked: true, ..
+                    } if new_version.starts_with("2.12.")),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            UpdateResult::Skip {
+                                reason: SkipReason::TauriSync(_),
+                                ..
+                            }
+                        ),
+                        "{result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tauri_sync_uses_a_checked_fallback_in_the_target_series_only() {
+        for fallback in [Ok(OsvCheck::Safe), Err("unavailable".into())] {
+            let safe = fallback.is_ok();
+            let root = TempDir::new().unwrap();
+            let checker = OsvChecker::mock(&[
+                ("2.9.0", Ok(OsvCheck::Safe)),
+                ("2.12.0", fallback),
+                (
+                    "2.12.1",
+                    Ok(OsvCheck::Vulnerable(vec!["TEST-ADVISORY".into()])),
+                ),
+                ("2.12.2", Ok(OsvCheck::Safe)),
+                ("2.13.0", Ok(OsvCheck::Safe)),
+            ]);
+            let result = run_tauri_sync(
+                root.path(),
+                r#"{"dependencies":{"@tauri-apps/api":"^2.9.0"}}"#,
+                "2.9.0",
+                &["--osv", "--dry-run", "--quiet"],
+                &["2.9.0", "2.12.2"],
+                &["2.9.0", "2.12.0", "2.12.1", "2.13.0"],
+                Some(checker),
+            )
+            .await;
+            assert_eq!(result.summary.manifests.len(), 2);
+            for manifest in &result.summary.manifests {
+                assert_eq!(manifest.has_updates(), safe, "{manifest:?}");
+                if safe && manifest.language == Language::Rust {
+                    assert!(matches!(&manifest.results[0], UpdateResult::Update {
+                        new_version, released_at: Some(_), osv_checked: true, osv_skipped, ..
+                    } if new_version == "2.12.0" && osv_skipped.len() == 1));
+                }
+            }
         }
     }
 

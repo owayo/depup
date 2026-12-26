@@ -48,7 +48,11 @@ Found version mismatched Tauri packages:
 tauri: 2.9.0 → 2.10.1
 ```
 
-Both packages are automatically adjusted to the same major.minor version (e.g., 2.10.x). If one side cannot reach the newer major.minor (for example, the `tauri` crate release is still newer than the age cutoff), the other side's update is held at its current version and reported as `held at <MAJOR.MINOR> for Tauri sync`. Other Tauri npm packages such as `@tauri-apps/cli` that are already in the synchronized major.minor are left as they are; depup never moves them below their current version.
+depup looks for a major.minor series available on both sides (for example, `2.10.x`). It checks each proposed replacement against the declaration's upper bound, `--max-change`, and the manifest's release age policy. When OSV is enabled, the replacement must also pass the OSV check. If OSV rejects a patch, depup can try an older patch in the same series.
+
+If any dependency has a protected result, for example because depup skipped a pinned or explicitly excluded package, depup skips synchronization and keeps the individual results.
+
+If synchronization finds no common series, a declaration cannot reach the selected series, or OSV cannot verify a replacement, depup holds the group's pending updates at their current versions and reports `held at <MAJOR.MINOR> for Tauri sync`. An additional npm package such as `@tauri-apps/cli` can keep a different patch in the same series. Synchronization never downgrades a package.
 
 ## GitHub Actions
 
