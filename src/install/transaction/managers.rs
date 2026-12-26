@@ -119,15 +119,15 @@ pub(crate) async fn inherited_config(
     directory: &Path,
     manager: &str,
 ) -> Result<Option<PathBuf>, String> {
-    let command = probe(directory, &["ls", "--current", "--json"]);
+    let probe = probe(directory, &["ls", "--current", "--json"]);
+    let mut command = std::process::Command::new(probe.program);
+    command
+        .current_dir(directory)
+        .args(&probe.argv[1..])
+        .envs(probe.env);
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio::process::Command::new(command.program)
-            .current_dir(directory)
-            .args(&command.argv[1..])
-            .envs(command.env)
-            .kill_on_drop(true)
-            .output(),
+        crate::process_probe::output(command),
     )
     .await
     .map_err(|_| "mise ls --current --json timed out")?

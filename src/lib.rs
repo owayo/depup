@@ -27,6 +27,7 @@ pub mod output;
 pub mod package_manager;
 pub mod parser;
 mod pnpm_overrides;
+mod process_probe;
 pub mod progress;
 pub mod registry;
 mod registry_sources;
