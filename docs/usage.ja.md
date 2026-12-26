@@ -560,7 +560,7 @@ uv では age が有効な場合、`uv lock --exclude-newer <日時>`、一時�
 pnpm と npm では、age が有効な `--install` で直接依存・推移依存・開発依存の実際の解決版を検証します。更新がない再実行でも、ほかの install が失敗した場合でも既存 lock を検証します。同じディレクトリにある別の言語の install（`Cargo.toml` の隣の Gemfile など）が失敗した場合も同じです。検証しないのは、失敗して元に戻す単位の lock だけです。lock がなく、install も不要な場合は監査しません。
 
 - pnpm: `pnpm list --depth Infinity --lockfile-only --json` で lock の依存グラフを読みます。共有 workspace はルートと全メンバーを含め、最も厳しい設定を使います。必須依存の欠落や CLI の警告があれば未確認扱いにします。
-- npm: 優先される `npm-shrinkwrap.json`、または `package-lock.json` の形式 2/3 の `packages` テーブルを読み、各パッケージと workspace の必須依存の解決先も確認します。
+- npm: 優先される `npm-shrinkwrap.json`、または `package-lock.json` の形式 2/3 の `packages` テーブルを読み、各パッケージと workspace の必須依存の解決先も確認します。親パッケージの下にある依存に `"inBundle": true` があり `resolved` がない場合は、その依存を同梱する公開 npm の tarball の公開日を検証します。lockfile からその tarball を特定できなければ、依存は未確認のままです。
 - Bun は依存を解決するときに[待ち期間](https://bun.com/docs/pm/cli/install#minimum-release-age)を適用します。depup は `bun.lock` と `bun.lockb` を監査しません。すでに固定された版は残ります。レジストリに公開日時がない版や `minimumReleaseAgeExcludes` に指定したパッケージは、待ち期間を満たさなくても Bun が採用する場合があります。
 - age が有効で Bun の install が必要な場合、書き込み前に `bun install --help` で `--minimum-release-age` への対応を確認します。確認できなければ対象プロジェクトの更新を止めます（終了コード 2）。独立したプロジェクトの更新は続けます。Bun を更新して再実行するか、`--install` を外した後で、対応する Bun を使って案内に出た `bun install --minimum-release-age=<秒>` を実行し、lockfile を更新してください。
 - Yarn と npm の形式 1 は、age が有効なら未対応として終了コード 2 で通知します。

@@ -316,6 +316,83 @@ fn npm_v2_links_are_skipped_but_registry_packages_remain_auditable() {
 }
 
 #[tokio::test]
+async fn npm_bundled_dependencies_are_audited_with_their_parent_tarball() {
+    for (format, published, violations) in [
+        (2, "2026-09-01T00:00:00Z", 0),
+        (3, "2026-09-30T00:00:00Z", 1),
+    ] {
+        let snapshot = parse_npm_snapshot(&json!({
+            "lockfileVersion": format,
+            "packages": {
+                "": {},
+                "node_modules/@scope/parent": package("@scope/parent", "1.0.0"),
+                "node_modules/@scope/parent/node_modules/@scope/child": {
+                    "version": "2.0.0", "inBundle": true
+                },
+                "node_modules/@scope/parent/node_modules/@scope/child/node_modules/leaf": {
+                    "version": "3.0.0", "inBundle": true
+                }
+            }
+        }))
+        .unwrap();
+        let provider = FakeDates {
+            dates: HashMap::from([("@scope/parent".into(), dates(&[("1.0.0", published)]))]),
+            ..Default::default()
+        };
+        let result = check(snapshot, &provider).await;
+        assert_eq!(*provider.requests.lock().unwrap(), ["@scope/parent"]);
+        assert_eq!(result.checked, 1);
+        assert!(result.unverified.is_empty(), "{result:?}");
+        assert_eq!(result.violations.len(), violations);
+        assert_eq!(result.has_failures(), violations != 0);
+    }
+}
+
+#[test]
+fn npm_bundle_flag_cannot_hide_unverified_sources() {
+    let bundled = json!({"version":"1.0.0","inBundle":true});
+    let snapshot = parse_npm_snapshot(&json!({
+        "lockfileVersion": 3,
+        "packages": {
+            "": {},
+            "node_modules/top": bundled,
+            "packages/local": package("local", "1.0.0"),
+            "packages/local/node_modules/member": bundled,
+            "node_modules/link": {"link":true,"resolved":"packages/local"},
+            "node_modules/link/node_modules/linked": bundled,
+            "node_modules/missing/node_modules/orphan": bundled,
+            "node_modules/parent": package("parent", "1.0.0"),
+            "node_modules/parent/node_modules/ordinary": {"version":"1.0.0"},
+            "node_modules/parent/node_modules/string": {"version":"1.0.0","inBundle":"true"},
+            "node_modules/parent/node_modules/private": {
+                "version":"1.0.0","inBundle":true,"resolved":"https://registry.example.org/private.tgz"
+            },
+            "node_modules/unverified": {"version":"1.0.0"},
+            "node_modules/unverified/node_modules/child": bundled
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        snapshot
+            .unverified
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "child",
+            "linked",
+            "member",
+            "ordinary",
+            "orphan",
+            "private",
+            "string",
+            "top",
+            "unverified"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn npm_empty_stale_lock_is_unverified_without_network_requests() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
