@@ -435,15 +435,12 @@ async fn pnpm_registries(
     program: &Path,
     deadline: Instant,
 ) -> Option<serde_json::Map<String, Value>> {
-    let mut command = tokio::process::Command::new(program);
-    command
-        .current_dir(directory)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
+    let mut command = std::process::Command::new(program);
+    command.current_dir(directory);
     command.args(["config", "list", "--json"]);
     let output = tokio::time::timeout_at(
         deadline.min(Instant::now() + Duration::from_secs(10)),
-        command.output(),
+        crate::process_probe::output(command),
     )
     .await
     .ok()?
@@ -464,17 +461,13 @@ async fn read_pnpm_registry(
     key: &str,
     deadline: Instant,
 ) -> Result<Option<String>, String> {
-    let mut command = tokio::process::Command::new(program);
+    let mut command = std::process::Command::new(program);
     command
         .current_dir(directory)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    command
-        .args(["config", "get", key, "--json"])
-        .kill_on_drop(true);
+        .args(["config", "get", key, "--json"]);
     let output = tokio::time::timeout_at(
         deadline.min(Instant::now() + Duration::from_secs(10)),
-        command.output(),
+        crate::process_probe::output(command),
     )
     .await
     .map_err(|_| "effective registry verification timed out".to_string())?
@@ -534,18 +527,14 @@ async fn list_pnpm_lockfile(
     program: &Path,
     deadline: Instant,
 ) -> Result<(Value, Vec<u8>), String> {
-    let mut command = tokio::process::Command::new(program);
-    command
-        .current_dir(directory)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
+    let mut command = std::process::Command::new(program);
+    command.current_dir(directory);
     command.args(["list", "--depth", "Infinity", "--lockfile-only", "--json"]);
     if directory.join("pnpm-workspace.yaml").exists() {
         command.args(["--recursive", "--include-workspace-root"]);
     }
-    command.kill_on_drop(true);
     let command_deadline = deadline.min(Instant::now() + PNPM_LIST_TIMEOUT);
-    let output = tokio::time::timeout_at(command_deadline, command.output())
+    let output = tokio::time::timeout_at(command_deadline, crate::process_probe::output(command))
         .await
         .map_err(|_| "pnpm list --lockfile-only timed out; the lockfile is unverified".to_string())?
         .map_err(|error| format!("pnpm list --lockfile-only failed: {error}"))?;

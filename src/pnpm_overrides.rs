@@ -148,7 +148,7 @@ impl PnpmOverrides {
 }
 
 async fn query(directory: &Path, program: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = tokio::process::Command::new(program);
+    let mut command = std::process::Command::new(program);
     // 読み取りだけの照会で Corepack や pnpm 自身が指定版を取得し、lock を更新するのを防ぐ。
     // pnpm 10 までと 11 以降で設定名が異なる。install には引き継がない。
     command
@@ -158,12 +158,14 @@ async fn query(directory: &Path, program: &Path, args: &[&str]) -> Result<String
         .env("COREPACK_ENABLE_AUTO_PIN", "0")
         .env("npm_config_manage_package_manager_versions", "false")
         .env("pnpm_config_pm_on_fail", "ignore")
-        .args(args)
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
-        .await
-        .map_err(|_| "pnpm overrides configuration query timed out".to_string())?
-        .map_err(|_| "pnpm overrides configuration query could not be started".to_string())?;
+        .args(args);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::process_probe::output(command),
+    )
+    .await
+    .map_err(|_| "pnpm overrides configuration query timed out".to_string())?
+    .map_err(|_| "pnpm overrides configuration query could not be started".to_string())?;
     if !output.status.success() || !output.stderr.is_empty() {
         return Err("pnpm overrides configuration could not be verified".into());
     }

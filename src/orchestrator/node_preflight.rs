@@ -172,12 +172,13 @@ pub(super) struct PnpmLockAuditor;
 impl ExistingLockAuditor for PnpmLockAuditor {
     async fn supports_bun_age(&self, directory: &Path) -> bool {
         // プロジェクトが宣言する版と PATH にある版は異なり得る。実際の CLI を確かめる。
-        let mut command = tokio::process::Command::new(resolve_program("bun", directory));
-        command
-            .current_dir(directory)
-            .args(["install", "--help"])
-            .kill_on_drop(true);
-        let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(10), command.output()).await
+        let mut command = std::process::Command::new(resolve_program("bun", directory));
+        command.current_dir(directory).args(["install", "--help"]);
+        let Ok(Ok(output)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::process_probe::output(command),
+        )
+        .await
         else {
             return false;
         };
