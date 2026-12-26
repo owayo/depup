@@ -365,6 +365,8 @@ Gradle の宣言ラッパー `platform(...)` / `enforcedPlatform(...)` / `testFi
 
 `gradle/*.versions.toml` にある Gradle version catalog は、Java のマニフェストとして検出します。depup は `[libraries]` の `alias = "group:name:version"`、`module = "group:name"`、`group` / `name` / `version`、`version.ref` を解析し、参照先の `[versions]` もその場で更新します。`strictly` / `require` / `prefer` / `reject` / `rejectAll` を含む rich version table は、Gradle のビルドファイルと同じ規則で候補を選びます。`[plugins]` は plugin marker artifact（`<id>:<id>.gradle.plugin`）から版を取得し、インライン版または `version.ref` の形を保って更新します。
 
+テーブルの見出しに空白を含む `[ libraries ]` や `[ libraries . junit ]` も認識します。更新時は見出しの空白や行末のコメントを保ちます。
+
 同じ Maven 座標と同じ `version.ref` を使う別名の宣言は、1 つの依存として扱います。ライブラリとプラグインの両方で同じプラグインマーカーを宣言した場合も同様です。共有する `[versions]` の項目は、参照するすべての依存を同じ版に更新できるときだけ 1 回書き換えます。同じ座標が異なる参照先を使う場合は、そのどれも書き換えず、別の依存からの更新も拒否します。
 
 `gradle/wrapper/gradle-wrapper.properties` の配布 URL は、Gradle の公式版一覧を使って更新します。RC とマイルストーンは、ほかのプレリリースと同じく、Wrapper がすでにプレリリースを指しているときだけ選びます。そのため RC を指す Wrapper は、正式リリースが出ればそこへ更新します。スナップショット・ナイトリー・壊れた版は使いません。`-bin` / `-all` と改行形式を保持します。Wrapper を更新して `--install` を実行する場合、依存の処理より前に `./gradlew wrapper --gradle-version <version>` を 2 回実行し、スクリプトと JAR を揃えます（Windows では `gradlew.bat`）。`.depup` に `android` と記載した場合は、`android` に移動してそのディレクトリの Wrapper を実行します。独自の配布 URL は更新対象から外します。公式 URL を使う Wrapper に `distributionSha256Sum` が設定されている場合は、チェックサムを理由にスキップと表示します。`--include-pinned` を付けた場合も同じで、終了コードには影響しません。Wrapper として読むのは `gradle/wrapper/gradle-wrapper.properties` だけです。build スクリプトの `wrapper` タスクなどにある `distributionUrl` の設定は Wrapper として扱わず、そのスクリプトの依存も通常どおり検出します。Android Gradle Plugin を更新する場合は、[公式の対応表](https://developer.android.com/build/releases/about-agp)で選んだ Gradle Wrapper が必要最小版を満たすことを確認してください。
