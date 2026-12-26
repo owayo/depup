@@ -280,6 +280,40 @@ fn version_tags_preview_and_checkout_the_peeled_commit_before_unreleased_changes
 }
 
 #[test]
+fn year_numbered_tags_are_versions_only_when_the_series_contains_a_non_date() {
+    let fixture = Fixture::new();
+    let upstream = &fixture.upstream;
+    let mut args = vec![
+        "--no-age",
+        "--submodule-tags",
+        "--dry-run",
+        "--only",
+        SUBMODULE,
+    ];
+    for tag in ["v2024.3.2", "v2024.3.12", "v2024.3.0-rc.1"] {
+        git(upstream, &["tag", tag]);
+    }
+    let skipped = fixture.json(&args, 0);
+    assert_eq!(
+        skipped["submodules"][0]["reason"],
+        "no matching version tag on remote"
+    );
+
+    git(upstream, &["tag", "v2024.3.0", &fixture.old]);
+    let preview = fixture.json(&args, 0);
+    assert_eq!(
+        preview["submodules"][0]["reference"],
+        "refs/tags/v2024.3.12"
+    );
+    assert_eq!(preview["submodules"][0]["to"], fixture.new);
+
+    git(upstream, &["tag", "v2024.4.1"]);
+    args.extend(["--max-change", "patch"]);
+    let patch = fixture.json(&args, 0);
+    assert_eq!(patch["submodules"][0]["reference"], "refs/tags/v2024.3.12");
+}
+
+#[test]
 fn version_tags_require_a_remote_release_and_preserve_local_changes_and_history() {
     let fixture = Fixture::new();
     let module = fixture.parent.join(SUBMODULE);

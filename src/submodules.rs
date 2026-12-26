@@ -154,16 +154,12 @@ async fn branch_target(root: &Path, key: &str, dir: &Path, remote: &str) -> Resu
     })
 }
 
-fn is_version_tag(tag: &str) -> bool {
+fn numbered_version(tag: &str) -> Option<&str> {
     let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
     let mut parts = version.split('.');
-    if parts.clone().count() != 3
-        || !parts.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return false;
-    }
-    // ハイフン区切りの日付は上で外れる。ドット区切りの年月日も除く。
-    version.find('.') != Some(4) || chrono::NaiveDate::parse_from_str(version, "%Y.%m.%d").is_err()
+    (parts.clone().count() == 3
+        && parts.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+    .then_some(version)
 }
 
 // Cargo の Git 依存と同じく、1 件の更新で日時を調べるタグ数に上限を設ける。
@@ -174,11 +170,18 @@ fn tag_targets(
     from: &str,
     max_change: Option<ChangeLevel>,
 ) -> Result<Vec<Target>, &'static str> {
-    let mut tags: Vec<_> = refs
+    let numbered = refs
         .tags
         .keys()
-        .filter(|name| is_version_tag(name))
-        .filter_map(|name| Some((name.as_str(), refs.tag_commit(name)?)))
+        .filter_map(|tag| numbered_version(tag).map(|version| (tag, version)));
+    // 2024.3.0 のようなタグがあれば、2024.3.1 も同じ系列の版番号として扱う。
+    let year_versions = numbered.clone().any(|(_, version)| {
+        version.find('.') == Some(4)
+            && chrono::NaiveDate::parse_from_str(version, "%Y.%m.%d").is_err()
+    });
+    let mut tags: Vec<_> = numbered
+        .filter(|(_, version)| year_versions || version.find('.') != Some(4))
+        .filter_map(|(name, _)| Some((name.as_str(), refs.tag_commit(name)?)))
         .collect();
     if tags.is_empty() {
         return Err("no matching version tag on remote");
