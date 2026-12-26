@@ -834,27 +834,16 @@ async fn commit_resolution(
     Ok(())
 }
 
-/// 元へ戻せなかった Cargo.lock の内容を OS の一時ディレクトリへ退避し、その説明を返す。
-/// 退避先は既存のファイルを上書きしない (`create_new`)
+/// 元へ戻せなかった Cargo.lock もマニフェストと同じ保護されたディレクトリに退避する。
 fn save_backup(content: &str) -> String {
-    use std::io::Write as _;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "depup-Cargo.lock.{}.{nanos}.bak",
-        std::process::id()
-    ));
-    let saved = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .and_then(|mut file| file.write_all(content.as_bytes()));
-    match saved {
-        Ok(()) => format!(
+    let state = crate::file_snapshot::FileState {
+        bytes: Some(content.as_bytes().to_vec()),
+        permissions: None,
+    };
+    match crate::file_snapshot::save_recovery_copy(&state) {
+        Ok(path) => format!(
             "the previous content was saved to {} — copy it back to restore",
-            path.display()
+            crate::user_path::display(&path)
         ),
         Err(e) => format!("saving the previous content elsewhere also failed ({e})"),
     }
@@ -1014,6 +1003,26 @@ fn in_input_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_restore_saves_the_lock_in_a_private_recovery_directory() {
+        let message = save_backup("original lock\n");
+        let path = Path::new(
+            message
+                .strip_prefix("the previous content was saved to ")
+                .and_then(|s| s.strip_suffix(" — copy it back to restore"))
+                .unwrap(),
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original lock\n");
+        let directory = path.parent().unwrap();
+        assert_ne!(directory, std::env::temp_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = directory.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+    }
 
     fn candidate(name: &str, current: &str, target: &str) -> RollbackCandidate {
         RollbackCandidate {

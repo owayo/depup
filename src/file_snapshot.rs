@@ -209,21 +209,26 @@ fn replace_checked(
 
 /// 既存のファイルを置き換えず、元のバイト列と権限を保存する。
 pub(crate) fn save_recovery_copy(state: &FileState) -> Result<PathBuf, String> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("depup-recovery-{}-{nonce}", std::process::id()));
-    fs::create_dir(&directory)
-        .map_err(|error| format!("Cannot create recovery directory: {error}"))?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("depup-recovery-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("Cannot protect recovery directory: {error}"))?;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let path = directory.join(if state.bytes.is_some() {
+    #[cfg(not(test))]
+    let directory = builder.tempdir();
+    #[cfg(test)]
+    let directory = {
+        // テスト中は報告したパスから復旧を確認できるようにし、スレッド終了時にまとめて片付ける。
+        thread_local! {
+            static ROOT: tempfile::TempDir = tempfile::tempdir().unwrap();
+        }
+        ROOT.with(|root| builder.tempdir_in(root.path()))
+    };
+    let directory =
+        directory.map_err(|error| format!("Cannot create recovery directory: {error}"))?;
+    let path = directory.path().join(if state.bytes.is_some() {
         "before"
     } else {
         "originally-absent"
@@ -241,14 +246,32 @@ pub(crate) fn save_recovery_copy(state: &FileState) -> Result<PathBuf, String> {
         }
         file.sync_all()
     })();
-    result
-        .map(|()| path)
-        .map_err(|error| format!("Cannot save recovery copy: {error}"))
+    result.map_err(|error| format!("Cannot save recovery copy: {error}"))?;
+    // 手動復旧が必要なため、書き込みに成功したコピーだけを終了後も残す。
+    let _ = directory.keep();
+    Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_copies_live_only_for_the_test_thread() {
+        let directory = std::thread::spawn(|| {
+            let state = FileState {
+                bytes: None,
+                permissions: None,
+            };
+            let receipt = save_recovery_copy(&state).unwrap();
+            assert_eq!(receipt.file_name().unwrap(), "originally-absent");
+            assert!(receipt.is_file());
+            receipt.parent().unwrap().to_owned()
+        })
+        .join()
+        .unwrap();
+        assert!(!directory.exists(), "{}", directory.display());
+    }
 
     #[test]
     fn link_paths_observe_complete_root_and_each_descendant() {
