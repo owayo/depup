@@ -6,7 +6,7 @@
 //! RubyGems で、PEP 440 の `~=` / `==1.2.*` は `extract_upper_bound` が別に読む。
 
 use super::{increment_release_prefix, normalize_bound_version};
-use crate::domain::{Language, range_lower_bound_span};
+use crate::domain::{Language, has_hyphen_separator, range_lower_bound_span};
 
 /// 比較子の組の暗黙の上限 (版, 包含か) を列挙する。
 ///
@@ -19,7 +19,7 @@ pub(super) fn implicit_upper_bounds(raw: &str, language: Language) -> Vec<(Strin
         language,
         Language::Node | Language::Php | Language::Rust | Language::Ruby
     ) || raw.contains('|')
-        || has_hyphen_range(raw)
+        || has_hyphen_separator(raw)
     {
         return Vec::new();
     }
@@ -92,13 +92,6 @@ fn comparators(raw: &str) -> Vec<Comparator<'_>> {
 
 fn is_version_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'*' | b'+' | b'-' | b'_')
-}
-
-/// ハイフンの範囲 (`1.2.3 - 2.3.4`) を含むか。npm と Composer はハイフンの前後に空白が要る。
-fn has_hyphen_range(raw: &str) -> bool {
-    raw.as_bytes().windows(3).any(|window| {
-        window[0].is_ascii_whitespace() && window[1] == b'-' && window[2].is_ascii_whitespace()
-    })
 }
 
 /// 版の数値の要素

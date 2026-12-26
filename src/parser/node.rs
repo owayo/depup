@@ -5,13 +5,13 @@
 //! - キャレット: `^1.2.3`, `^1.2`, `^1`
 //! - チルダ: `~1.2.3`, `~1.2`, `~1`
 //! - 比較演算子: `>=1.2.3`, `>1.2.3`, `<=1.2.3`, `<1.2.3`
-//! - ワイルドカード: `1.x`, `1.2.*`, `^1.x`, `~1.2.x` (caret/tilde + x-range)
+//! - ワイルドカード: `1.x`, `1.2.*`, `^1.x`, `~1.2.x`, `>=1.x`
 //! - レンジ: `>=1.0.0 <2.0.0`, `1.2 <2.0.0`, `1.0.0 - 2.0.0`, `^1 || ^2`
 
-use crate::domain::{Language, VersionSpec, VersionSpecKind, range_lower_bound_version};
-use crate::parser::{
-    VersionParser, anchored_op_pattern, is_fully_floating_wildcard, operator_prefix,
+use crate::domain::{
+    Language, VersionSpec, VersionSpecKind, range_lower_bound_version, wildcard_prefix,
 };
+use crate::parser::VersionParser;
 use regex::Regex;
 use semver::Version;
 use std::sync::LazyLock;
@@ -75,32 +75,9 @@ fn normalize_valid_version(version: &str) -> Option<String> {
 // node-semver の prerelease (`-...`) と build metadata (`+...`) は同時に出現することがある
 // (例: `1.2.3-rc.1+build123`)
 const NODE_VERSION_PATTERN: &str = r"v?\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?";
-const NODE_VERSION_OR_X_PATTERN: &str = r"v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?";
-static CARET_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&anchored_op_pattern(r"\^", NODE_VERSION_PATTERN)).unwrap());
-static TILDE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&anchored_op_pattern(r"~>?", NODE_VERSION_PATTERN)).unwrap());
-static GTE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&anchored_op_pattern(r">=", NODE_VERSION_PATTERN)).unwrap());
-static GT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&anchored_op_pattern(r">", NODE_VERSION_PATTERN)).unwrap());
-static LTE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&anchored_op_pattern(r"<=", NODE_VERSION_PATTERN)).unwrap());
-static LT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&anchored_op_pattern(r"<", NODE_VERSION_PATTERN)).unwrap());
-static EQUAL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&anchored_op_pattern(r"=", NODE_VERSION_PATTERN)).unwrap());
-static EXACT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^({NODE_VERSION_PATTERN})$")).unwrap());
-static WILDCARD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:=\s*)?(?:v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2}|\*)$").unwrap()
-});
-// `^1.x` / `~1.2.*` のような caret/tilde + x-range。
-// `^1` / `^1.2.3` は先に CARET_RE / TILDE_RE が消費するため、ここに到達するのは
-// ワイルドカード文字 (x/X/*) を含むものだけ。
-static CARET_TILDE_WILDCARD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\^|~>?)\s*v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2}$").unwrap()
-});
+// 数値から始まり、ワイルドカードの後ろはワイルドカードだけを許す。
+// node-semver が後ろの数値を無視する `1.x.3` や、更新する桁のない `*` は対象外。
+const X_RANGE_PATTERN: &str = r"v?[0-9]+(?:\.[0-9]+\.[xX*]|\.[xX*](?:\.[xX*])?)";
 static RANGE_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(NODE_VERSION_PATTERN).unwrap());
 // node-semver の hyphen range は両端が裸の version でなければならない
@@ -108,18 +85,14 @@ static RANGE_TOKEN_RE: LazyLock<Regex> =
 // `^1.0 - 2.0` / `~1.0 - 2.0` / `>=1.0 - 2.0` のような演算子付き端点は node-semver 仕様上 invalid。
 // 単に `" - "` で contains 判定すると過受理して壊れた制約を Range として書き換える可能性があるため、
 // 両端を裸トークンに限定して全体一致を要求する。
-// XRANGEPLAIN の各セグメントは `XRANGEIDENTIFIER = nr|x|X|*` なので `1.x - 2.x` のような
-// x-range 端点も仕様上 valid。数値限定にすると該当依存が Skip 行にも出ず無言で消えるため、
-// パターンは x/X/* を含む NODE_VERSION_OR_X_PATTERN 側を使う。
 static HYPHEN_RANGE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"^\s*({NODE_VERSION_OR_X_PATTERN})\s+-\s+({NODE_VERSION_OR_X_PATTERN})\s*$"
-    ))
-    .unwrap()
+    let endpoint = format!(r"({NODE_VERSION_PATTERN}|{X_RANGE_PATTERN})");
+    Regex::new(&format!(r"^{endpoint}\s+-\s+{endpoint}$")).unwrap()
 });
+// 単独の指定と比較子の組で演算子・版の文法を共有する。
 static SIMPLE_RANGE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^(?:>=|>|<=|<|=|\^|~)?\s*{NODE_VERSION_OR_X_PATTERN}$"
+        r"^(>=|>|<=|<|=|\^|~>?)?\s*({NODE_VERSION_PATTERN}|{X_RANGE_PATTERN})$"
     ))
     .unwrap()
 });
@@ -131,31 +104,14 @@ fn extract_first_version(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-/// hyphen range の端点 1 個が裸トークンとして valid かを判定する。
-/// x-range 端点 (`1.x`) は node-semver 仕様上 valid だが、depup は完全浮動
-/// (`*`) とワイルドカード後の数値セグメント (`1.x.3`) を他経路と同様に弾く。
-fn is_valid_hyphen_endpoint(endpoint: &str) -> bool {
-    let body = endpoint.trim();
-    let body = body.strip_prefix(['v', 'V']).unwrap_or(body);
-
-    if body.contains(['x', 'X', '*']) {
-        !is_fully_floating_wildcard(body) && !has_digit_after_wildcard(body)
-    } else {
-        normalize_valid_version(body).is_some()
-    }
+fn normalize_endpoint(endpoint: &str) -> Option<String> {
+    normalize_valid_version(wildcard_prefix(endpoint).unwrap_or(endpoint))
 }
 
 fn has_hyphen_range(raw: &str) -> bool {
-    // `A - B` の両端をそれぞれ検証する。`range_versions_are_valid` は数値トークンしか
-    // 見ないため、x-range 端点を許すようになった今は端点単位の判定が必要。
-    // 区切りは node-semver 仕様どおり `\s+-\s+` (空白は 1 個とは限らない) なので、
-    // 端点は文字列分割ではなく正規表現のキャプチャから取る。
-    HYPHEN_RANGE_RE
-        .captures(raw)
-        .and_then(|caps| Some((caps.get(1)?, caps.get(2)?)))
-        .is_some_and(|(lower, upper)| {
-            is_valid_hyphen_endpoint(lower.as_str()) && is_valid_hyphen_endpoint(upper.as_str())
-        })
+    HYPHEN_RANGE_RE.captures(raw).is_some_and(|caps| {
+        normalize_endpoint(&caps[1]).is_some() && normalize_endpoint(&caps[2]).is_some()
+    })
 }
 
 fn normalize_comparator_tokens(raw: &str) -> Option<Vec<String>> {
@@ -163,7 +119,7 @@ fn normalize_comparator_tokens(raw: &str) -> Option<Vec<String>> {
     let mut iter = raw.split_whitespace();
 
     while let Some(token) = iter.next() {
-        if matches!(token, ">=" | ">" | "<=" | "<" | "=" | "^" | "~") {
+        if matches!(token, ">=" | ">" | "<=" | "<" | "=" | "^" | "~" | "~>") {
             let version = iter.next()?;
             tokens.push(format!("{token}{version}"));
         } else {
@@ -194,103 +150,25 @@ fn has_compound_range(raw: &str) -> bool {
 }
 
 fn is_simple_range_token(token: &str) -> bool {
-    let token = token.trim();
-    if !SIMPLE_RANGE_TOKEN_RE.is_match(token) {
-        return false;
-    }
-
-    let body = token
-        .strip_prefix(">=")
-        .or_else(|| token.strip_prefix("<="))
-        .or_else(|| token.strip_prefix('>'))
-        .or_else(|| token.strip_prefix('<'))
-        .or_else(|| token.strip_prefix('='))
-        .or_else(|| token.strip_prefix('^'))
-        .or_else(|| token.strip_prefix('~'))
-        .unwrap_or(token)
-        .trim();
-    let body = body.strip_prefix(['v', 'V']).unwrap_or(body);
-
-    if body.contains(['x', 'X', '*']) {
-        !is_fully_floating_wildcard(body) && !has_digit_after_wildcard(body)
-    } else {
-        normalize_valid_version(body).is_some()
-    }
+    SIMPLE_RANGE_TOKEN_RE
+        .captures(token)
+        .is_some_and(|caps| normalize_endpoint(&caps[2]).is_some())
 }
 
 fn has_multi_comparator(raw: &str) -> bool {
     let Some(tokens) = normalize_comparator_tokens(raw) else {
         return false;
     };
-
-    if !tokens.iter().all(|token| is_simple_range_token(token)) {
+    if tokens.len() < 2 || !tokens.iter().all(|token| is_simple_range_token(token)) {
         return false;
     }
-
-    let mut comparator_count = 0usize;
-    let mut simple_count = 0usize;
-    let mut has_bound_operator = false;
-
-    for token in tokens {
-        if token.starts_with(">=")
-            || token.starts_with('>')
-            || token.starts_with("<=")
-            || token.starts_with('<')
-            || token.starts_with('^')
-            || token.starts_with('~')
-        {
-            comparator_count += 1;
-        }
-        if token.starts_with(">=")
-            || token.starts_with('>')
-            || token.starts_with("<=")
-            || token.starts_with('<')
-        {
-            has_bound_operator = true;
-        }
-        if is_simple_range_token(&token) {
-            simple_count += 1;
-        }
-    }
-
-    comparator_count >= 2 || (has_bound_operator && simple_count >= 2)
-}
-
-/// ワイルドカードより後に数値があれば、自動更新から外す。
-/// node-semver は `1.x.3` を `1.x` と解決するため、末尾の 3 に対応する更新先はない。
-fn has_digit_after_wildcard(body: &str) -> bool {
-    let mut seen_wildcard = false;
-    for segment in body.split('.') {
-        if segment.contains(['x', 'X', '*']) {
-            seen_wildcard = true;
-        } else if seen_wildcard && segment.chars().all(|ch| ch.is_ascii_digit()) {
-            return true;
-        }
-    }
-    false
-}
-
-/// ワイルドカード指定の共通末尾処理。caret/tilde 付き (`^1.x`) と裸 (`1.x`) の
-/// 両経路が共用する。`body` は呼び出し側で `^` / `~` などの演算子を剥がした後の
-/// 文字列を渡す (先頭の `v` / `V` はここで剥がす)。
-fn build_wildcard_spec(trimmed: &str, body: &str) -> Option<VersionSpec> {
-    // `^x` / `~*` / `x.x` のような完全浮動指定は意味を変えないため更新対象にしない
-    // (version が空の Wildcard を作ると phantom update の原因になる)
-    if is_fully_floating_wildcard(body) {
-        return None;
-    }
-    // `1.x.3` / `^x.0.0` のように一度ワイルドカードが出た後に数値セグメントが続く形は
-    // node-semver が無視する後続の数値を、更新する桁として扱わない。
-    // 誤って受理して `version="0.0.0"` のような捏造値で比較されるのを防ぐためここで弾く。
-    let body = body.strip_prefix(['v', 'V']).unwrap_or(body);
-    if has_digit_after_wildcard(body) {
-        return None;
-    }
-    Some(VersionSpec::new(
-        VersionSpecKind::Wildcard,
-        trimmed,
-        extract_first_version(trimmed),
-    ))
+    // 比較演算子と裸の版の組、または ^ と ~ の比較子が複数並ぶ組を受け付ける。
+    tokens.iter().any(|token| token.starts_with(['<', '>']))
+        || tokens
+            .iter()
+            .filter(|token| token.starts_with(['^', '~']))
+            .count()
+            >= 2
 }
 
 impl VersionParser for NodeVersionParser {
@@ -312,155 +190,45 @@ impl VersionParser for NodeVersionParser {
 }
 
 fn parse_spec(version_str: &str) -> Option<VersionSpec> {
-    {
-        let trimmed = version_str.trim();
-
-        if trimmed.is_empty() {
-            return None;
-        }
-
-        // ` - ` を含むが両端が裸 version になっていない `^1.0 - 2.0` / `>=1.0 - 2.0` 等は
-        // node-semver 仕様上 invalid。has_multi_comparator が `-` を独立 token として
-        // 数えないため、`>=1.0 - 2.0` のような形式は comparator set として誤受理する。
-        // 先んじてここで拒否することで過受理を防ぐ。
-        if trimmed.contains(" - ") && !HYPHEN_RANGE_RE.is_match(trimmed) {
-            return None;
-        }
-
-        // 比較演算子を複数含む複合レンジを先に判定する
-        if has_compound_range(trimmed) || has_multi_comparator(trimmed) {
-            // 比較基準は記述順に依存せず包含下限を採用する
-            // (`<1.5 >=1.2.2` でも下限 `1.2.2` を基準にし、更新の取りこぼしを防ぐ)。
-            return Some(VersionSpec::new(
-                VersionSpecKind::Range,
-                trimmed,
-                range_lower_bound_version(trimmed)
-                    .and_then(|v| normalize_valid_version(&v))
-                    .unwrap_or_else(|| extract_first_version(trimmed)),
-            ));
-        }
-
-        // Caret レンジ
-        if let Some(caps) = CARET_RE.captures(trimmed) {
-            let version = normalize_valid_version(caps.get(1)?.as_str())?;
-            return Some(
-                VersionSpec::new(VersionSpecKind::Caret, trimmed, version)
-                    .with_prefix(operator_prefix(trimmed, "^")),
-            );
-        }
-
-        // Tilde レンジ
-        if let Some(caps) = TILDE_RE.captures(trimmed) {
-            let version = normalize_valid_version(caps.get(1)?.as_str())?;
-            let operator = if trimmed.starts_with("~>") { "~>" } else { "~" };
-            return Some(
-                VersionSpec::new(VersionSpecKind::Tilde, trimmed, version)
-                    .with_prefix(operator_prefix(trimmed, operator)),
-            );
-        }
-
-        // 以上
-        if let Some(caps) = GTE_RE.captures(trimmed) {
-            let version = normalize_valid_version(caps.get(1)?.as_str())?;
-            return Some(
-                VersionSpec::new(VersionSpecKind::GreaterOrEqual, trimmed, version)
-                    .with_prefix(operator_prefix(trimmed, ">=")),
-            );
-        }
-
-        // より大きい
-        if let Some(caps) = GT_RE.captures(trimmed) {
-            let version = normalize_valid_version(caps.get(1)?.as_str())?;
-            return Some(
-                VersionSpec::new(VersionSpecKind::Greater, trimmed, version)
-                    .with_prefix(operator_prefix(trimmed, ">")),
-            );
-        }
-
-        // 以下
-        if let Some(caps) = LTE_RE.captures(trimmed) {
-            let version = normalize_valid_version(caps.get(1)?.as_str())?;
-            return Some(
-                VersionSpec::new(VersionSpecKind::LessOrEqual, trimmed, version)
-                    .with_prefix(operator_prefix(trimmed, "<=")),
-            );
-        }
-
-        // より小さい
-        if let Some(caps) = LT_RE.captures(trimmed) {
-            let version = normalize_valid_version(caps.get(1)?.as_str())?;
-            return Some(
-                VersionSpec::new(VersionSpecKind::Less, trimmed, version)
-                    .with_prefix(operator_prefix(trimmed, "<")),
-            );
-        }
-
-        if let Some(caps) = EQUAL_RE.captures(trimmed) {
-            let raw_version = caps.get(1)?.as_str();
-            let version = normalize_valid_version(raw_version)?;
-            if raw_version.matches('.').count() >= 2 {
-                return Some(
-                    VersionSpec::new(VersionSpecKind::Exact, trimmed, version)
-                        .with_prefix(operator_prefix(trimmed, "=")),
-                );
-            }
-            return Some(VersionSpec::new(VersionSpecKind::Range, trimmed, version));
-        }
-
-        // `*` は完全な浮動指定なので更新対象にしない
-        if matches!(trimmed, "*" | "x" | "X") {
-            return None;
-        }
-
-        // `^1.x` / `~1.2.*` のような caret/tilde + x-range は、演算子を保持しつつ
-        // ワイルドカードとして形を保って更新する (例: `^1.x` → `^2.x`)。
-        // ワイルドカード文字を含む場合のみ対象とし、`^1`/`^1.2.3` は手前の
-        // CARET_RE/TILDE_RE で既に処理されている。
-        if CARET_TILDE_WILDCARD_RE.is_match(trimmed)
-            && (trimmed.contains('x') || trimmed.contains('X') || trimmed.contains('*'))
-        {
-            // ワイルドカード位置の検査は `^` / `~` を剥がした本体に対して行う
-            let body = trimmed
-                .strip_prefix("~>")
-                .unwrap_or(&trimmed[1..])
-                .trim_start();
-            return build_wildcard_spec(trimmed, body);
-        }
-
-        // `1.x` や `1.2.*` は形を保ったまま更新する
-        if WILDCARD_RE.is_match(trimmed)
-            && (trimmed.contains('x') || trimmed.contains('X') || trimmed.contains('*'))
-        {
-            // `=1.x` も node-semver の primitive として有効なので、
-            // ワイルドカード位置の検査では `=` を剥がした本体を使う。
-            let body = trimmed
-                .strip_prefix('=')
-                .map(str::trim_start)
-                .unwrap_or(trimmed);
-            return build_wildcard_spec(trimmed, body);
-        }
-
-        // 固定バージョンまたは部分指定
-        if let Some(caps) = EXACT_RE.captures(trimmed) {
-            let raw_version = caps.get(1)?.as_str();
-            let normalized = normalize_valid_version(raw_version)?;
-            if raw_version.matches('.').count() >= 2 {
-                return Some(VersionSpec::new(
-                    VersionSpecKind::Exact,
-                    trimmed,
-                    normalized,
-                ));
-            }
-            return Some(VersionSpec::new(
-                VersionSpecKind::Range,
-                trimmed,
-                normalized,
-            ));
-        }
-
-        // npm dist-tag (`latest` / `beta` 等) やその他解釈できない文字列は更新対象にしない
-        None
+    let raw = version_str.trim();
+    if let Some(caps) = SIMPLE_RANGE_TOKEN_RE.captures(raw) {
+        let operator = caps.get(1).map_or("", |m| m.as_str());
+        let endpoint = caps.get(2)?;
+        let body = endpoint.as_str();
+        let version = normalize_endpoint(body)?;
+        let kind = match operator {
+            // 厳密下限と上限だけの指定は、ワイルドカードを含んでも書き換えない。
+            ">" => VersionSpecKind::Greater,
+            "<" => VersionSpecKind::Less,
+            "<=" => VersionSpecKind::LessOrEqual,
+            _ if wildcard_prefix(body).is_some() => VersionSpecKind::Wildcard,
+            ">=" => VersionSpecKind::GreaterOrEqual,
+            "^" => VersionSpecKind::Caret,
+            "~" | "~>" => VersionSpecKind::Tilde,
+            _ if body.matches('.').count() < 2 => VersionSpecKind::Range,
+            _ => VersionSpecKind::Exact,
+        };
+        let spec = VersionSpec::new(kind, raw, version);
+        // 範囲とワイルドカードは元の指定全体から表記を復元する。
+        return Some(
+            if operator.is_empty()
+                || matches!(kind, VersionSpecKind::Range | VersionSpecKind::Wildcard)
+            {
+                spec
+            } else {
+                spec.with_prefix(&raw[..endpoint.start()])
+            },
+        );
     }
+
+    if !has_compound_range(raw) && !has_multi_comparator(raw) {
+        return None;
+    }
+    // 上限を先に書いた `<3 >=1.x` も書き換える側の下限から比較する。
+    let version = range_lower_bound_version(raw)
+        .and_then(|v| normalize_endpoint(&v))
+        .unwrap_or_else(|| extract_first_version(raw));
+    Some(VersionSpec::new(VersionSpecKind::Range, raw, version))
 }
 
 #[cfg(test)]
@@ -469,6 +237,49 @@ mod tests {
 
     fn parse(version: &str) -> Option<VersionSpec> {
         NodeVersionParser.parse(version)
+    }
+
+    #[test]
+    fn only_numeric_positions_can_be_wildcards() {
+        for raw in [
+            ">=1.0.0-next.1 <2",
+            "1.0.0-alpha.x - 2.x",
+            ">=1.0.0+build.x.1 <2",
+            ">=1.0.0 <2.0.0-next.1",
+        ] {
+            let spec = parse(raw).expect(raw);
+            assert_eq!(spec.kind, VersionSpecKind::Range);
+            assert_eq!(
+                spec.try_format_updated("1.5.0").as_deref(),
+                Some(raw.replacen(&spec.version, "1.5.0", 1).as_str()),
+                "{raw}"
+            );
+        }
+        for raw in [
+            ">=*",
+            ">=x.x",
+            ">=01.x",
+            ">=1.x.3",
+            ">=1.2.x.x",
+            ">=1.x.3 <2",
+            ">=1.0.0-next.01 <2",
+            "1.0.0+build.x - 2.0.0-next.01",
+        ] {
+            assert!(parse(raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn wildcard_comparisons_without_an_inclusive_lower_bound_are_read_only() {
+        for (raw, kind) in [
+            (">1.x", VersionSpecKind::Greater),
+            ("< v1.X", VersionSpecKind::Less),
+            ("<=1.2.*", VersionSpecKind::LessOrEqual),
+        ] {
+            let spec = parse(raw).expect(raw);
+            assert_eq!(spec.kind, kind);
+            assert!(spec.try_format_updated("2.3.4").is_none(), "{raw}");
+        }
     }
 
     /// 回帰テスト (#165): 比較子の組の包含下限の部分版の `=` も x-range なので、書き換えで

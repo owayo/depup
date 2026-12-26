@@ -49,7 +49,7 @@ Node.js や Python、Rust、NuGet など、複数言語のマニフェストを 
 | 複数言語の更新 | 複数言語の依存と mise のツールを 1 回で更新します。NuGet パッケージや `package.json` の Bun カタログにも対応します。 |
 | GitHub Actions | [`--github-actions`](docs/ecosystems.ja.md#github-actions) で、`uses` は同一メジャーのコミット SHA に、ジョブとサービスで使う Docker Hub の公開イメージは SHA-256 ダイジェストに固定します。次回以降も待機期間を満たすものを更新できます。 |
 | Git サブモジュール | [`--submodules`](docs/ecosystems.ja.md#git-サブモジュール) は既定でブランチの先端を追跡します。`--submodule-tags` を加えると最新の番号付きタグを追跡します。 |
-| バージョン制約 | 固定版はデフォルトで維持します。範囲指定の演算子や、プレリリースとパッチの修飾子を含む上限、Cargo の `= 1.*` の形も保ちます。 |
+| バージョン制約 | 固定版はデフォルトで維持します。演算子やプレリリース・パッチの修飾子を含む上限、npm の `>=1.x` や Cargo の `= 1.*` などのワイルドカード表記も保ちます。 |
 | モノレポ | `.depup`、Cargo・pnpm・Go の workspace、Gradle のマルチプロジェクト、ネストした install、Tauri プロジェクトに対応します。 |
 | 出力形式 | 公開日を色付きのテキストで表示し、JSON や diff でも出力できます。 |
 

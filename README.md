@@ -49,7 +49,7 @@ Add `--install` to run each project's package manager and audit the resolved ver
 | Multi-language updates | Updates dependencies across ecosystems in one run, including NuGet packages, Bun catalogs in `package.json`, and mise tools. |
 | GitHub Actions | [`--github-actions`](docs/ecosystems.md#github-actions) pins `uses` to a commit in the same major and public Docker Hub job and service images to SHA-256 digests. Run it again to refresh pins after the cooldown. |
 | Git submodules | [`--submodules`](docs/ecosystems.md#git-submodules) follows the tracking branch by default. Add `--submodule-tags` to follow the latest numbered tag. |
-| Version constraints | Keeps intentional pins by default. Preserves range operators and upper bounds, including prerelease and patch qualifiers, and Cargo wildcard notation such as `= 1.*`. |
+| Version constraints | Keeps intentional pins by default. Preserves operators, upper bounds with prerelease or patch qualifiers, and wildcard notation such as npm's `>=1.x` and Cargo's `= 1.*`. |
 | Monorepos | Supports `.depup`, Cargo, pnpm and Go workspaces, Gradle multi-project builds, nested installs, and Tauri projects. |
 | Output formats | Shows release dates in colored text and supports JSON and diffs. |
 

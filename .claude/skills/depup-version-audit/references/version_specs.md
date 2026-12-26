@@ -34,7 +34,8 @@
 | Greater | `>1.2.3` | 超過 | Greater |
 | Less or equal | `<=1.2.3` | 以下 | LessOrEqual |
 | Less | `<1.2.3` | 未満 | Less |
-| Wildcard | `*`, `1.x`, `1.2.*`, `1.X` | ワイルドカード | Wildcard |
+| Wildcard | `1.x`, `1.2.*`, `1.X`, `>=1.x` | 数値部分のワイルドカード | Wildcard（単独の `*` は対象外） |
+| 比較付きの x-range | `>1.x`, `<2.x`, `<=2.x` | 包含下限がない単独の比較 | Greater / Less / LessOrEqual（書き換えない） |
 | Hyphen range | `1.0.0 - 2.0.0` | ハイフン範囲 | Range |
 | OR range | `^1 \|\| ^2` | OR 結合 | Range |
 | Comparator set | `>=1.0.0 <2.0.0` | AND 結合 | Range |
@@ -392,3 +393,33 @@ Node の上記の取りこぼしと各言語の意図的なスキップは、今
 | [Composer](https://getcomposer.org/doc/articles/versions.md) | exact、caret、tilde、wildcard、比較、hyphen、stability flag に対応。OR・除外・inline alias は自動書き換えの対象外。 |
 | [Gradle](https://docs.gradle.org/current/userguide/dependency_versions.html) | exact、動的プレフィックス、Maven range、strict/prefer/reject、catalog を解析。latest・SNAPSHOT は浮動参照として保持する。 |
 | [Swift](https://docs.swift.org/package-manager/PackageDescription/PackageDescription.html) | GitHub URL の from、exact、upToNextMajor/Minor、開・閉範囲を扱う。branch・revision・path・registry の id は対象外。 |
+
+## 2026-12-26 の仕様監査
+
+### 対応済みの構文と自動更新の境界
+
+| 公式仕様 | 構文例と分類 | 対象外の例・制限 | 実装 |
+|---|---|---|---|
+| [npm](https://github.com/npm/node-semver#ranges) | `>=1.x` は Wildcard、`<3 ~> 1.2.X` は Range、`~>1.2` は Tilde | OR は書き換えない。単独の `>1.x`、`<2.x`、`<=2.x` は解析のみ | `src/parser/node.rs:192` |
+| [Python](https://packaging.python.org/en/latest/specifications/version-specifiers/) | `==1.2` は Exact、`~=1.2` と `==1.2.*` は Range。epoch と pre/post/dev を保持 | local 固定・除外指定は書き換えない | `src/parser/python.rs:238` |
+| [Cargo](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html) | `1.2` は Caret、`=1.2` は Range、`= 1.*` は Wildcard | path・別レジストリは公開版への更新対象外 | `src/parser/rust.rs:87` |
+| [Go](https://go.dev/ref/mod) | `v1.2.3`、疑似バージョン、`+incompatible` は Exact | replace に該当する require は更新しない | `src/parser/go.rs:35` |
+| [RubyGems](https://guides.rubygems.org/patterns/) | `~> 1.2` は Tilde、`< 3, ~> 1.2` は Range | 除外指定や私設 source は書き換えない | `src/parser/ruby.rs:139` |
+| [Composer](https://getcomposer.org/doc/articles/versions.md) | `^1.2` は Caret、`~1.2` は Tilde、`1.0 - 2.0` は Range | OR・除外指定・インラインエイリアスは書き換えない | `src/parser/php.rs:166` |
+| [Gradle](https://docs.gradle.org/current/userguide/dependency_versions.html) | `1.2.+` は Wildcard、`[1,2)` は Range、`1.2.3!!` は Exact | latest と SNAPSHOT は保持 | `src/parser/java.rs:87` |
+| [SwiftPM](https://docs.swift.org/package-manager/PackageDescription/PackageDescription.html) | 単独の版は Exact。マニフェストで from・exact・開閉範囲を区別 | branch・revision・path・レジストリの id は対象外 | `src/manifest/package_swift.rs:306` |
+| [NuGet](https://learn.microsoft.com/en-us/nuget/concepts/package-versioning) | MSBuild の `1.2.3` は GreaterOrEqual、`[1.2.3]` は Exact | 範囲・浮動版・プロパティ参照は保持 | `src/parser/nuget.rs:46` |
+| [mise](https://mise.jdx.dev/dev-tools/) | `22` は Prefix、`22.1.0` は Exact | latest・system・ref・path は対象外 | `src/parser/mise.rs:123` |
+
+### 実害を再現して修正した箇所
+
+- `>=1.x` を検出できず、`<3 >=1.x` は上限の 3 を比較基準にしていた。下限を 1.0.0 に正規化し、2.3.4 を選んだら `<3 >=2.x` と書く。
+- `>=1.0.0-next.1 <2` は next の x で解析に失敗し、`<1.0.0-rc.x` は末尾の x を落としていた。数値部だけでワイルドカードを判定し、`rc.2` が `rc.x` より前であることを確認した。
+- 比較子の組の `~>` とタブで区切ったハイフン範囲を、書き戻しまで同じ規則で扱う。Gemfile の `'< 3', '~> 1.2'` も元の引数と桁数を保つ。
+
+`tests/version_range_audit.rs` ではマニフェストの読み取りから再実行まで確認する。
+`src/parser/node.rs` の単体テストでは完全浮動、先頭ゼロ、不正なプレリリース識別子も検証する。
+
+### 未対応のまま残す軽微な形式
+
+npm の `1.x.3` はワイルドカード以降の数値を node-semver が無視する。どの桁を更新すべきか決められないため、従来どおり対象外とする。

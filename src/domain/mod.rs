@@ -32,7 +32,7 @@ pub use update_result::{
     AgeWaitingVersion, CargoRequirementConflict, OsvBlocked, SkipReason, UpdateCancellation,
     UpdateResult,
 };
-pub(crate) use version_spec::is_partial_release;
 pub use version_spec::{
     VersionSpec, VersionSpecKind, range_lower_bound_span, range_lower_bound_version,
 };
+pub(crate) use version_spec::{has_hyphen_separator, is_partial_release, wildcard_prefix};

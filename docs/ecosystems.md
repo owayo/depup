@@ -142,7 +142,9 @@ For `package.json` (including Bun catalogs) and `composer.json`, JSON-escaped se
 
 ### Node.js
 
-npm accepts `~> 1.2.X` as a tilde range. depup preserves the operator, spacing, and wildcard when updating it (for example, to `~> 2.3.X`).
+When updating an npm [x-range](https://github.com/npm/node-semver#ranges), depup keeps the operator, spacing, leading `v`, and wildcard spelling. With `2.3.4` available, `>=  v1.2.X` becomes `>=  v2.3.X`. An upper bound can come first. For example, `<3 >=1.x` becomes `<3 >=2.x` even if `3.0.0` is available. depup recognizes standalone `>1.x`, `<2.x`, and `<=2.x` but leaves them unchanged because they have no inclusive lower bound.
+
+Only a wildcard in the numeric part of a version counts. In `>=1.0.0-next.1 <1.0.0-rc.x`, both `next.1` and `rc.x` are prerelease labels. An `x` in build metadata such as `+build.x.1` also belongs to the label.
 
 In `package.json`, depup updates `dependencies`, `devDependencies`, `peerDependencies`, and `optionalDependencies`; `overrides` and other sections are left untouched.
 
@@ -150,7 +152,7 @@ Dependencies that the project configures to come from a registry other than the 
 
 Versions with a non-empty `deprecated` message in npm registry metadata are excluded from update candidates, including prereleases and versions referenced by `latest`. An empty message clears deprecation. For non-string values, the flag follows npm's JavaScript truthiness (`null`, `false`, and zero are not deprecated). If no eligible version remains, depup skips the dependency and leaves its current version unchanged. If registry filtering removes every version, the existing skip reason is `fetch failed: no versions available`; this skip does not change the exit code.
 
-depup accepts the node-semver-compatible legacy tilde spelling `~>1.2.3` and preserves `~>` when updating.
+depup accepts the legacy tilde spelling `~>` on its own and in comparator sets. It keeps the number of written segments in `~>1.2 <3` and the wildcard in `~> 1.2.X <3`. In `>=1.2.0 ~> 1.2.x`, only the first lower bound moves, so the second comparator still limits updates to the 1.2 series.
 
 For npm partial comparators, `=1.2` and `=1` follow node-semver's partial-version rules instead of being treated as pinned exact versions: in node-semver, `=1.2` means any 1.2.x (`>=1.2.0 <1.3.0`). depup keeps the `=` operator and updates only the visible segment shape (`=1.2` → `=2.3`, `=1` → `=2`).
 
@@ -294,6 +296,8 @@ Quoted `go.mod` module paths and versions, such as `require "golang.org/x/text" 
 `go.mod` updates preserve the original LF or CRLF line endings in both single-line and block `require` declarations.
 
 ### Ruby
+
+When a Gemfile pairs `~>` with an explicit upper bound, depup keeps the number of segments in the lower bound. For example, selecting `2.3.4` changes `gem 'example', '< 3', '~> 1.2'` to `gem 'example', '< 3', '~> 2.3'`.
 
 Gemfile declarations can use either the common Ruby DSL form (`gem "rack", "~> 3.0"`) or parenthesized method-call form (`gem("rack", "~> 3.0")`). Both forms are parsed and updated while preserving the original call style. When the same gem is declared in multiple places (for example both at the top level and inside a `group :test` block), depup refuses the ambiguous write.
 
