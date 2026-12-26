@@ -109,7 +109,7 @@ fn parse_release_age_value(value: &str) -> Option<Duration> {
 /// `=` の無い行の値は `true`。以前は最初の行の `=` の後ろをそのまま値にしていたので、
 /// `minimum-release-age=10080 # one week` を解釈できず、2 行あると pnpm と逆に最初の行を
 /// 採っていた (#167)。
-fn npmrc_value(content: &str, key: &str) -> Option<String> {
+pub(super) fn npmrc_value(content: &str, key: &str) -> Option<String> {
     let mut value = None;
     let mut in_section = false;
     for line in content.split(['\r', '\n']) {

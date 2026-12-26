@@ -1,9 +1,13 @@
 //! PM 自身の明示的な cooldown を、depup の既定値で弱めない。
 
 use crate::domain::{Language, checked_age};
-use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod cargo;
+mod node;
+mod pip;
 
 pub(crate) fn native_min_age(
     language: Language,
@@ -12,6 +16,8 @@ pub(crate) fn native_min_age(
     include_user_settings: bool,
 ) -> Result<Option<Duration>, String> {
     let env_key = match language {
+        Language::Rust => return cargo::min_age(dir),
+        Language::Node => return node::min_age(dir, now),
         Language::Python => "UV_EXCLUDE_NEWER",
         Language::Mise => "MISE_MINIMUM_RELEASE_AGE",
         _ => return Ok(None),
@@ -58,11 +64,65 @@ pub(crate) fn native_min_age(
     if include_user_settings && let Ok(value) = std::env::var(env_key) {
         values.push(value);
     }
-    values.into_iter().try_fold(None, |age, value| {
+    let pip_age = if language == Language::Python {
+        pip::min_age(dir, now)?
+    } else {
+        None
+    };
+    values.into_iter().try_fold(pip_age, |age, value| {
         parse_cutoff_age(&value, now)
             .map(|next| age.max(next))
             .map_err(|error| format!("{env_key}/native age setting: {error}"))
     })
+}
+
+fn read_env(key: &str) -> Result<Option<String>, String> {
+    std::env::var_os(key)
+        .map(|raw| raw.into_string().map_err(|_| format!("invalid {key}")))
+        .transpose()
+}
+
+// 設定には認証情報が含まれうるため、解析エラーに入力行や値を含めない。
+fn read_setting(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
+        Ok(_) => {}
+    }
+    let mut text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    Ok(Some(text))
+}
+
+// オフセットを省いた日時は現地時刻。日だけを指定すると npm は UTC、pip は現地時刻。
+fn absolute_age(value: &str, now: DateTime<Utc>, date_is_utc: bool) -> Option<Duration> {
+    let cutoff = value.parse::<DateTime<Utc>>().ok().or_else(|| {
+        let naive = if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+            let midnight = date.and_hms_opt(0, 0, 0)?;
+            if date_is_utc {
+                return Some(midnight.and_utc());
+            }
+            midnight
+        } else {
+            [
+                "%Y-%m-%dT%H:%M:%S%.f",
+                "%Y-%m-%dT%H:%M",
+                "%Y-%m-%d %H:%M:%S%.f",
+            ]
+            .into_iter()
+            .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())?
+        };
+        Some(
+            Local
+                .from_local_datetime(&naive)
+                .earliest()?
+                .with_timezone(&Utc),
+        )
+    })?;
+    Some((now - cutoff).to_std().unwrap_or_default())
 }
 
 /// 別のインデックスやパス依存に PyPI 用の例外を注入しない。
@@ -397,6 +457,38 @@ fn parse_cutoff_age(value: &str, now: DateTime<Utc>) -> Result<Option<Duration>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_constraints_are_inherited_from_the_project() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let child = dir.join("member");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[registry]\nglobal-min-publish-age = '30 days'\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".npmrc"), "min-release-age=21\n").unwrap();
+        std::fs::write(dir.join(".yarnrc.yml"), "npmMinimalAgeGate: '14d'\n").unwrap();
+        std::fs::write(dir.join("pip.conf"), "[install]\nuploaded-prior-to=P28D\n").unwrap();
+        let now = "2026-10-04T00:00:00Z".parse().unwrap();
+        // 利用者のホームや環境変数から独立した設定の組を渡す。
+        let scopes = || child.ancestors().take(2);
+        let days = |n: u64| Some(Duration::from_secs(n * 86400));
+        assert_eq!(
+            cargo::resolve(scopes().map(|d| d.join(".cargo")), None, None).unwrap(),
+            days(30)
+        );
+        assert_eq!(node::resolve(scopes(), now).unwrap(), days(21));
+        let files = || scopes().map(|d| d.join("pip.conf"));
+        assert_eq!(pip::resolve(files(), None, now).unwrap(), days(28));
+        assert_eq!(pip::resolve(files(), Some("P35D"), now).unwrap(), days(35));
+        assert!(pip::resolve(files(), Some("bad"), now).is_err());
+        std::fs::write(child.join(".npmrc"), "min-release-age=bad\n").unwrap();
+        assert!(node::resolve(scopes(), now).is_err());
+    }
 
     #[test]
     fn ignoring_global_age_keeps_project_settings_in_ancestor_scans() {
