@@ -65,16 +65,19 @@ async fn update_submodules(
     );
 
     let config = root.join(".gitmodules");
-    match config.symlink_metadata() {
-        Ok(metadata) => ensure!(metadata.is_file(), ".gitmodules must be a regular file"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let mut paths = match config.symlink_metadata() {
+        Ok(metadata) => {
+            ensure!(metadata.is_file(), ".gitmodules must be a regular file");
+            submodule_paths(&root).await?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(error) => return Err(error.into()),
-    }
+    };
 
-    let paths = submodule_paths(&root).await?;
-    let filter = policy.filter;
+    paths.retain(|path, _| root.join(path).starts_with(&scope));
+    let filter = submodule_filter(policy.filter, &paths)?;
     for (path, key) in paths {
-        if !root.join(&path).starts_with(&scope) || !filter.should_process_package(&path) {
+        if !filter.should_process_package(&path) {
             continue;
         }
         let outcome = match update_one(&root, &key, &path, args, policy).await {
@@ -86,6 +89,41 @@ async fn update_submodules(
         results.push(SubmoduleResult { path, outcome });
     }
     Ok(())
+}
+
+// --exclude の入力ミスで意図しない更新をしないよう、最初の checkout より前に全指定を確認する。
+fn submodule_filter(
+    filter: &UpdateFilter,
+    paths: &BTreeMap<String, String>,
+) -> Result<UpdateFilter> {
+    let mut missing = Vec::new();
+    let mut normalize = |flag: &str, values: &[String]| {
+        values
+            .iter()
+            .map(|value| {
+                // Unix では '\' 自体がファイル名に使えるため、登録済みの表記を優先する。
+                if paths.contains_key(value) {
+                    return value.clone();
+                }
+                let path = value.replace('\\', "/");
+                let path = path.trim_start_matches("./").trim_end_matches('/');
+                if !paths.contains_key(path) {
+                    missing.push(format!("{flag} {value:?}"));
+                }
+                path.to_owned()
+            })
+            .collect()
+    };
+    let filter = filter
+        .clone()
+        .with_only(normalize("--only", &filter.only))
+        .with_exclude(normalize("--exclude", &filter.exclude));
+    ensure!(
+        missing.is_empty(),
+        "no matching submodule in the target directory for {}",
+        missing.join(", ")
+    );
+    Ok(filter)
 }
 
 async fn submodule_paths(root: &Path) -> Result<BTreeMap<String, String>> {

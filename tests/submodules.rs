@@ -163,6 +163,74 @@ PATH="$ORIGINAL_PATH" exec git "$@"
 }
 
 #[test]
+fn submodule_filters_accept_shell_path_spellings() {
+    let fixture = Fixture::new();
+    for (flag, value, expected) in [
+        ("--only", r".\third_party\test module\", SUBMODULE),
+        ("--exclude", "./third_party/test module/", OTHER),
+        ("--exclude", r"vendor\other", SUBMODULE),
+    ] {
+        let preview = fixture.json(&["--no-age", "--dry-run", flag, value], 0);
+        assert_eq!(preview["summary"]["updates"], 1);
+        assert_eq!(preview["submodules"][0]["path"], expected);
+    }
+
+    let held = fixture.json(
+        &[
+            "--dry-run",
+            "--age",
+            "1w",
+            "--only",
+            "./third_party/test module/",
+        ],
+        0,
+    );
+    assert_eq!(held["summary"]["skips"], 1);
+    assert_eq!(held["submodules"][0]["path"], SUBMODULE);
+    assert!(
+        held["submodules"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("age")
+    );
+}
+
+#[test]
+fn unmatched_filters_abort_before_any_submodule_is_updated() {
+    let fixture = Fixture::new();
+    let invalid = fixture.json(
+        &[
+            "--no-age",
+            "--only",
+            SUBMODULE,
+            "--only",
+            "missing/path",
+            "--exclude",
+            "vendor/typo",
+        ],
+        2,
+    );
+    let error = invalid["errors"][0].as_str().unwrap();
+    assert!(error.contains("no matching submodule"), "{error}");
+    assert!(error.contains("--only \"missing/path\""), "{error}");
+    assert!(error.contains("--exclude \"vendor/typo\""), "{error}");
+    assert_eq!(invalid["summary"]["updates"], 0);
+
+    fixture.json(&["--no-age", "--exclude", "vendor/typo"], 2);
+    assert_eq!(fixture.head(SUBMODULE), fixture.old);
+    assert_eq!(fixture.head(OTHER), fixture.old);
+
+    // 対象ディレクトリの外や .gitmodules のないリポジトリでも、未一致を見逃さない。
+    fixture.json(
+        &["--no-age", "--dry-run", "third_party", "--only", OTHER],
+        2,
+    );
+    let empty = fixture.upstream.to_str().unwrap();
+    fixture.json(&["--no-age", "--dry-run", empty, "--only", SUBMODULE], 2);
+    fixture.json(&["--no-age", "--dry-run", empty], 0);
+}
+
+#[test]
 fn preview_and_update_gitlinks_in_a_subdirectory_without_staging() {
     let fixture = Fixture::new();
     let modules = fs::read(fixture.parent.join(".gitmodules")).unwrap();
