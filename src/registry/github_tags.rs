@@ -29,11 +29,12 @@ const GITHUB_API_URL: &str = "https://api.github.com";
 /// 1 ページあたりのタグ取得件数 (GitHub API の上限値)
 const TAGS_PER_PAGE: usize = 100;
 
-/// ページネーションで取得する最大ページ数 (安全弁)
-///
-/// per_page=100 なので最大 1000 タグまで取得する。巨大リポジトリで
-/// 無制限にページを辿ってレート制限を浪費しないための上限。
-const MAX_TAG_PAGES: usize = 10;
+/// Swift では多数のスナップショットの後に初めて番号のタグが現れることがある。
+/// 一覧を最後まで取得できないときの扱いと、API の消費を抑える上限を用途で分ける。
+enum TagConsumer {
+    Swift,
+    Actions,
+}
 
 /// タグ名から SPM が受理する semver バージョンを取り出す ('v' / 'V' プレフィックスは任意)
 ///
@@ -92,27 +93,6 @@ fn normalize_lenient_two_segment_core(version: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}.0{}", core, &version[core_end..]))
-}
-
-/// ページ取得ループが `MAX_TAG_PAGES` で打ち切られたかを判定する
-///
-/// `page` は 0 起点のページ番号、`has_next` は `Link` ヘッダに rel="next" があるか。
-fn is_page_limit_truncated(page: usize, has_next: bool) -> bool {
-    has_next && page + 1 == MAX_TAG_PAGES
-}
-
-/// タグ一覧がページ上限で打ち切られたことを伝える警告文を組み立てる
-///
-/// 無言で打ち切ると、1000 タグを超えるリポジトリで古い系列のタグが候補から静かに落ち、
-/// `--max-change patch` などで系列内に留まる依存が AlreadyLatest と誤判定される。
-/// ネットワーク越しの取りこぼしは利用者から見て「更新が無い」と区別がつかないため通知する。
-fn page_limit_warning(package: &str) -> String {
-    format!(
-        "⚠ {}: GitHub tag list truncated at {} pages ({} tags); older tags were not fetched",
-        package,
-        MAX_TAG_PAGES,
-        MAX_TAG_PAGES * TAGS_PER_PAGE
-    )
 }
 
 /// ある版に対して SPM が使うタグ
@@ -257,19 +237,20 @@ impl GitHubTagsAdapter {
         }
     }
 
-    /// Swift と Actions は一覧取得とページ上限を共有する。タグの解釈は呼び出し側に任せる。
-    async fn list_tags<T: DeserializeOwned>(&self, package: &str) -> Result<Vec<T>, RegistryError> {
+    async fn list_tags<T: DeserializeOwned>(
+        &self,
+        package: &str,
+        consumer: TagConsumer,
+    ) -> Result<Vec<T>, RegistryError> {
         self.validate_package_name(package)?;
         let mut all = Vec::new();
         let mut url = self.build_url(package);
+        let max_pages = match consumer {
+            TagConsumer::Swift => 50,
+            TagConsumer::Actions => 10,
+        };
 
-        // 次ページが残ったままページ上限に達したか (取りこぼしの通知用)
-        let mut truncated = false;
-
-        // `Link` ヘッダの rel="next" を辿って全ページ取得する
-        // (per_page=100 の 1 ページのみだと 100 タグ超のリポジトリで最新タグを取り逃す)。
-        // 安全弁として最大 MAX_TAG_PAGES ページ (= 1000 タグ) まで。
-        for page in 0..MAX_TAG_PAGES {
+        for _ in 0..max_pages {
             let response = self.send(&url, package).await?;
             if let Some(error) = map_status_error(response.status(), package, self.registry_name())
             {
@@ -295,7 +276,6 @@ impl GitHubTagsAdapter {
 
             all.extend(tags);
 
-            truncated = is_page_limit_truncated(page, next_url.is_some());
             match next_url {
                 Some(next) if next.starts_with(&format!("{}/", self.api_url)) => url = next,
                 Some(_) => {
@@ -303,15 +283,22 @@ impl GitHubTagsAdapter {
                         self.invalid_response(package, "unexpected GitHub pagination URL".into())
                     );
                 }
-                None => break,
+                None => return Ok(all),
             }
         }
 
-        // ページ上限で打ち切った場合は取りこぼしを通知する (無言の切り捨てを避ける)
-        if truncated {
-            eprintln!("{}", page_limit_warning(package));
+        // 最終ページにも次のリンクがあった。タグの並び順から版の新旧は判断できない。
+        let message = format!(
+            "GitHub tag list truncated at {max_pages} pages ({} tags); additional tags were not fetched",
+            all.len()
+        );
+        match consumer {
+            TagConsumer::Swift => Err(self.invalid_response(package, message)),
+            TagConsumer::Actions => {
+                eprintln!("⚠ {package}: {message}");
+                Ok(all)
+            }
         }
-        Ok(all)
     }
 
     async fn annotated_date(
@@ -374,7 +361,7 @@ impl GitHubTagsAdapter {
         struct Commit {
             sha: String,
         }
-        self.list_tags::<Tag>(package)
+        self.list_tags::<Tag>(package, TagConsumer::Actions)
             .await?
             .into_iter()
             .map(|tag| {
@@ -757,7 +744,9 @@ impl RegistryAdapter for GitHubTagsAdapter {
     async fn fetch_versions(&self, package: &str) -> Result<Vec<VersionInfo>, RegistryError> {
         let mut versions = Vec::new();
         let mut tags_by_version = HashMap::new();
-        let tags = self.list_tags::<GitHubTag>(package).await?;
+        let tags = self
+            .list_tags::<GitHubTag>(package, TagConsumer::Swift)
+            .await?;
         collect_tag_versions(
             tags.into_iter().map(|tag| tag.name),
             &mut tags_by_version,
@@ -1340,33 +1329,91 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_max_tag_pages_limit() {
-        // 安全弁: 最大 10 ページ (per_page=100 × 10 = 1000 タグ)
-        assert_eq!(MAX_TAG_PAGES, 10);
-        assert_eq!(TAGS_PER_PAGE, 100);
+    // Link にローカルサーバの動的なポート番号を含める。最終ページで初めて
+    // SwiftPM の読めるタグが現れ、more のときはさらに次のページを指す。
+    fn tag_pages(last: usize, more: bool) -> (GitHubTagsAdapter, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let adapter = local_adapter(api.clone());
+        let handle = std::thread::spawn(move || {
+            let mut path = "/repos/o/r/tags?per_page=100".to_string();
+            for page in 1..=last {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let request = lines.next().unwrap().unwrap();
+                assert_eq!(request.split_whitespace().nth(1), Some(path.as_str()));
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let tags = (0..100)
+                    .map(|index| {
+                        let name = match (page == last, index) {
+                            (true, 0) => "600.0.0".to_string(),
+                            (true, 1) => "v604.0.0".to_string(),
+                            _ => format!("swift-SNAPSHOT-{page}-{index}"),
+                        };
+                        serde_json::json!({"name": name, "commit": {"sha": "a".repeat(40)}})
+                    })
+                    .collect::<Vec<_>>();
+                let body = serde_json::to_string(&tags).unwrap();
+                path = format!("/repos/o/r/tags?per_page=100&page={}", page + 1);
+                let link = if page < last || more {
+                    format!("Link: <{api}{path}>; rel=\"next\"\r\n")
+                } else {
+                    String::new()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {JSON}{link}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (adapter, handle)
     }
 
-    /// バグ回帰テスト: MAX_TAG_PAGES を使い切っても次ページが残っている場合は
-    /// 打ち切りとして検知する。以前は無警告で切り捨てており、1000 タグを超える
-    /// リポジトリで古い系列のタグが静かに候補から落ちていた。
-    #[test]
-    fn test_is_page_limit_truncated() {
-        // 最終ページで次ページが残っている = 打ち切り
-        assert!(is_page_limit_truncated(MAX_TAG_PAGES - 1, true));
-        // 最終ページだが次ページがない = 全件取得できた
-        assert!(!is_page_limit_truncated(MAX_TAG_PAGES - 1, false));
-        // 途中のページで次ページがある = まだループが続くので打ち切りではない
-        assert!(!is_page_limit_truncated(0, true));
-        assert!(!is_page_limit_truncated(MAX_TAG_PAGES - 2, true));
+    #[tokio::test]
+    async fn swift_finds_releases_after_one_thousand_snapshot_tags() {
+        let (adapter, handle) = tag_pages(11, false);
+        let versions = adapter.fetch_versions("o/r").await.unwrap();
+        let names: Vec<_> = versions.iter().map(|v| v.version.as_str()).collect();
+        assert_eq!(names, ["600.0.0", "604.0.0"]);
+        assert_eq!(
+            adapter.source_tag("o/r", "604.0.0").unwrap().name,
+            "v604.0.0"
+        );
+        handle.join().unwrap();
     }
 
-    #[test]
-    fn test_page_limit_warning_mentions_package_and_limit() {
-        let message = page_limit_warning("apple/swift-nio");
-        assert!(message.contains("apple/swift-nio"));
-        assert!(message.contains("10 pages"));
-        assert!(message.contains("1000 tags"));
+    #[tokio::test]
+    async fn swift_requires_a_complete_tag_list_at_the_page_limit() {
+        for more in [false, true] {
+            let (adapter, handle) = tag_pages(50, more);
+            let result = adapter.fetch_versions("o/r").await;
+            if more {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("GitHub tag list truncated at 50 pages (5000 tags)"),
+                    "{error}"
+                );
+                assert!(adapter.source_tag("o/r", "604.0.0").is_none());
+            } else {
+                assert_eq!(result.unwrap().len(), 2);
+            }
+            handle.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn actions_keep_the_first_ten_pages_when_more_tags_exist() {
+        let (adapter, handle) = tag_pages(10, true);
+        let tags = adapter.action_tags("o/r").await.unwrap();
+        assert_eq!(tags.len(), 1000);
+        handle.join().unwrap();
     }
 
     /// GitHub Tags API が返さない公開日を実在する日時として扱わない。
