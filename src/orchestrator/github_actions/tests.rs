@@ -654,6 +654,42 @@ fn refuses_workflows_and_action_definitions_that_are_links() {
 }
 
 #[test]
+fn parallel_steps_are_scanned_only_in_workflows() {
+    let source = r#"jobs:
+  build:
+    steps:
+      - uses: o/r@v1
+      - parallel:
+          - uses: o/r@v2
+          - parallel:
+              - name: setup
+                uses: o/r@v3
+                with:
+                  uses: o/r@v4
+      - uses: o/r@v5
+        with:
+          parallel:
+            - uses: o/r@v6
+runs:
+  using: composite
+  steps:
+    - parallel:
+        - uses: o/r@v7
+"#;
+    let scan = sites::scan(source, Kind::Workflow).unwrap();
+    let references: Vec<_> = scan
+        .sites
+        .iter()
+        .map(|item| match item {
+            Reference::Uses(site) => (site.line, site.reference),
+            Reference::Image(_) | Reference::UnsupportedUses(_) => panic!("unexpected reference"),
+        })
+        .collect();
+    assert_eq!(references, [(4, "v1"), (6, "v2"), (9, "v3"), (12, "v5")]);
+    assert!(sites::scan(source, Kind::Action).unwrap().sites.is_empty());
+}
+
+#[test]
 fn finds_action_definitions_in_the_fixed_locations_only() {
     let dir = tempfile::tempdir().unwrap();
     // .github が無くても、ルートの定義は対象になる

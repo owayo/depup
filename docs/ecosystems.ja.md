@@ -73,7 +73,7 @@ depup --github-actions
 
 | ファイル | 固定する参照 |
 |---|---|
-| `.github/workflows/` 直下の `*.yml`、`*.yaml` | `jobs.<id>.uses`、`jobs.<id>.steps[].uses`、[ジョブとサービスのイメージ](#ジョブとサービスのイメージ) |
+| `.github/workflows/` 直下の `*.yml`、`*.yaml` | `jobs.<id>.uses`、`jobs.<id>.steps[].uses`、`parallel` 内のステップの `uses`（入れ子を含む）、[ジョブとサービスのイメージ](#ジョブとサービスのイメージ) |
 | ルート直下の `action.yml`、`action.yaml` | composite action（`runs.using: composite`）の `runs.steps[].uses` |
 | `.github/actions/` 以下の `action.yml`、`action.yaml` | 同上 |
 
