@@ -10,6 +10,7 @@ use crate::update::VersionInfo;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 /// RubyGems レジストリのベース URL
 const RUBYGEMS_API_URL: &str = "https://rubygems.org/api/v1/versions";
@@ -24,7 +25,7 @@ pub struct RubyGemsAdapter {
 struct RubyGemsVersionInfo {
     /// バージョン番号 (例: "7.1.0")
     number: String,
-    /// 作成日時タイムスタンプ (欠損時は None → UNIX_EPOCH 扱い)
+    /// 作成日時タイムスタンプ (欠損時は日時不明)
     #[serde(default)]
     created_at: Option<String>,
     /// プラットフォーム (通常 "ruby")
@@ -37,9 +38,7 @@ struct RubyGemsVersionInfo {
 impl RubyGemsVersionInfo {
     /// ruby プラットフォーム向けのエントリかどうかを判定する
     ///
-    /// RubyGems は同一バージョン番号を platform 別 (java / x86_64-linux 等) に
-    /// 複数エントリで返すため、そのまま使うと候補の重複や異 platform の混入が起きる。
-    /// デフォルトの "ruby" platform のみ採用する (フィールド欠損は "ruby" 扱い)。
+    /// 更新候補には汎用の "ruby" 版が必要 (フィールド欠損は "ruby" 扱い)。
     fn is_ruby_platform(&self) -> bool {
         self.platform.as_deref().unwrap_or("ruby") == "ruby"
     }
@@ -79,6 +78,36 @@ impl RubyGemsAdapter {
     fn resolve_released_at(created_at: Option<&str>) -> Option<DateTime<Utc>> {
         created_at.and_then(|t| t.parse::<DateTime<Utc>>().ok())
     }
+
+    /// 版ごとに非 yank の gem をまとめ、後から追加された platform 版も age 判定に含める。
+    fn collect_versions(entries: Vec<RubyGemsVersionInfo>) -> Vec<VersionInfo> {
+        struct Release {
+            has_ruby: bool,
+            latest: Option<DateTime<Utc>>,
+        }
+
+        let mut releases = HashMap::new();
+        for entry in entries.into_iter().filter(|e| !e.yanked) {
+            let has_ruby = entry.is_ruby_platform();
+            let latest = Self::resolve_released_at(entry.created_at.as_deref());
+            releases
+                .entry(entry.number)
+                .and_modify(|release: &mut Release| {
+                    release.has_ruby |= has_ruby;
+                    // どれか一つでも日時不明なら、ほかの gem の日時で補わない。
+                    release.latest = release.latest.zip(latest).map(|(a, b)| a.max(b));
+                })
+                .or_insert(Release { has_ruby, latest });
+        }
+
+        let mut versions: Vec<_> = releases
+            .into_iter()
+            .filter(|(_, release)| release.has_ruby)
+            .map(|(number, release)| VersionInfo::with_released_at(number, release.latest))
+            .collect();
+        versions.sort();
+        versions
+    }
 }
 
 #[async_trait]
@@ -100,33 +129,7 @@ impl RegistryAdapter for RubyGemsAdapter {
             .get_json(&url, package, self.registry_name())
             .await?;
 
-        let mut versions = Vec::new();
-
-        for version_info in response {
-            // yank されたバージョンをスキップ
-            if version_info.yanked {
-                continue;
-            }
-
-            // ruby 以外の platform 別エントリ (java / x86_64-linux 等) をスキップ
-            // (同一バージョン番号の重複・異 platform 専用バージョンの混入を防ぐ)
-            if !version_info.is_ruby_platform() {
-                continue;
-            }
-
-            // 作成日時タイムスタンプをパース
-            // 公開日が欠けても版自体は残し、age 判定に日付不明を伝える。
-            let released_at = Self::resolve_released_at(version_info.created_at.as_deref());
-            versions.push(VersionInfo::with_released_at(
-                &version_info.number,
-                released_at,
-            ));
-        }
-
-        // バージョンでソート
-        versions.sort();
-
-        Ok(versions)
+        Ok(Self::collect_versions(response))
     }
 }
 
@@ -234,23 +237,39 @@ mod tests {
         }
     }
 
-    /// platform 混在レスポンスのフィルタ結果を検証する
-    /// (nokogiri のように同一バージョンが ruby + 各ネイティブ platform で公開されるケース)
     #[test]
-    fn test_platform_filter_on_mixed_response() {
+    fn test_latest_non_yanked_platform_gem_sets_the_release_date() {
         let json = r#"[
-            {"number": "1.7.0", "created_at": "2023-01-01T00:00:00Z", "platform": "ruby"},
-            {"number": "1.7.0", "created_at": "2023-01-01T00:00:00Z", "platform": "java"},
-            {"number": "1.7.0", "created_at": "2023-01-01T00:00:00Z", "platform": "x86_64-linux"},
-            {"number": "1.6.0", "created_at": "2022-01-01T00:00:00Z"}
+            {"number": "2.16.0", "created_at": "2025-07-18T00:00:00Z", "platform": "aarch64-linux-gnu"},
+            {"number": "2.15.0", "created_at": "2025-05-01T00:00:00Z"},
+            {"number": "2.16.0", "created_at": "2025-06-27T00:00:00Z", "platform": "ruby"},
+            {"number": "2.16.0", "created_at": "2025-08-01T00:00:00Z", "platform": "java", "yanked": true},
+            {"number": "2.16.0", "platform": "x86_64-linux", "yanked": true},
+            {"number": "2.17.0", "created_at": "2025-09-01T00:00:00Z", "platform": "java"},
+            {"number": "2.17.0", "platform": "ruby", "yanked": true}
         ]"#;
-        let entries: Vec<RubyGemsVersionInfo> = serde_json::from_str(json).unwrap();
-        let kept: Vec<&RubyGemsVersionInfo> =
-            entries.iter().filter(|e| e.is_ruby_platform()).collect();
-        // ruby platform (明示) + platform 欠損 の 2 件のみ残る
-        assert_eq!(kept.len(), 2);
-        assert_eq!(kept[0].number, "1.7.0");
-        assert_eq!(kept[1].number, "1.6.0");
+        let versions = RubyGemsAdapter::collect_versions(serde_json::from_str(json).unwrap());
+        // 汎用版のない 2.17.0 は候補に加えない。2.16.0 の公開日は後発の Linux 版に合わせる。
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, "2.15.0");
+        assert_eq!(versions[1].version, "2.16.0");
+        assert_eq!(
+            versions[1].released_at,
+            Some("2025-07-18T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_any_undated_platform_keeps_the_release_date_unknown() {
+        let json = r#"[
+            {"number": "1.0.0", "created_at": "2023-01-01T00:00:00Z", "platform": "ruby"},
+            {"number": "1.0.0", "platform": "java"},
+            {"number": "1.1.0", "created_at": "invalid", "platform": "x86_64-linux"},
+            {"number": "1.1.0", "created_at": "2023-02-01T00:00:00Z", "platform": "ruby"}
+        ]"#;
+        let versions = RubyGemsAdapter::collect_versions(serde_json::from_str(json).unwrap());
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().all(|v| v.released_at.is_none()));
     }
 
     /// 欠損・不正な公開日は日時不明として保持する。
