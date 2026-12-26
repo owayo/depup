@@ -2263,7 +2263,7 @@ fn tauri_project_directory<'a>(
 }
 
 /// 1 依存で、age の判定のためにタグの公開日を取得する回数の上限。
-/// 1 回は Release、無ければタグの参照と注釈付きタグの最大 3 リクエストになる。
+/// 1 回につき選んだタグの GitHub Release を問い合わせる。
 const MAX_TAG_DATE_LOOKUPS: usize = 5;
 
 /// タグの公開日を揃えられなかった理由
@@ -4600,7 +4600,7 @@ mod tests {
     }
 
     /// GitHub のタグの代わり。一覧には日付が無く、公開日は版ごとに返す
-    /// (`None` は Release も注釈付きタグも無い版)。問い合わせた版を記録する。
+    /// (`None` は Release の公開日が無い版)。問い合わせた版を記録する。
     struct DatedTagsAdapter {
         dates: Vec<(&'static str, Option<i64>)>,
         now: chrono::DateTime<chrono::Utc>,

@@ -427,8 +427,9 @@ async fn rejects_recent_commits_prereleases_unknown_dates_and_downgrades() {
 }
 
 #[tokio::test]
-async fn resolves_an_annotated_major_only_tag_to_its_commit() {
-    let (dir, path) = project("jobs:\n  test:\n    steps:\n      - uses: o/r@v2\n");
+async fn annotated_action_without_release_requires_disabled_age() {
+    let source = "jobs:\n  test:\n    steps:\n      - uses: o/r@v2\n";
+    let (dir, path) = project(source);
     let api = serve_routes(vec![
         (
             "/repos/o/r/tags?per_page=100",
@@ -448,6 +449,10 @@ async fn resolves_an_annotated_major_only_tag_to_its_commit() {
         (COMMIT_PATH, JSON, COMMIT),
     ]);
     let result = execute(&dir, &api, &[]).await;
+    assert_eq!(result.summary.total_skips(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+
+    let result = execute(&dir, &api, &["--no-age"]).await;
     assert_eq!(result.summary.total_updates(), 1);
     assert!(
         fs::read_to_string(path)

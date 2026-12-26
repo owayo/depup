@@ -3,9 +3,8 @@
 //! GitHub Tags API からパッケージバージョン情報を取得する。
 //! API エンドポイント: https://api.github.com/repos/{owner}/{repo}/tags
 //!
-//! タグの一覧には公開日が無い。age の判定に要る版だけ、Release の公開日
-//! (`/releases/tags/{tag}`) か、Release の無い注釈付きタグの日時 (`/git/tags/{sha}`) を
-//! 取得する (`fetch_release_date`)。
+//! タグ一覧には日時がないため、age の判定に要る候補だけ GitHub Release の
+//! 公開日 (`published_at`) を取得する。タグの作成日時だけでは公開を確認できない。
 //!
 //! 認証: GITHUB_TOKEN または GH_TOKEN 環境変数による任意認証。
 //! 非 GitHub URL はマニフェストパーサレベルでスキップされる。
@@ -172,22 +171,17 @@ struct GitHubTag {
     name: String,
 }
 
-/// `GET /repos/{owner}/{repo}/releases/tags/{tag}` のうち使う部分。公開前の Release
-/// (draft) は返らず、`published_at` が無いこともある
+/// `GET /repos/{owner}/{repo}/releases/tags/{tag}` のうち使う部分。
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
+    #[serde(default)]
+    draft: bool,
     published_at: Option<String>,
-}
-
-/// `GET /repos/{owner}/{repo}/git/ref/tags/{tag}` のうち使う部分
-#[derive(Debug, Deserialize)]
-struct GitHubReference {
-    object: GitHubObject,
 }
 
 #[derive(Debug, Deserialize)]
 struct GitHubObject {
-    /// `tag` (注釈付きタグ) か `commit` (軽量タグ)
+    /// 注釈付きタグが直接コミットを指す場合は `commit`。
     #[serde(rename = "type")]
     kind: String,
     sha: String,
@@ -301,49 +295,16 @@ impl GitHubTagsAdapter {
         }
     }
 
-    async fn annotated_date(
+    async fn published_at(
         &self,
         package: &str,
-        tag: &str,
-        expected_commit: Option<&str>,
+        url: &str,
     ) -> Result<Option<DateTime<Utc>>, RegistryError> {
-        let Some(reference) = self
-            .get_json::<GitHubReference>(
-                &self.repo_url(package, &format!("git/ref/tags/{tag}")),
-                package,
-            )
+        self.get_json::<GitHubRelease>(url, package)
             .await?
-        else {
-            return Ok(None);
-        };
-        if reference.object.kind != "tag" {
-            return Ok(None);
-        }
-        if reference.object.sha.is_empty()
-            || !reference.object.sha.chars().all(|c| c.is_ascii_hexdigit())
-        {
-            return Err(self.invalid_response(
-                package,
-                format!("unexpected tag object {:?}", reference.object.sha),
-            ));
-        }
-        let object: Option<GitHubTagObject> = self
-            .get_json(
-                &self.repo_url(package, &format!("git/tags/{}", reference.object.sha)),
-                package,
-            )
-            .await?;
-        if let Some(expected) = expected_commit
-            && !object
-                .as_ref()
-                .and_then(|tag| tag.object.as_ref())
-                .is_some_and(|target| target.kind == "commit" && target.sha == expected)
-        {
-            return Ok(None);
-        }
-        object
-            .and_then(|object| object.tagger)
-            .map(|tagger| self.parse_date(package, &tagger.date))
+            .filter(|release| !release.draft)
+            .and_then(|release| release.published_at)
+            .map(|date| self.parse_date(package, &date))
             .transpose()
     }
 
@@ -406,10 +367,7 @@ impl GitHubTagsAdapter {
         let Some(cutoff) = cutoff else {
             return Ok(true);
         };
-        let published = match release {
-            Some(release) => release.published_at,
-            None => self.annotated_date(package, tag, Some(sha)).await?,
-        };
+        let published = release.and_then(|release| release.published_at);
         if !published.is_some_and(|date| date <= cutoff) {
             return Ok(false);
         }
@@ -579,8 +537,8 @@ impl GitHubTagsAdapter {
             .map_err(|e| self.invalid_response(package, format!("failed to parse JSON: {e}")))
     }
 
-    /// Cargo Git では軽量タグと Release のないタグも扱う。注釈と Release が
-    /// 両方存在すれば、コミットを含む 3 つの日時のうち最も新しいものを使う。
+    /// Cargo Git のタグには Release の公開日、タグなしのコミットには GitHub が
+    /// 署名を検証した日時が必要。Git 自体の日時は待機期間を延ばす側にだけ使う。
     pub(super) async fn git_date(
         &self,
         repo: &str,
@@ -595,6 +553,12 @@ impl GitHubTagsAdapter {
         #[derive(Deserialize)]
         struct Details {
             committer: GitHubTagger,
+            verification: Option<Verification>,
+        }
+        #[derive(Deserialize)]
+        struct Verification {
+            verified: bool,
+            verified_at: Option<String>,
         }
         self.validate_package_name(repo).ok()?;
         let commit = self
@@ -608,30 +572,30 @@ impl GitHubTagsAdapter {
             return None;
         }
         let mut latest = self.parse_date(repo, &commit.commit.committer.date).ok()?;
-        if let Some((name, object)) = tag {
-            if object != commit.sha {
-                let annotation = self
-                    .get_json::<GitHubTagObject>(
-                        &self.repo_url(repo, &format!("git/tags/{object}")),
-                        repo,
-                    )
-                    .await
-                    .ok()??;
-                let target = annotation.object?;
-                if target.kind != "commit" || target.sha != commit.sha {
-                    return None;
-                }
-                latest = latest.max(self.parse_date(repo, &annotation.tagger?.date).ok()?);
+        let Some((name, object)) = tag else {
+            let verification = commit.commit.verification?;
+            if !verification.verified {
+                return None;
             }
-            let mut url = reqwest::Url::parse(&self.repo_url(repo, "releases/tags")).ok()?;
-            url.path_segments_mut().ok()?.push(name);
-            if let Some(release) = self
-                .get_json::<GitHubRelease>(url.as_str(), repo)
+            let verified_at = self.parse_date(repo, &verification.verified_at?).ok()?;
+            return Some(latest.max(verified_at));
+        };
+        let mut url = reqwest::Url::parse(&self.repo_url(repo, "releases/tags")).ok()?;
+        url.path_segments_mut().ok()?.push(name);
+        latest = latest.max(self.published_at(repo, url.as_str()).await.ok()??);
+        if object != commit.sha {
+            let annotation = self
+                .get_json::<GitHubTagObject>(
+                    &self.repo_url(repo, &format!("git/tags/{object}")),
+                    repo,
+                )
                 .await
-                .ok()?
-            {
-                latest = latest.max(self.parse_date(repo, &release.published_at?).ok()?);
+                .ok()??;
+            let target = annotation.object?;
+            if target.kind != "commit" || target.sha != commit.sha {
+                return None;
             }
+            latest = latest.max(self.parse_date(repo, &annotation.tagger?.date).ok()?);
         }
         Some(latest)
     }
@@ -763,12 +727,9 @@ impl RegistryAdapter for GitHubTagsAdapter {
         Ok(versions)
     }
 
-    /// `version` に SPM が使うタグの公開日。Release の `published_at` を使い、Release の
-    /// 無い注釈付きタグはタグを作った日時 (`tagger.date`) で代える。別名のタグの Release は
-    /// 使わない (指すコミットが違いうる)。SPM がどのタグを使うか決まらない版も公開日不明
-    /// (`None`) にする。Release の `created_at` は元のコミットの日時なので使わない。
-    /// 軽量タグはコミットを直接指し、コミットの日時はタグを打った日より古いことがあるので
-    /// 公開日不明にする。通信やレート制限の失敗は不明にせずエラーにする。
+    /// SPM が使うタグの Release の公開日だけを使う。別名のタグの Release や
+    /// タグを打った人が指定できる日時では代用しない。タグが一意に決まらない場合も
+    /// 公開日不明とし、通信やレート制限の失敗はエラーにする。
     async fn fetch_release_date(
         &self,
         package: &str,
@@ -798,16 +759,11 @@ impl RegistryAdapter for GitHubTagsAdapter {
             return Err(self.invalid_response(package, format!("unexpected tag name {tag:?}")));
         }
         let tag = tag.replace('+', "%2B");
-        let release: Option<GitHubRelease> = self
-            .get_json(
-                &self.repo_url(package, &format!("releases/tags/{tag}")),
-                package,
-            )
-            .await?;
-        if let Some(published_at) = release.and_then(|release| release.published_at) {
-            return self.parse_date(package, &published_at).map(Some);
-        }
-        self.annotated_date(package, &tag, None).await
+        self.published_at(
+            package,
+            &self.repo_url(package, &format!("releases/tags/{tag}")),
+        )
+        .await
     }
 }
 
@@ -1115,10 +1071,9 @@ mod tests {
 
     const JSON: &str = "200 OK\r\nContent-Type: application/json\r\n";
 
-    /// Issue #59: タグの一覧に公開日は無い。Release があればその公開日を使い、無ければ
-    /// 注釈付きタグの日時で代える。軽量タグと公開前の Release は公開日不明にする。
+    /// 注釈付きタグも含め、Release が無い版の公開日は不明。
     #[tokio::test]
-    async fn release_dates_come_from_releases_then_annotated_tags() {
+    async fn swift_release_dates_require_published_releases() {
         let (api, handle) = crate::test_support::http::serve_responses(vec![
             (
                 "GET /repos/o/r/tags?per_page=100 ",
@@ -1136,24 +1091,9 @@ mod tests {
                 r#"{"message":"Not Found"}"#,
             ),
             (
-                "GET /repos/o/r/git/ref/tags/1.1.0 ",
-                JSON,
-                r#"{"ref":"refs/tags/1.1.0","object":{"type":"tag","sha":"0123abcd"}}"#,
-            ),
-            (
-                "GET /repos/o/r/git/tags/0123abcd ",
-                JSON,
-                r#"{"tagger":{"name":"example","date":"2026-09-01T00:00:00Z"}}"#,
-            ),
-            (
                 "GET /repos/o/r/releases/tags/1.2.0 ",
                 JSON,
                 r#"{"published_at":null}"#,
-            ),
-            (
-                "GET /repos/o/r/git/ref/tags/1.2.0 ",
-                JSON,
-                r#"{"object":{"type":"commit","sha":"89ab"}}"#,
             ),
             // `+` はパスで揺れなく読まれるよう符号化する
             (
@@ -1169,10 +1109,7 @@ mod tests {
             date("1.0.0").await.unwrap().unwrap().to_rfc3339(),
             "2026-10-20T16:31:06+00:00"
         );
-        assert_eq!(
-            date("1.1.0").await.unwrap().unwrap().to_rfc3339(),
-            "2026-09-01T00:00:00+00:00"
-        );
+        assert_eq!(date("1.1.0").await.unwrap(), None);
         assert_eq!(date("1.2.0").await.unwrap(), None);
         assert_eq!(
             date("1.3.0+build.1").await.unwrap().unwrap().to_rfc3339(),
