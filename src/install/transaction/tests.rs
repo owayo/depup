@@ -1941,6 +1941,44 @@ fn cargo(result: &mut OrchestratorResult, path: &Path, name: &str) {
     );
 }
 
+// #330。PATH の再検索では得られない別々の実行ファイルを、準備済みのジョブに持たせる。
+#[test]
+fn cargo_audit_reuses_the_program_of_the_job_that_owns_the_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut result = result();
+    let mut jobs = Vec::new();
+    for name in ["a", "b"] {
+        let directory = temp.path().join(name);
+        let manifest = directory.join("Cargo.toml");
+        cargo(&mut result, &manifest, name);
+        let mut install = job(&directory, Language::Rust, &[manifest]);
+        install.scope = Ok(InstallScope::CargoFull);
+        jobs.push(install);
+    }
+    let mut tx = InstallTransactions::begin(&plan(jobs), &result, temp.path());
+    for task in &mut tx.tasks {
+        let command = task.command.as_mut().unwrap().as_mut().unwrap();
+        command.program =
+            crate::test_support::exec::launchable(&command.directory.join("bin"), "cargo");
+    }
+    let mut installed = BTreeMap::new();
+    tx.execute(|command| {
+        installed.insert(command.directory.clone(), command.program.clone());
+        success(command)
+    });
+    assert_eq!(installed.len(), 2);
+    for (directory, program) in installed {
+        let anchor = tx.cargo_anchor(&directory);
+        assert_eq!(anchor.cwd, directory);
+        assert_eq!(anchor.program, program);
+    }
+    // 変更がなく install しなかった lock も、名前だけで起動せず PATH から解決する。
+    assert_eq!(
+        tx.cargo_anchor(temp.path()).program,
+        which::which("cargo").unwrap()
+    );
+}
+
 #[test]
 fn shared_cargo_members_without_a_lock_form_one_failed_unit() {
     let temp = tempfile::tempdir().unwrap();

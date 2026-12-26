@@ -215,7 +215,7 @@ struct FakeVerification {
     rollback: Option<String>,
     cargo_audit: Option<LockAgeAuditResult>,
     external: Option<PathBuf>,
-    /// Node の lock を読む確認に渡された pnpm の実行ファイル (確認の名前と組で記録する)
+    /// 監査に渡された実行ファイル (確認の名前と組で記録する)
     programs: Mutex<Vec<(&'static str, PathBuf)>>,
 }
 
@@ -291,11 +291,16 @@ impl Verification for FakeVerification {
     async fn cargo_age(
         &self,
         job: &InstallJob,
+        cargo: &CargoAnchor,
         _: &RegistryLockEntries,
         _: &GitBaseline,
         _: &PreferredVersions,
         _: &Progress,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
+        self.programs
+            .lock()
+            .unwrap()
+            .push(("cargo", cargo.program.clone()));
         if let Some(version) = &self.rollback {
             let path = lock_path(job);
             let before = std::fs::read(&path).unwrap();
@@ -673,6 +678,31 @@ async fn cargo_refresh_rejects_added_age_failures_and_unfinished_audits() {
         );
         assert!(verifier.seen.lock().unwrap().is_empty(), "{case}");
     }
+}
+
+#[tokio::test]
+async fn refresh_audits_with_the_cargo_used_to_update_the_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut result, plan) = fixture(temp.path(), &[(temp.path().into(), Language::Rust)]);
+    let args = args(temp.path());
+    let orchestrator = Orchestrator::new(args.clone()).unwrap();
+    let verifier = FakeVerification::default();
+    let mut programs = Vec::new();
+    let outcome = run_with(
+        &args,
+        &orchestrator,
+        &plan,
+        &mut result,
+        &verifier,
+        |command| {
+            programs.push(("cargo", command.program.clone()));
+            resolved(command)
+        },
+    )
+    .await;
+    assert!(!outcome.install_failed && !outcome.audit_failed);
+    assert_eq!(programs.len(), 1);
+    assert_eq!(*verifier.programs.lock().unwrap(), programs);
 }
 
 #[tokio::test]
@@ -1082,6 +1112,7 @@ async fn real_cargo_refresh(case: &str, existing_young: bool, restored_young: bo
         async fn cargo_age(
             &self,
             job: &InstallJob,
+            cargo: &CargoAnchor,
             baseline: &RegistryLockEntries,
             _: &GitBaseline,
             preferred: &PreferredVersions,
@@ -1089,7 +1120,7 @@ async fn real_cargo_refresh(case: &str, existing_young: bool, restored_young: bo
         ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
             let policy = job.policy.as_ref().unwrap();
             let input = LockAgeAudit {
-                project_dir: &job.directory,
+                project_dir: &cargo.cwd,
                 cutoff: policy.cutoff().unwrap(),
                 exemptions: &policy.exemptions,
                 baseline,

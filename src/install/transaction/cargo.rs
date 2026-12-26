@@ -1,10 +1,33 @@
-//! Cargo の差し戻しが時間切れになったとき、実行前のファイルから対象を絞って再実行する。
+//! Cargo.lock の監査と、差し戻しが時間切れになったときの再実行。
 use super::*;
+use crate::cargo_scope::CargoAnchor;
 use crate::domain::{ManifestUpdateResult, UpdateResult};
 use crate::install::{RustLockPlan, scoped::cargo_scope_from_lock};
 use crate::manifest::{CargoTomlParser, ManifestParser, split_utf8_bom};
 
 impl InstallTransactions {
+    fn cargo_task_index(&self, lock: &Path) -> Option<usize> {
+        self.tasks
+            .iter()
+            .position(|task| task.rust_root.is_some() && task.managed.contains(lock))
+    }
+
+    /// Windows で名前だけを渡すと PATH より depup.exe の隣の cargo.exe が優先される。
+    /// install がなかった lock だけは、ここで install と同じ方法で解決する (#330)。
+    pub(in crate::install) fn cargo_anchor(&self, directory: &Path) -> CargoAnchor {
+        let lock = identity(&directory.join("Cargo.lock"));
+        let command = self
+            .cargo_task_index(&lock)
+            .and_then(|index| self.tasks[index].command.as_ref().ok()?.as_ref());
+        CargoAnchor {
+            cwd: directory.to_path_buf(),
+            program: command.map_or_else(
+                || crate::package_manager::resolve_program("cargo", directory),
+                |command| command.program.clone(),
+            ),
+        }
+    }
+
     /// 最初の install と同じ単位・実行ファイルを使う。復元先は最初の実行前のまま保つ。
     pub(in crate::install) fn retry_cargo(
         &mut self,
@@ -14,11 +37,7 @@ impl InstallTransactions {
         runner: &mut impl FnMut(&PreparedInstall) -> InstallResult,
     ) -> Result<bool, String> {
         let path = identity(&lock.directory.join("Cargo.lock"));
-        let Some(index) = self
-            .tasks
-            .iter()
-            .position(|task| task.rust_root.is_some() && task.managed.contains(&path))
-        else {
+        let Some(index) = self.cargo_task_index(&path) else {
             return Ok(false);
         };
         let unit = self.task_units[index];

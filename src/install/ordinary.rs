@@ -10,6 +10,7 @@ use super::transaction::InstallTransactions;
 use super::*;
 use crate::cargo_rollback::audit::{AuditReceipt, LockAgeAuditResult};
 use crate::cargo_rollback::report::lock_mismatch_lines;
+use crate::cargo_scope::CargoAnchor;
 use crate::cli::CliArgs;
 use crate::domain::{LockAgeFailure, UpdateSummary};
 use crate::node_lock::{NodeBaseline, NodeLockAuditResult, UnverifiedKind};
@@ -41,6 +42,7 @@ pub(crate) trait Checks {
     async fn rust_lock(
         &self,
         lock: &RustLockPlan,
+        cargo: &CargoAnchor,
         bar: Option<&ProgressBar>,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>);
     /// `program` は pnpm の lock を読む実行ファイル。install と同じ実体を渡す (#237)。
@@ -91,11 +93,12 @@ impl Checks for SystemChecks<'_> {
     async fn rust_lock(
         &self,
         lock: &RustLockPlan,
+        cargo: &CargoAnchor,
         bar: Option<&ProgressBar>,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
         self.0
             .enforce_lock_age_rust_tracked(
-                &lock.directory,
+                cargo,
                 &lock.policy,
                 &lock.baseline,
                 &lock.git_baseline,
@@ -451,7 +454,8 @@ async fn audit_rust_locks(
             continue;
         }
         let path = lock.directory.join("Cargo.lock");
-        let (mut audit, receipt) = checks.rust_lock(lock, bar.as_ref()).await;
+        let cargo = tx.cargo_anchor(&lock.directory);
+        let (mut audit, receipt) = checks.rust_lock(lock, &cargo, bar.as_ref()).await;
         let mut ownership_problem = accept_receipt(tx, &path, receipt.as_ref());
         if ownership_problem.is_none()
             && tx.manages(&path)
@@ -468,7 +472,7 @@ async fn audit_rust_locks(
                         )
                     });
                     canceled.extend(exclude_updates(lock, &excluded, summary));
-                    let (retry, receipt) = checks.rust_lock(lock, bar.as_ref()).await;
+                    let (retry, receipt) = checks.rust_lock(lock, &cargo, bar.as_ref()).await;
                     audit = retry;
                     ownership_problem = accept_receipt(tx, &path, receipt.as_ref());
                     if receipt.is_none() {

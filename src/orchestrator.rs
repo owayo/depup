@@ -11,6 +11,7 @@ use crate::cargo_rollback::audit::{LockAgeAudit, LockAgeAuditor};
 #[cfg(test)]
 use crate::cargo_rollback::audit::{pick_older_within_age, rollback_target};
 use crate::cargo_rollback::scratch::CargoCommand;
+use crate::cargo_scope::CargoAnchor;
 use crate::cli::CliArgs;
 use crate::domain::{
     Dependency, GitReference, Language, ManifestUpdateResult, SkipReason, UpdateResult,
@@ -484,7 +485,7 @@ impl Orchestrator {
     /// 前後のバイト列 (`AuditReceipt`)。結果は最終の Cargo.lock の状態から組み立て直す
     pub(crate) async fn enforce_lock_age_rust_tracked(
         &self,
-        project_dir: &Path,
+        cargo: &CargoAnchor,
         policy: &AgePolicy,
         baseline: &RegistryLockEntries,
         git_baseline: &crate::manifest::GitBaseline,
@@ -499,13 +500,13 @@ impl Orchestrator {
         };
         let adapter = self.crates_io_adapter();
         let audit = LockAgeAudit {
-            project_dir,
+            project_dir: &cargo.cwd,
             cutoff,
             exemptions: &policy.exemptions,
             baseline,
             preferred,
             adapter: &adapter,
-            cargo: &CargoCommand::new(),
+            cargo: &CargoCommand::new().program(&cargo.program),
             budget: LOCK_AGE_AUDIT_BUDGET,
         };
         let mut receipt = None;

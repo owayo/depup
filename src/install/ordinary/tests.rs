@@ -39,7 +39,7 @@ struct Fixed {
     /// ほかのプロセスが書き換える状況として、監査の直後に Cargo.lock を編集する。
     edit_after_audit: bool,
     expire_rollback: bool,
-    /// Node の確認に渡された pnpm の実行ファイル (確認の名前と組で記録する)
+    /// 監査に渡された実行ファイル (確認の名前と組で記録する)
     programs: Mutex<Vec<(&'static str, PathBuf)>>,
 }
 
@@ -66,10 +66,12 @@ impl Checks for Fixed {
     async fn rust_lock(
         &self,
         lock: &RustLockPlan,
+        cargo: &CargoAnchor,
         _: Option<&ProgressBar>,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
+        self.record("cargo", &cargo.program);
         let input = LockAgeAudit {
-            project_dir: &lock.directory,
+            project_dir: &cargo.cwd,
             cutoff: cutoff(),
             exemptions: &lock.policy.exemptions,
             baseline: &lock.baseline,
@@ -149,9 +151,10 @@ impl Checks for WithOsv<'_> {
     async fn rust_lock(
         &self,
         lock: &RustLockPlan,
+        cargo: &CargoAnchor,
         bar: Option<&ProgressBar>,
     ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
-        self.fixed.rust_lock(lock, bar).await
+        self.fixed.rust_lock(lock, cargo, bar).await
     }
     async fn node_baseline(&self, directory: &Path, manager: &str, program: &Path) -> NodeBaseline {
         self.fixed.node_baseline(directory, manager, program).await

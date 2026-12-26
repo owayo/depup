@@ -3,6 +3,7 @@ use super::age::{node_age_failure, print_rust_audit, rust_age_failure, rust_rest
 use super::transaction::InstallTransactions;
 use super::*;
 use crate::cargo_rollback::audit::{AuditReceipt, LockAgeAuditResult};
+use crate::cargo_scope::CargoAnchor;
 use crate::cli::CliArgs;
 use crate::domain::{LockAgeFailure, LockRefreshResult};
 use crate::file_snapshot::{FileGuard, FileState};
@@ -156,6 +157,7 @@ trait Verification: Sync {
     async fn cargo_age(
         &self,
         job: &InstallJob,
+        cargo: &CargoAnchor,
         baseline: &RegistryLockEntries,
         git_baseline: &GitBaseline,
         preferred: &PreferredVersions,
@@ -210,6 +212,7 @@ impl Verification for SystemVerification<'_> {
     async fn cargo_age(
         &self,
         job: &InstallJob,
+        cargo: &CargoAnchor,
         baseline: &RegistryLockEntries,
         git_baseline: &GitBaseline,
         preferred: &PreferredVersions,
@@ -217,7 +220,7 @@ impl Verification for SystemVerification<'_> {
     ) -> (LockAgeAuditResult, Option<AuditReceipt>) {
         self.0
             .enforce_lock_age_rust_tracked(
-                &job.directory,
+                cargo,
                 job.policy.as_ref().expect("prepared policy"),
                 baseline,
                 git_baseline,
@@ -604,9 +607,10 @@ impl<V: Verification> RefreshAgeCheck<'_, V> {
             .filter(|(_, _, source)| source.starts_with("git+"))
             .cloned()
             .collect();
+        let cargo = tx.cargo_anchor(&job.directory);
         let (audit, receipt) = self
             .verifier
-            .cargo_age(job, &baseline, &git_baseline, preferred, progress)
+            .cargo_age(job, &cargo, &baseline, &git_baseline, preferred, progress)
             .await;
         tx.record_exemptions(&lock_path(job), audit.exemptions.clone());
         rollback_osv.record(&job.directory, &audit);

@@ -80,7 +80,7 @@ async fn install(run: &mut RustRun, retry: Retry) -> usize {
             ("1.1.0", Ok(vec![])),
         ]),
     };
-    let mut calls = 0;
+    let mut programs = Vec::new();
     let outcome = run_with(
         &args,
         &orchestrator,
@@ -88,8 +88,8 @@ async fn install(run: &mut RustRun, retry: Retry) -> usize {
         &mut run.result,
         &checks,
         |command| {
-            calls += 1;
-            if calls == 2 {
+            programs.push(("cargo", command.program.clone()));
+            if programs.len() == 2 {
                 if matches!(retry, Retry::NewLeaf) {
                     run._registry
                         .publish("independent", "1.1.0", &[("leaf", "1")]);
@@ -119,7 +119,9 @@ async fn install(run: &mut RustRun, retry: Retry) -> usize {
     )
     .await;
     assert!(!outcome.install_failed && outcome.audit_failed);
-    calls
+    // 初回と再試行のどちらも install と同じ cargo で監査する (#330)。
+    assert_eq!(*run.checks.programs.lock().unwrap(), programs);
+    programs.len()
 }
 
 #[tokio::test]
