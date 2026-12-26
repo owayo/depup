@@ -234,6 +234,8 @@ fn unmatched_filters_abort_before_any_submodule_is_updated() {
 fn preview_and_update_gitlinks_in_a_subdirectory_without_staging() {
     let fixture = Fixture::new();
     let modules = fs::read(fixture.parent.join(".gitmodules")).unwrap();
+    let module = fixture.parent.join(SUBMODULE);
+    let config = git(&module, &["config", "--local", "--list"]);
     let preview = fixture.json(&["--no-age", "--dry-run", "third_party"], 0);
     assert_eq!(preview["summary"]["updates"], 1);
     assert_eq!(preview["submodules"][0]["path"], SUBMODULE);
@@ -255,6 +257,8 @@ fn preview_and_update_gitlinks_in_a_subdirectory_without_staging() {
     );
     assert_eq!(updated["summary"]["updates"], 1);
     assert_eq!(updated["submodules"][0]["status"], "updated");
+    // origin だけなら追跡先の記録は不要。
+    assert_eq!(git(&module, &["config", "--local", "--list"]), config);
     assert_eq!(fixture.head(SUBMODULE), fixture.new);
     assert_eq!(fixture.head(OTHER), fixture.old);
     assert_eq!(
@@ -416,6 +420,107 @@ fn version_tags_require_a_remote_release_and_preserve_local_changes_and_history(
         "remote commit is not a verified fast-forward"
     );
     assert_eq!(fixture.head(SUBMODULE), fixture.new);
+}
+
+#[test]
+fn updates_keep_the_tracking_remote_after_detaching_head() {
+    let fixture = Fixture::new();
+    let parent = &fixture.parent;
+    let module = parent.join(SUBMODULE);
+    // origin は最初のコミットに留め、custom だけが先に進む。
+    let held = parent.join(OTHER);
+    git(&module, &["remote", "rename", "origin", "custom"]);
+    git(
+        &module,
+        &["remote", "add", "origin", held.to_str().unwrap()],
+    );
+    git(&module, &["checkout", "main"]);
+    git(&module, &["config", "branch.main.remote", "custom"]);
+
+    let args = ["--no-age", "--only", SUBMODULE];
+    let before = git(&module, &["config", "--local", "--list"]);
+    let preview = fixture.json(&["--no-age", "--dry-run", "--only", SUBMODULE], 0);
+    assert_eq!(preview["submodules"][0]["to"], fixture.new);
+    assert_eq!(git(&module, &["config", "--local", "--list"]), before);
+
+    let first = fixture.json(&args, 0);
+    assert_eq!(first["submodules"][0]["to"], fixture.new);
+    assert_eq!(fixture.head(SUBMODULE), fixture.new);
+    assert_eq!(git(&module, &["branch", "--show-current"]), "");
+    git(parent, &["add", "--", SUBMODULE]);
+    git(parent, &["commit", "-m", "Record first update"]);
+
+    git(
+        &fixture.upstream,
+        &["commit", "--allow-empty", "-m", "Advance custom"],
+    );
+    let tip = git(&fixture.upstream, &["rev-parse", "HEAD"]);
+    let second = fixture.json(&args, 0);
+    assert_eq!(second["submodules"][0]["to"], tip, "{second}");
+    assert_eq!(fixture.head(SUBMODULE), tip);
+    assert_eq!(git(&module, &["branch", "--show-current"]), "");
+    assert_eq!(git(&module, &["rev-parse", "main"]), fixture.old);
+
+    // 2 回目の記録を使って、タグモードでも custom を参照する。
+    git(parent, &["add", "--", SUBMODULE]);
+    git(parent, &["commit", "-m", "Record second update"]);
+    git(&fixture.upstream, &["tag", "v1.0.0"]);
+    let third = fixture.json(
+        &[
+            "--no-age",
+            "--submodule-tags",
+            "--dry-run",
+            "--only",
+            SUBMODULE,
+        ],
+        0,
+    );
+    assert_eq!(third["submodules"][0]["reason"], "already at latest commit");
+}
+
+#[test]
+fn detached_head_needs_a_clear_choice_between_remotes() {
+    let fixture = Fixture::new();
+    let module = fixture.parent.join(SUBMODULE);
+    let held = fixture.parent.join(OTHER);
+    git(&module, &["remote", "add", "other", held.to_str().unwrap()]);
+    git(&module, &["checkout", "--detach"]);
+    let args = ["--no-age", "--only", SUBMODULE];
+    let result = fixture.json(&args, 0);
+    let reason = result["submodules"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("multiple remotes"), "{reason}");
+    assert_eq!(fixture.head(SUBMODULE), fixture.old);
+
+    // 親と同じ main ブランチの設定から追跡先を特定できる。
+    git(
+        &fixture.parent,
+        &["config", "submodule.source-alias.branch", "."],
+    );
+    git(&module, &["config", "branch.main.remote", "other"]);
+    let held = fixture.json(&args, 0);
+    assert_eq!(held["submodules"][0]["reason"], "already at latest commit");
+    git(&module, &["config", "branch.main.remote", "origin"]);
+    let update = fixture.json(&args, 0);
+    assert_eq!(update["submodules"][0]["to"], fixture.new);
+    assert_eq!(fixture.head(SUBMODULE), fixture.new);
+}
+
+#[test]
+fn detached_head_never_falls_back_to_origin_for_an_unusable_record() {
+    let fixture = Fixture::new();
+    let module = fixture.parent.join(SUBMODULE);
+    git(&module, &["checkout", "--detach"]);
+    for record in [
+        "invalid".to_owned(),
+        format!("{} origin", fixture.new),
+        format!("{} removed", fixture.old),
+    ] {
+        git(&module, &["config", "depup.submoduleRemote", &record]);
+        let result = fixture.json(&["--no-age", "--only", SUBMODULE], 2);
+        let error = result["submodules"][0]["error"].as_str().unwrap();
+        assert!(error.contains("remote"), "{error}");
+        assert_eq!(fixture.head(SUBMODULE), fixture.old);
+    }
 }
 
 #[test]
@@ -639,10 +744,10 @@ fn checkout_must_leave_a_clean_worktree_and_report_its_diagnostics() {
         "#!/bin/sh\necho 'checkout diagnostic' >&2\necho changed > data.txt\n",
         0o755,
     );
-    git(
-        &fixture.parent.join(SUBMODULE),
-        &["config", "core.hooksPath", "../../hooks"],
-    );
+    let module = fixture.parent.join(SUBMODULE);
+    git(&module, &["config", "core.hooksPath", "../../hooks"]);
+    let original = format!("{} origin", fixture.old);
+    git(&module, &["config", "depup.submoduleRemote", &original]);
 
     let result = fixture.json(&["--no-age", "--only", SUBMODULE], 2);
     assert_eq!(fixture.head(SUBMODULE), fixture.new);
@@ -651,6 +756,11 @@ fn checkout_must_leave_a_clean_worktree_and_report_its_diagnostics() {
     let error = result["submodules"][0]["error"].as_str().unwrap();
     assert!(error.contains("working tree has local changes"), "{error}");
     assert!(error.contains("checkout diagnostic"), "{error}");
+    // 作業ツリーの照合に失敗したため、以前の記録を上書きしない。
+    assert_eq!(
+        git(&module, &["config", "--get", "depup.submoduleRemote"]),
+        original
+    );
 }
 
 #[test]

@@ -168,14 +168,17 @@ struct Target {
     commit: String,
 }
 
-async fn branch_target(root: &Path, key: &str, dir: &Path, remote: &str) -> Result<Target> {
-    let reference = match submodule_setting(root, key, "branch").await? {
+async fn branch_reference(root: &Path, key: &str) -> Result<String> {
+    Ok(match submodule_setting(root, key, "branch").await? {
         Some(branch) if branch == "." => symbolic_head(root)
             .await?
             .context("submodule branch is '.', but the parent HEAD is detached")?,
         Some(branch) => format!("refs/heads/{branch}"),
         None => "HEAD".into(),
-    };
+    })
+}
+
+async fn branch_target(dir: &Path, remote: &str, reference: String) -> Result<Target> {
     let refs = git(dir, &["ls-remote", "--exit-code", "--", remote, &reference])
         .await
         .with_context(|| format!("could not resolve {remote}/{reference}"))?;
@@ -300,16 +303,30 @@ async fn update_one(
         return skip(reason);
     }
 
-    let (remote, url) = tracking_remote(&dir).await?;
-    let candidates = if args.submodule_tags {
+    let branch = if args.submodule_tags {
+        None
+    } else {
+        Some(branch_reference(root, key).await?)
+    };
+    let Some(TrackingRemote {
+        name: remote,
+        url,
+        remember,
+    }) = tracking_remote(&dir, &from, branch.as_deref()).await?
+    else {
+        return skip(
+            "ambiguous tracking remote for detached HEAD with multiple remotes. Check out the intended branch at the recorded commit",
+        );
+    };
+    let candidates = if let Some(reference) = branch {
+        vec![branch_target(&dir, &remote, reference).await?]
+    } else {
         // --refs は付けない。注釈付きタグの指すコミットは ^{} の行にある。
         let output = git(&dir, &["ls-remote", "--tags", "--", &remote]).await?;
         match tag_targets(&parse_ls_remote_output(&output), &from, args.max_change) {
             Ok(tags) => tags,
             Err(reason) => return skip(reason),
         }
-    } else {
-        vec![branch_target(root, key, &dir, &remote).await?]
     };
     let mut selected = None;
     for (index, candidate) in candidates.into_iter().enumerate() {
@@ -428,6 +445,17 @@ async fn update_one(
             }
             message
         })?;
+        // checkout が失敗したときは、それまでの追跡先を上書きしない。
+        if remember {
+            let record = format!("{target} {remote}");
+            git(&dir, &["config", "--local", TRACKING_REMOTE_KEY, &record])
+                .await
+                .with_context(|| {
+                    format!(
+                        "HEAD reached {target}, but could not save the submodule tracking remote"
+                    )
+                })?;
+        }
     }
     Ok(SubmoduleOutcome::Updated {
         from,
@@ -515,15 +543,52 @@ async fn symbolic_head(dir: &Path) -> Result<Option<String>> {
     Ok(Some(git_stdout(output, &args)?.trim_ascii_end().to_owned()))
 }
 
-async fn tracking_remote(dir: &Path) -> Result<(String, String)> {
-    let mut remote = None;
-    if let Some(branch) = symbolic_head(dir).await? {
+// サブモジュールごとに直前の更新先と remote 名だけを保存し、URL は毎回 Git から取り直す。
+const TRACKING_REMOTE_KEY: &str = "depup.submoduleRemote";
+
+struct TrackingRemote {
+    name: String,
+    url: String,
+    remember: bool,
+}
+
+async fn branch_remote(dir: &Path, branch: &str) -> Result<Option<String>> {
+    config_value(dir, &["--local"], &format!("branch.{branch}.remote")).await
+}
+
+async fn tracking_remote(
+    dir: &Path,
+    from: &str,
+    reference: Option<&str>,
+) -> Result<Option<TrackingRemote>> {
+    let recorded = config_value(dir, &["--local"], TRACKING_REMOTE_KEY).await?;
+    let multiple = git(dir, &["remote"]).await?.lines().nth(1).is_some();
+    let remote = if let Some(branch) = symbolic_head(dir).await? {
         let branch = branch
             .strip_prefix("refs/heads/")
             .context("invalid submodule HEAD")?;
-        remote = config_value(dir, &["--local"], &format!("branch.{branch}.remote")).await?;
-    }
-    let remote = remote.unwrap_or_else(|| "origin".into());
+        branch_remote(dir, branch)
+            .await?
+            .unwrap_or_else(|| "origin".into())
+    } else if let Some(record) = &recorded {
+        // 別の checkout による gitlink の変更後に、古い追跡先を流用しない。
+        let (_, name) = record
+            .split_once(' ')
+            .filter(|(commit, name)| *commit == from && !name.is_empty())
+            .context("invalid or stale tracking remote in depup.submoduleRemote. Check out the intended branch at the recorded commit")?;
+        name.to_owned()
+    } else if multiple {
+        // 明示されたブランチに対応する設定だけを使う。無関係のブランチからは推測しない。
+        let Some(branch) = reference.and_then(|r| r.strip_prefix("refs/heads/")) else {
+            return Ok(None);
+        };
+        let Some(remote) = branch_remote(dir, branch).await? else {
+            return Ok(None);
+        };
+        remote
+    } else {
+        "origin".into()
+    };
     let url = if remote == "." {
         ".".to_owned()
     } else {
@@ -546,7 +611,12 @@ async fn tracking_remote(dir: &Path) -> Result<(String, String)> {
     } else {
         url
     };
-    Ok((remote, url))
+    // 既定の origin だけで使う場合はローカル設定も変えない。
+    Ok(Some(TrackingRemote {
+        remember: multiple || recorded.is_some() || remote != "origin",
+        name: remote,
+        url,
+    }))
 }
 
 async fn submodule_setting(root: &Path, key: &str, setting: &str) -> Result<Option<String>> {
