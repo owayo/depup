@@ -475,12 +475,75 @@ impl GitHubTagsAdapter {
     /// Retry-After) を通し、GitHub が独自の意味で返す 401 / 403 だけをここでエラーにする。
     /// 404 などほかのステータスの扱いは呼び出し側が決める。
     async fn send(&self, url: &str, package: &str) -> Result<reqwest::Response, RegistryError> {
+        self.send_as(url, package, "application/vnd.github+json")
+            .await
+    }
+
+    pub(crate) async fn reachable(&self, repo: &str, sha: &str, head: &str) -> bool {
+        let url = self.repo_url(repo, &format!("compare/{sha}...{head}?per_page=1"));
+        matches!(self.get_json::<serde_json::Value>(&url,repo).await,Ok(Some(value)) if matches!(value["status"].as_str(),Some("identical"|"ahead")))
+    }
+
+    /// 検証済みのアクション名と完全な SHA だけを受け取る。巨大な定義を読み込まない。
+    pub(crate) async fn action_definition(
+        &self,
+        action: &str,
+        sha: &str,
+    ) -> Result<Option<String>, RegistryError> {
+        const LIMIT: usize = 256 * 1024;
+        let mut parts = action.splitn(3, '/');
+        let repo = format!(
+            "{}/{}",
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default()
+        );
+        let path = parts
+            .next()
+            .map(|path| format!("{path}/"))
+            .unwrap_or_default();
+        for file in ["action.yml", "action.yaml"] {
+            let url = self.repo_url(&repo, &format!("contents/{path}{file}?ref={sha}"));
+            let mut response = self
+                .send_as(&url, &repo, "application/vnd.github.raw+json")
+                .await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            if let Some(error) = map_status_error(response.status(), &repo, self.registry_name()) {
+                return Err(error);
+            }
+            let mut data = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| self.invalid_response(&repo, e.to_string()))?
+            {
+                if data.len() + chunk.len() > LIMIT {
+                    return Err(
+                        self.invalid_response(&repo, "action definition too large".to_string())
+                    );
+                }
+                data.extend_from_slice(&chunk);
+            }
+            return String::from_utf8(data)
+                .map(Some)
+                .map_err(|e| self.invalid_response(&repo, e.to_string()));
+        }
+        Ok(None)
+    }
+
+    async fn send_as(
+        &self,
+        url: &str,
+        package: &str,
+        accept: &str,
+    ) -> Result<reqwest::Response, RegistryError> {
         let response = self
             .client
             .get_response_with_retry(
                 || {
                     let mut request = self.client.inner().get(url);
-                    request = request.header("Accept", "application/vnd.github+json");
+                    request = request.header("Accept", accept);
                     if let Some(ref token) = self.token {
                         request = request.header("Authorization", format!("Bearer {}", token));
                     }
