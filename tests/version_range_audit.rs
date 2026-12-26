@@ -6,7 +6,60 @@ use depup::manifest::get_parser;
 use depup::update::{UpdateFilter, UpdateJudge, VersionInfo};
 
 #[test]
-fn node_tilde_arrow_wildcards_round_trip() {
+fn node_comparators_keep_the_lower_bound_and_ignore_x_in_labels() {
+    let parser = get_parser(Language::Node);
+    let now = Utc.with_ymd_and_hms(2024, 6, 1, 12, 0, 0).unwrap();
+    let judge = UpdateJudge::with_time(UpdateFilter::new(), now);
+    let versions = ["1.2.9", "2.3.4", "3.0.0"].map(|v| VersionInfo::new(v, now));
+    for (raw, current, selected, expected) in [
+        ("<3 >=1.x", "1.0.0", "2.3.4", "<3 >=2.x"),
+        (r"1.x\t-\t2.x", "1.0.0", "2.3.4", r"2.x\t-\t2.x"),
+        ("<3 ~>  v1.2.X", "1.2.0", "2.3.4", "<3 ~>  v2.3.X"),
+        ("~>1.2 <3", "1.2.0", "2.3.4", "~>2.3 <3"),
+        (">=1.2.0 ~> 1.2.x", "1.2.0", "1.2.9", ">=1.2.9 ~> 1.2.x"),
+        (">=1.0.0-next.1 <3", "1.0.0-next.1", "2.3.4", ">=2.3.4 <3"),
+        (
+            "1.0.0-alpha.x - 2.x",
+            "1.0.0-alpha.x",
+            "2.3.4",
+            "2.3.4 - 2.x",
+        ),
+        (
+            ">=1.0.0+build.x.1 <3",
+            "1.0.0+build.x.1",
+            "2.3.4",
+            ">=2.3.4 <3",
+        ),
+    ] {
+        let manifest = format!(r#"{{"dependencies":{{"demo":"{raw}"}}}}"#);
+        let deps = parser.parse(&manifest).unwrap();
+        assert_eq!(deps.len(), 1, "{raw}");
+        assert_eq!(deps[0].version(), current, "{raw}");
+        let result = judge.judge(&deps[0], &versions);
+        let UpdateResult::Update { new_version, .. } = result else {
+            panic!("{raw}: {result:?}");
+        };
+        assert_eq!(new_version, selected, "{raw}");
+        let updated = parser
+            .update_version(&manifest, "demo", &new_version)
+            .unwrap();
+        assert_eq!(updated, manifest.replace(raw, expected));
+        let reparsed = parser.parse(&updated).unwrap();
+        assert!(
+            matches!(
+                judge.judge(&reparsed[0], &versions),
+                UpdateResult::Skip {
+                    reason: SkipReason::AlreadyLatest,
+                    ..
+                }
+            ),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
+fn node_operator_wildcards_round_trip() {
     let parser = get_parser(Language::Node);
     let now = Utc.with_ymd_and_hms(2024, 6, 1, 12, 0, 0).unwrap();
     let judge = UpdateJudge::with_time(UpdateFilter::new(), now);
@@ -15,6 +68,9 @@ fn node_tilde_arrow_wildcards_round_trip() {
         ("~>1.x", "~>2.x"),
         ("~>  v1.2.X", "~>  v2.3.X"),
         ("~>1.2.*", "~>2.3.*"),
+        (">=1.x", ">=2.x"),
+        (">=  v1.2.X", ">=  v2.3.X"),
+        (">=1.*.*", ">=2.*.*"),
     ] {
         let manifest = format!(r#"{{"dependencies":{{"demo":"{raw}"}}}}"#);
         let deps = parser.parse(&manifest).unwrap();
@@ -107,6 +163,24 @@ fn qualified_range_limits_survive_manifest_round_trips() {
             "{\"dependencies\":{\"example\":\">=1.0.0-rc.1 <1.0.0-rc.3\"}}\n",
             "{\"dependencies\":{\"example\":\">=1.0.0-rc.2 <1.0.0-rc.3\"}}\n",
             ["1.0.0-rc.1", "1.0.0-rc.2", "1.0.0-rc.4"],
+        ),
+        (
+            Language::Node,
+            r#"{"dependencies":{"example":">=1.0.0-rc.1 <1.0.0-rc.x"}}"#,
+            r#"{"dependencies":{"example":">=1.0.0-rc.2 <1.0.0-rc.x"}}"#,
+            ["1.0.0-rc.1", "1.0.0-rc.2", "1.0.0-rc.x"],
+        ),
+        (
+            Language::Node,
+            r#"{"dependencies":{"example":">=1.0.0-beta.1 <=1.x"}}"#,
+            r#"{"dependencies":{"example":">=1.9.0 <=1.x"}}"#,
+            ["1.0.0-beta.1", "1.9.0", "2.0.0-rc.1"],
+        ),
+        (
+            Language::Ruby,
+            "gem 'example', '< 3', '~> 1.2'\n",
+            "gem 'example', '< 3', '~> 2.3'\n",
+            ["1.2.0", "2.3.4", "3.0.0"],
         ),
         (
             Language::Rust,

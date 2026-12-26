@@ -325,6 +325,8 @@ depup preserves the original version range format. For specifiers whose width de
 "^1.x" → "^2.x" (npm caret + x-range, operator preserved)
 "~1.2.x" → "~2.3.x" (npm tilde + x-range, operator preserved)
 "=1.x" → "=2.x" (npm equality + x-range, operator preserved)
+">= 1.x" → ">= 2.x" (npm inclusive lower bound)
+"<3 ~> 1.2.X" → "<3 ~> 2.3.X" (npm upper bound first)
 "=1.2" → "=2.3" (npm partial comparator, operator preserved)
 
 # Gradle / Maven

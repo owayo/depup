@@ -1416,9 +1416,9 @@ mod registry_response_parsing {
     #[test]
     fn test_rubygems_yanked_filtering_logic() {
         let versions = vec![
-            ("7.1.0", false), // not yanked
-            ("7.0.8", false), // not yanked
-            ("7.0.7", true),  // yanked のため候補から外す
+            ("7.1.0", false), // 公開中
+            ("7.0.8", false), // 公開中
+            ("7.0.7", true),  // 公開取り下げのため候補から外す
         ];
 
         let active_versions: Vec<_> = versions
@@ -1459,7 +1459,7 @@ mod registry_response_parsing {
 
         assert_eq!(normalize("v10.0.0"), "10.0.0");
         assert_eq!(normalize("v1.2.3"), "1.2.3");
-        assert_eq!(normalize("1.0.0"), "1.0.0"); // no v prefix
+        assert_eq!(normalize("1.0.0"), "1.0.0"); // v 接頭辞なし
     }
 }
 

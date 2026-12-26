@@ -115,10 +115,9 @@ fn normalize_bound_version(version: &str) -> String {
 /// 先頭セグメントがワイルドカード (`* - 2.0.0` / `<=x`) の場合は上限を決められない
 /// ため `None` を返し、呼び出し側で上限なしとして扱う。
 fn strip_wildcard_tail(version: &str) -> Option<String> {
-    let is_wildcard = |segment: &str| matches!(segment, "x" | "X" | "*");
-    match version.split('.').position(is_wildcard) {
-        Some(0) => None,
-        Some(index) => Some(version.split('.').take(index).collect::<Vec<_>>().join(".")),
+    match crate::domain::wildcard_prefix(version) {
+        Some("") => None,
+        Some(prefix) => Some(prefix.to_string()),
         None => Some(version.to_string()),
     }
 }

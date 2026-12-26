@@ -96,30 +96,28 @@ fn extract_numeric_parts(new_version: &str) -> Option<Vec<String>> {
 fn wildcard_body(token: &str) -> &str {
     token
         .strip_prefix("~>")
+        .or_else(|| token.strip_prefix(">="))
         .or_else(|| token.strip_prefix(['^', '~', '=']))
         .unwrap_or(token)
         .trim_start()
 }
 
-/// バージョントークンがワイルドカードセグメント (`x` / `X` / `*` / `+`) を含むかを判定する。
-///
-/// `format_wildcard_like` が受理する形と同じ基準 (演算子と `v`/`V` 接頭辞を除いた
-/// ドット区切りセグメントが厳密に `x` / `X` / `*` / `+` のいずれか) で判定するため、
-/// 「ワイルドカードとして再構成できるか」の判断が呼び出し側とずれない。
-///
-/// 単純な `contains(['x', 'X', '*'])` にすると `1.0.0-linux` のように英字 `x` を含む
-/// 通常のバージョンまでワイルドカード扱いになり、`format_wildcard_like` が `None` を
-/// 返して更新ごと落ちる。
-fn has_wildcard_segment(token: &str) -> bool {
-    let trimmed = token.trim();
-    let body = wildcard_body(trimmed);
-    let body = body
-        .strip_prefix('v')
-        .or_else(|| body.strip_prefix('V'))
-        .unwrap_or(body);
-
-    body.split('.')
-        .any(|segment| matches!(segment, "*" | "x" | "X" | "+"))
+/// 版の数値部にある最初のワイルドカードの直前までを返す。
+/// `v1.2.X` は `1.2`、`1.x.x` は `1`、`*` は空文字列。数値部を過ぎた
+/// `1.0.0-next.1` や `1.0.0+build.x` の x は識別子の一部なので取り除かない。
+pub(crate) fn wildcard_prefix(version: &str) -> Option<&str> {
+    let body = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let mut end = 0;
+    for segment in body.split('.') {
+        if matches!(segment, "*" | "x" | "X" | "+") {
+            return Some(&body[..end]);
+        }
+        if segment.is_empty() || !segment.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        end += usize::from(end != 0) + segment.len();
+    }
+    None
 }
 
 fn format_wildcard_like(raw: &str, new_version: &str) -> Option<String> {
@@ -456,11 +454,11 @@ fn find_first_version_token(raw: &str) -> Option<(usize, usize)> {
 
 fn replace_version_token(raw: &str, start: usize, end: usize, new_version: &str) -> Option<String> {
     let token = &raw[start..end];
-    // ワイルドカード判定は `has_wildcard_segment` に一本化する。以前ここだけが
+    // ワイルドカード判定は `wildcard_prefix` に一本化する。以前ここだけが
     // `contains('*')` で `x` / `X` を見落としており、`~1.x <2.0.0` の下限が
     // `~1.9.3` へ展開されて Tilde の許容幅が黙って縮んでいた
     // (同義の `~1.* <2.0.0` は形が保たれるという非対称があった)。
-    let replacement = if has_wildcard_segment(token) {
+    let replacement = if wildcard_prefix(token).is_some() {
         format_wildcard_like(token, new_version)?
     } else {
         preserve_version_prefix(token, new_version)
@@ -476,7 +474,7 @@ fn replace_version_token_preserving_shape(
     new_version: &str,
 ) -> Option<String> {
     let token = &raw[start..end];
-    let replacement = if has_wildcard_segment(token) {
+    let replacement = if wildcard_prefix(token).is_some() {
         format_wildcard_like(token, new_version)?
     } else {
         // セグメント数を保てない形 (プレリリース識別子やビルドメタデータを含む
@@ -516,10 +514,9 @@ fn find_gradle_strict_prefer_token(raw: &str) -> Option<(usize, usize)> {
 
 /// 包含下限のトークンを、直前の演算子とともに返す。
 ///
-/// 演算子を返すのは、PEP 440 の compatible release (`~=`) だけセグメント数を保って
-/// 書き換える必要があるため (セグメント数が暗黙上限の幅を決める)。
+/// 演算子と版の桁数で暗黙の上限が決まる指定は、書き換えでも桁数を保つ。
 fn find_inclusive_lower_bound_token(raw: &str) -> Option<(&'static str, usize, usize)> {
-    let operators = [">=", "~=", "==", "=", "^", "~"];
+    let operators = [">=", "~=", "~>", "==", "=", "^", "~"];
     let mut index = 0;
 
     while index < raw.len() {
@@ -555,7 +552,7 @@ fn find_bare_lower_bound_token(raw: &str) -> Option<(usize, usize)> {
 
 /// レンジ文字列から比較基準にする包含下限のバージョン文字列を返す。
 ///
-/// `>=` / `~=` / `==` / `=` / `^` / `~` の直後、または裸の下限トークンを、
+/// `>=` / `~=` / `~>` / `==` / `=` / `^` / `~` の直後、または裸の下限トークンを、
 /// カンマ/空白区切りの記述順に依存せず探して返す。書き換え側 (`format_range_like`)
 /// と同じトークン探索を使うため、judge が使う比較基準 version と、実際に writer が
 /// 書き換えるトークンが必ず一致する。これにより上限を先に書いたレンジ
@@ -585,6 +582,12 @@ fn contains_not_equal_operator(raw: &str) -> bool {
     raw.as_bytes()
         .windows(2)
         .any(|window| window == b"!=" || window == b"<>")
+}
+
+/// npm と Composer の範囲を区切るハイフンは独立した語。タブ区切りも受け付け、
+/// `1.0.0-rc.1` のように版の一部になっているハイフンとは区別する。
+pub(crate) fn has_hyphen_separator(raw: &str) -> bool {
+    raw.split_whitespace().any(|part| part == "-")
 }
 
 /// `partial_equal_is_range` は [`VersionSpec::partial_equal_is_range`] (部分版の `=` が
@@ -646,10 +649,11 @@ fn format_range_like(raw: &str, new_version: &str, partial_equal_is_range: bool)
         }
     }
 
+    let hyphen = has_hyphen_separator(trimmed);
     let has_explicit_range_syntax = trimmed.contains('<')
         || trimmed.contains('>')
         || trimmed.contains(',')
-        || trimmed.contains(" - ")
+        || hyphen
         || trimmed.contains("..<")
         || trimmed.contains("...");
 
@@ -677,7 +681,7 @@ fn format_range_like(raw: &str, new_version: &str, partial_equal_is_range: bool)
         return replace_version_token(raw, lower_start.0, lower_start.1, new_version);
     }
 
-    if trimmed.contains(" - ") || trimmed.contains("..<") || trimmed.contains("...") {
+    if hyphen || trimmed.contains("..<") || trimmed.contains("...") {
         let (start, end) = find_first_version_token(raw)?;
         return replace_version_token(raw, start, end, new_version);
     }
@@ -703,8 +707,7 @@ fn format_range_like(raw: &str, new_version: &str, partial_equal_is_range: bool)
         // npm と Cargo の部分版の `=` (`=1.2, <1.5`) も x-range なので要素の数を保つ。完全版を
         // 埋めると `=1.4.9` の完全一致へ狭まる。Composer と RubyGems の `=1.2` は `1.2.0` の
         // 完全一致なので、完全版を書く (#165)
-        if operator == "~="
-            || operator == "~"
+        if matches!(operator, "~=" | "~>" | "~")
             || (operator == "^" && all_numeric_segments_are_zero(&raw[start..end]))
             || (operator == "=" && partial_equal_is_range && is_partial_release(&raw[start..end]))
         {
