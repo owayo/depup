@@ -574,10 +574,19 @@ mod tests {
                 "",
             ),
         ]);
-        let mut adapter = MavenCentralAdapter::new(HttpClient::new().unwrap());
-        adapter.base_url = first;
-        adapter.fallback_urls = vec![second];
-        let versions = adapter.fetch_versions("example:library").await.unwrap();
+        let fetcher = crate::registry::versions::VersionFetcher::new(2, 1);
+        let manifest = |base: &str, fallback: &str, plugins: &[&str]| {
+            let mut adapter = MavenCentralAdapter::new(HttpClient::new().unwrap());
+            adapter.base_url = base.to_string();
+            adapter.fallback_urls = vec![fallback.to_string()];
+            adapter.plugin_urls = plugins.iter().map(|url| url.to_string()).collect();
+            fetcher.source_adapter(adapter)
+        };
+        let adapter = manifest(&first, &second, &[&first, &second]);
+        let versions = fetcher
+            .fetch(adapter.as_ref(), "example:library")
+            .await
+            .unwrap();
         assert_eq!(
             versions
                 .iter()
@@ -585,18 +594,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["1.0", "2.0", "3.0"]
         );
-        let newest_date = adapter
-            .fetch_release_date("example:library", "3.0")
+        let newest_date = fetcher
+            .release_date(adapter.as_ref(), "example:library", "3.0")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(newest_date.to_rfc3339(), "2026-09-23T00:00:00+00:00");
-        let current_date = adapter
-            .fetch_release_date("example:library", "1.0")
+        // 同じ座標に別の上限を指定したマニフェストは、別の版の POM だけを照会する。
+        let other = manifest(&first, &second, &[&first, &second]);
+        assert_eq!(
+            fetcher
+                .fetch(other.as_ref(), "example:library")
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        let current_date = fetcher
+            .release_date(other.as_ref(), "example:library", "1.0")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(current_date.to_rfc3339(), "2026-08-16T16:12:45+00:00");
+        assert!(!std::sync::Arc::ptr_eq(
+            &adapter,
+            &manifest(&second, &first, &[&first, &second])
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &adapter,
+            &manifest(&first, &second, &[&second, &first])
+        ));
         first_handle.join().unwrap();
         second_handle.join().unwrap();
     }

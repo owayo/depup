@@ -38,6 +38,8 @@ impl VersionLists {
     }
 }
 
+type SourceAdapters =
+    std::sync::Mutex<HashMap<(Language, String), Arc<dyn RegistryAdapter + Send + Sync>>>;
 type VersionFetchLocks = Arc<Mutex<HashMap<(Language, String), Arc<Mutex<Option<RegistryError>>>>>>;
 /// (言語, パッケージのキャッシュキー, 版) → 公開日 (公開日が無いと分かった版は `None`)
 type ReleaseDates = Mutex<HashMap<(Language, String, String), Option<DateTime<Utc>>>>;
@@ -49,6 +51,8 @@ pub(crate) type PublishedReleases =
 pub(crate) struct VersionFetcher {
     pub(crate) cache: Mutex<VersionLists>,
     fetch_locks: VersionFetchLocks,
+    /// 版一覧と同じ実行・取得元の範囲で、版ごとのリポジトリやタグの原綴りも共有する。
+    source_adapters: SourceAdapters,
     /// 解決した公開日。レジストリが公開日を持たないと答えた版 (`None`) も覚え、問い合わせ直さない
     release_dates: ReleaseDates,
     /// crates.io の各版が宣言する依存 (#236)。完全一致の宣言では候補取得時に読めた分を共有し、
@@ -81,12 +85,28 @@ impl VersionFetcher {
         Self {
             cache: Mutex::default(),
             fetch_locks: Arc::new(Mutex::new(HashMap::new())),
+            source_adapters: SourceAdapters::default(),
             release_dates: Mutex::new(HashMap::new()),
             published: Arc::default(),
             general_semaphore: Semaphore::new(general_concurrency),
             crates_io_semaphore: Semaphore::new(crates_io_concurrency),
             release_date_semaphore: Semaphore::new(RELEASE_DATE_CONCURRENCY),
         }
+    }
+
+    /// Maven と Swift は版一覧を取得したアダプタに公開日の照会先を保持する。
+    /// Maven の scope はライブラリ用・プラグイン用それぞれのリポジトリの順序を含む。
+    pub(crate) fn source_adapter(
+        &self,
+        adapter: impl RegistryAdapter + 'static,
+    ) -> Arc<dyn RegistryAdapter + Send + Sync> {
+        let key = (adapter.language(), adapter.cache_scope());
+        self.source_adapters
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(adapter))
+            .clone()
     }
 
     /// Go の +incompatible を使っている宣言だけ、通常は外す旧形式のタグも候補にする。

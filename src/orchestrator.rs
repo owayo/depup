@@ -1406,10 +1406,14 @@ impl Orchestrator {
         } else if info.language == Language::Rust {
             crates_io.clone()
         } else if info.language == Language::Java {
-            Arc::new(MavenCentralAdapter::for_manifest(
-                self.client.clone(),
-                &info.path,
-            ))
+            self.versions
+                .source_adapter(MavenCentralAdapter::for_manifest(
+                    self.client.clone(),
+                    &info.path,
+                ))
+        } else if info.language == Language::Swift {
+            self.versions
+                .source_adapter(GitHubTagsAdapter::new(self.client.clone()))
         } else {
             Arc::from(self.get_adapter(info.language))
         };
