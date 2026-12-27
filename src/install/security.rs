@@ -28,16 +28,18 @@ where
     }
     let requests = stream::iter(names)
         .map(|name| {
-            let before: Vec<_> = before
-                .iter()
-                .filter(|(package, _)| package == &name)
-                .map(|(_, version)| version.clone())
-                .collect();
-            let after: Vec<_> = after
-                .iter()
-                .filter(|(package, _)| package == &name)
-                .map(|(_, version)| version.clone())
-                .collect();
+            // (名前, 空文字列) はその名前のすべての版に先行するか、最初の版と等しい。
+            let start = (name, String::new());
+            let versions = |entries: &BTreeSet<(String, String)>| {
+                entries
+                    .range(&start..)
+                    .take_while(|(package, _)| package == &start.0)
+                    .map(|(_, version)| version.clone())
+                    .collect()
+            };
+            let before = versions(before);
+            let after = versions(after);
+            let name = start.0;
             let future = check(name.clone(), before, after);
             let bar = progress.bar();
             async move {
@@ -107,6 +109,37 @@ pub(super) fn rust_packages(entries: &RegistryLockEntries) -> BTreeSet<(String, 
 mod tests {
     use super::*;
     use crate::osv::{Advisory, Assessment, OsvChecker, Severity};
+
+    #[tokio::test]
+    async fn changed_names_receive_only_their_own_complete_sorted_versions() {
+        let lock = |entries: &[(&str, &str)]| -> BTreeSet<(String, String)> {
+            entries.iter().map(|&(n, v)| (n.into(), v.into())).collect()
+        };
+        let before = lock(&[("a", "2"), ("a", "1"), ("aa", "5"), ("removed", "1")]);
+        let after = lock(&[("z", "1"), ("a", "3"), ("aa", "5"), ("a", "2"), ("z", "0")]);
+        let seen = std::cell::RefCell::new(Vec::new());
+        check_changes(&before, &after, &Progress::disabled(), |name, old, new| {
+            seen.borrow_mut().push((name, old, new));
+            std::future::ready(Ok(None))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            seen.into_inner(),
+            [
+                (
+                    "a".to_string(),
+                    vec!["1".to_string(), "2".to_string()],
+                    vec!["2".to_string(), "3".to_string()]
+                ),
+                (
+                    "z".to_string(),
+                    vec![],
+                    vec!["0".to_string(), "1".to_string()]
+                ),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn all_coexisting_versions_share_one_fix_budget() {
