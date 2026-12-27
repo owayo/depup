@@ -504,11 +504,9 @@ fn update_version_catalog_version_alias(
                 in_target_block,
             )
         },
-        // `[versions.<alias>]` テーブル内は rich version メンバー指定時のみ書き換える
-        |line| {
-            update_member
-                .and_then(|member| replace_toml_string_member(line, member, formatted_version))
-        },
+        // `[versions.<alias>]` では、コメントや別の値に含まれる同名の文字列を除くため
+        // 行頭の代入キーが対象のメンバーと一致したときだけ書き換える (#376)。
+        |line| replace_assignment_string_value(line, &[update_member?], formatted_version),
     )
 }
 
@@ -1094,6 +1092,32 @@ other = { module = "org.example:a", version = "1.0.0" }
             .unwrap()
             .unwrap();
         assert!(updated.contains("require = \"1.7.36\""), "{updated}");
+    }
+
+    #[test]
+    fn rich_version_updates_only_the_prefer_assignment() {
+        let package = "org.example:lib";
+        for versions in [
+            r#"[versions.foo]
+strictly = "[1.0,2.0)" # prefer = "0.9.0"
+# prefer = "0.8.0"
+prefer = "1.1.0""#,
+            r#"[versions.foo]
+reject = ['prefer = "0.9.0"']
+'prefer' = '1.1.0' # keep this"#,
+            r#"[versions]
+foo = { strictly = "[1.0,2.0)", prefer = "1.1.0" } # prefer = "0.9.0""#,
+            r#"[versions]
+foo.strictly = "[1.0,2.0)" # prefer = "0.9.0"
+foo.prefer = "1.1.0""#,
+        ] {
+            let content = format!(
+                "{versions}\n\n[libraries]\nlib = {{ module = '{package}', version.ref = 'foo' }}\n"
+            );
+            let updated = update_version(&content, package, "1.2.0").unwrap().unwrap();
+            assert_eq!(updated, content.replace("1.1.0", "1.2.0"));
+            assert_eq!(find(&updated, package).version_spec.version, "1.2.0");
+        }
     }
 
     #[test]
