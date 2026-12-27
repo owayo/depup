@@ -1,6 +1,8 @@
 # depup の性能改善候補 30件
 
-[owayo/depup](https://github.com/owayo/depup) の [c5a3605](https://github.com/owayo/depup/tree/c5a36053e7263d92b6f1a0add5928df063ff838b) を調査した。以下の番号はこの文書内の通し番号。GitHub への登録と既存 Issue との照合は未完了。各項目の見出しをタイトル、続く本文を Issue の原稿として使える。
+[owayo/depup](https://github.com/owayo/depup) の [c5a3605](https://github.com/owayo/depup/tree/c5a36053e7263d92b6f1a0add5928df063ff838b) を調査し、起票時に [3f88443](https://github.com/owayo/depup/tree/3f88443cd305b3db6a06a0f69694adf53a6dfdb9) の変更と既存の Issue 204件を確認した。[GitHub に登録した30件](https://github.com/owayo/depup/issues?q=is%3Aissue%20label%3Aenhancement%20in%3Abody%20%22%E6%80%A7%E8%83%BD%E6%94%B9%E5%96%84%22%20sort%3Acreated-asc) の内訳は、優先度が高いもの8件、中程度のもの14件、効果の計測を先に行うもの8件。
+
+一覧の「番号」は文書内の通し番号。「GitHub」は各 Issue へのリンクで、件名からは調査時点の記録に移動できる。起票時に追記した関連 Issue や最新のコードへのリンクは GitHub の本文に記載した。
 
 **まず検証したいのは、pnpm の再探索、共有 Cargo.lock の解析、pnpm list の重複起動の3件。** いずれも結果を変えずに省ける処理を、外部の応答速度に左右されずに数えられる。Cargo の差し戻しに時間がかかる環境では 05・07・08 も優先したい。
 
@@ -12,38 +14,38 @@
 
 ## 一覧
 
-| 番号 | 優先度 | Issue 案 | 費用が増える条件・根拠 |
-|---:|---|---|---|
-| 01 | 高 | [pnpm の所属判定でメンバーごとにワークスペース全体を再探索しない](#issue-01) | 100メンバーの2経路で親を200回再検出 |
-| 02 | 高 | [Rust ワークスペースの Cargo.lock を Git 補完と OSV の判定で共有する](#issue-02) | 100マニフェストでTOMLを300回解析 |
-| 03 | 高 | [pnpm の age 監査と OSV 監査で同じ段階の pnpm list を共有する](#issue-03) | install 直前の同じグラフを2回取得 |
-| 04 | 高 | [pnpm の install 前後で同じ npm パッケージの公開日を繰り返し取得しない](#issue-04) | 前後共通の500パッケージ中、直接依存が50件なら計1,050回の照会 |
-| 05 | 高 | [Cargo.lock の差し戻しに使う公開日を上限付きで先読みする](#issue-05) | 最終監査は最大8件並行、差し戻し前は逐次取得 |
-| 06 | 高 | [複数の依存の更新をファイル単位でまとめ、全文の再解析とコピーを減らす](#issue-06) | 更新数に比例して全文を再構築 |
-| 07 | 高 | [Cargo.lock が同じ内容なら差分調査を省き、依存参照はパッケージ名で絞る](#issue-07) | リポジトリの lock で182,712回の候補照合 |
-| 08 | 高 | [Cargo の差し戻し順を決める際に残りの全ペアを毎回調べない](#issue-08) | 400件の鎖で約1,075万回の包含照合 |
-| 09 | 中 | [マニフェストごとに重複する age 設定の読み取りと祖先探索をまとめる](#issue-09) | 1マニフェストで基本設定を2回解決 |
-| 10 | 中 | [--only などで対象が空のときに OSV 用の lock 読み取りと pnpm 起動を省く](#issue-10) | 対象0件でも既存の pnpm lock を照会 |
-| 11 | 中 | [npm ワークスペースの OSV 基準版を共有 lock ごとに一度だけ解析する](#issue-11) | 50メンバー × 1万エントリを再検証 |
-| 12 | 中 | [Go と Swift の公開日候補を更新幅で一度に振り分ける](#issue-12) | 1万版で50,005,000回のポインタ比較 |
-| 13 | 中 | [版一覧キャッシュのヒット時に全バージョンを複製しない](#issue-13) | 同じ2,000版を100宣言で20万要素コピー |
-| 14 | 中 | [Maven と Swift で版一覧に紐づく取得元を共有し、公開日確認の再取得を省く](#issue-14) | 別の版の日付を求めると一覧を再取得 |
-| 15 | 中 | [Cargo の版一覧と公開版の依存情報で sparse index の応答を共有する](#issue-15) | 完全一致の依存で同一 URL に2回 GET |
-| 16 | 中 | [OSV の先読みで選んだ候補を初回判定でも使い、全版の再走査を減らす](#issue-16) | 先読みと本判定で同じ候補を再選択 |
-| 17 | 中 | [同じ依存の OSV フォールバック照会をマニフェスト間でまとめる](#issue-17) | 同じ版の組を別々に一括照会 |
-| 18 | 中 | [install 後の OSV 比較で変更したパッケージごとに前後の lock 全体を走査しない](#issue-18) | 前後各1万件、変更1,000パッケージで2,000万回比較 |
-| 19 | 中 | [GitHub Actions の参照をファイル横断で照会し、Docker Hub の直列待ちを減らす](#issue-19) | ファイル間とイメージ間で直列待ち |
-| 20 | 中 | [NuGet の DepupSha256 更新で同じ nupkg を一度だけ取得する](#issue-20) | 20プロジェクトで8 MiB の本体を計160 MiB受信する例 |
-| 21 | 中 | [独立したマニフェストの事前照会を上限付きで並行に進める](#issue-21) | 事前処理が終わるまで依存確認が始まらない |
-| 22 | 中 | [--audit-lock の OSV 照会で先頭の遅い応答が後続の開始を妨げないようにする](#issue-22) | 先頭の遅延で101件目の開始が遅れる |
-| 23 | 要計測 | [OSV の修正版表示で勧告の詳細キャッシュ全体を毎回走査しない](#issue-23) | 所見数とキャッシュ件数の積に比例 |
-| 24 | 要計測 | [Cargo の要求解決で探索中の制約を差分更新し、同じ充足判定を繰り返さない](#issue-24) | 探索の各段階で制約を再構築 |
-| 25 | 要計測 | [Cargo の Git 依存で取得済みの refs と整列済みタグ一覧を共有する](#issue-25) | キャッシュ済みの全 refs を判定ごとにコピー |
-| 26 | 要計測 | [Go Proxy で +incompatible のない版一覧を判定のために整列しない](#issue-26) | 該当タグがなくても全件ソート |
-| 27 | 要計測 | [大量の依存を JSON 出力するときの中間コピーと全文バッファを減らす](#issue-27) | 表示用オブジェクトと出力全文を同時保持 |
-| 28 | 要計測 | [サブモジュールの読み取り専用の事前確認を並行に進める](#issue-28) | 複数のリモートへの照会を直列実行 |
-| 29 | 要計測 | [レジストリの版一覧を整列するときに比較のたびに版文字列を解析しない](#issue-29) | 比較1回で2つの版を再解析 |
-| 30 | 要計測 | [mise の age 例外を併合する際の版の重複判定を高速化する](#issue-30) | 1,000版の重複で500,500回の比較 |
+| 番号 | GitHub | 優先度 | 件名 | 費用が増える条件・根拠 |
+|---:|---:|---|---|---|
+| 01 | [#382](https://github.com/owayo/depup/issues/382) | 高 | [pnpm の所属判定でメンバーごとにワークスペース全体を再探索しない](#issue-01) | 100メンバーの2経路で親を200回再検出 |
+| 02 | [#383](https://github.com/owayo/depup/issues/383) | 高 | [Rust ワークスペースの Cargo.lock を Git 補完と OSV の判定で共有する](#issue-02) | 100マニフェストでTOMLを300回解析 |
+| 03 | [#384](https://github.com/owayo/depup/issues/384) | 高 | [pnpm の age 監査と OSV 監査で同じ段階の pnpm list を共有する](#issue-03) | install 直前の同じグラフを2回取得 |
+| 04 | [#385](https://github.com/owayo/depup/issues/385) | 高 | [pnpm の install 前後で同じ npm パッケージの公開日を繰り返し取得しない](#issue-04) | 前後共通の500パッケージ中、直接依存が50件なら計1,050回の照会 |
+| 05 | [#386](https://github.com/owayo/depup/issues/386) | 高 | [Cargo.lock の差し戻しに使う公開日を上限付きで先読みする](#issue-05) | 最終監査は最大8件並行、差し戻し前は逐次取得 |
+| 06 | [#387](https://github.com/owayo/depup/issues/387) | 高 | [複数の依存の更新をファイル単位でまとめ、全文の再解析とコピーを減らす](#issue-06) | 更新数に比例して全文を再構築 |
+| 07 | [#388](https://github.com/owayo/depup/issues/388) | 高 | [Cargo.lock が同じ内容なら差分調査を省き、依存参照はパッケージ名で絞る](#issue-07) | リポジトリの lock で182,712回の候補照合 |
+| 08 | [#389](https://github.com/owayo/depup/issues/389) | 高 | [Cargo の差し戻し順を決める際に残りの全ペアを毎回調べない](#issue-08) | 400件の鎖で約1,075万回の包含照合 |
+| 09 | [#390](https://github.com/owayo/depup/issues/390) | 中 | [マニフェストごとに重複する age 設定の読み取りと祖先探索をまとめる](#issue-09) | 1マニフェストで基本設定を2回解決 |
+| 10 | [#391](https://github.com/owayo/depup/issues/391) | 中 | [--only などで対象が空のときに OSV 用の lock 読み取りと pnpm 起動を省く](#issue-10) | 対象0件でも既存の pnpm lock を照会 |
+| 11 | [#392](https://github.com/owayo/depup/issues/392) | 中 | [npm ワークスペースの OSV 基準版を共有 lock ごとに一度だけ解析する](#issue-11) | 50メンバー × 1万エントリを再検証 |
+| 12 | [#393](https://github.com/owayo/depup/issues/393) | 中 | [Go と Swift の公開日候補を更新幅で一度に振り分ける](#issue-12) | 1万版で50,005,000回のポインタ比較 |
+| 13 | [#394](https://github.com/owayo/depup/issues/394) | 中 | [版一覧キャッシュのヒット時に全バージョンを複製しない](#issue-13) | 同じ2,000版を100宣言で20万要素コピー |
+| 14 | [#395](https://github.com/owayo/depup/issues/395) | 中 | [Maven と Swift で版一覧に紐づく取得元を共有し、公開日確認の再取得を省く](#issue-14) | 別の版の日付を求めると一覧を再取得 |
+| 15 | [#396](https://github.com/owayo/depup/issues/396) | 中 | [Cargo の版一覧と公開版の依存情報で sparse index の応答を共有する](#issue-15) | 完全一致の依存で同一 URL に2回 GET |
+| 16 | [#397](https://github.com/owayo/depup/issues/397) | 中 | [OSV の先読みで選んだ候補を初回判定でも使い、全版の再走査を減らす](#issue-16) | 先読みと本判定で同じ候補を再選択 |
+| 17 | [#398](https://github.com/owayo/depup/issues/398) | 中 | [同じ依存の OSV フォールバック照会をマニフェスト間でまとめる](#issue-17) | 同じ版の組を別々に一括照会 |
+| 18 | [#399](https://github.com/owayo/depup/issues/399) | 中 | [install 後の OSV 比較で変更したパッケージごとに前後の lock 全体を走査しない](#issue-18) | 前後各1万件、変更1,000パッケージで2,000万回比較 |
+| 19 | [#400](https://github.com/owayo/depup/issues/400) | 中 | [GitHub Actions の参照をファイル横断で照会し、Docker Hub の直列待ちを減らす](#issue-19) | ファイル間とイメージ間で直列待ち |
+| 20 | [#401](https://github.com/owayo/depup/issues/401) | 中 | [NuGet の DepupSha256 更新で同じ nupkg を一度だけ取得する](#issue-20) | 20プロジェクトで8 MiB の本体を計160 MiB受信する例 |
+| 21 | [#402](https://github.com/owayo/depup/issues/402) | 中 | [独立したマニフェストの事前照会を上限付きで並行に進める](#issue-21) | 事前処理が終わるまで依存確認が始まらない |
+| 22 | [#403](https://github.com/owayo/depup/issues/403) | 中 | [--audit-lock の OSV 照会で先頭の遅い応答が後続の開始を妨げないようにする](#issue-22) | 先頭の遅延で101件目の開始が遅れる |
+| 23 | [#404](https://github.com/owayo/depup/issues/404) | 要計測 | [OSV の修正版表示で勧告の詳細キャッシュ全体を毎回走査しない](#issue-23) | 所見数とキャッシュ件数の積に比例 |
+| 24 | [#405](https://github.com/owayo/depup/issues/405) | 要計測 | [Cargo の要求解決で探索中の制約を差分更新し、同じ充足判定を繰り返さない](#issue-24) | 探索の各段階で制約を再構築 |
+| 25 | [#406](https://github.com/owayo/depup/issues/406) | 要計測 | [Cargo の Git 依存で取得済みの refs と整列済みタグ一覧を共有する](#issue-25) | キャッシュ済みの全 refs を判定ごとにコピー |
+| 26 | [#407](https://github.com/owayo/depup/issues/407) | 要計測 | [Go Proxy で +incompatible のない版一覧を判定のために整列しない](#issue-26) | 該当タグがなくても全件ソート |
+| 27 | [#408](https://github.com/owayo/depup/issues/408) | 要計測 | [大量の依存を JSON 出力するときの中間コピーと全文バッファを減らす](#issue-27) | 表示用オブジェクトと出力全文を同時保持 |
+| 28 | [#409](https://github.com/owayo/depup/issues/409) | 要計測 | [サブモジュールの読み取り専用の事前確認を並行に進める](#issue-28) | 複数のリモートへの照会を直列実行 |
+| 29 | [#410](https://github.com/owayo/depup/issues/410) | 要計測 | [レジストリの版一覧を整列するときに比較のたびに版文字列を解析しない](#issue-29) | 比較1回で2つの版を再解析 |
+| 30 | [#411](https://github.com/owayo/depup/issues/411) | 要計測 | [mise の age 例外を併合する際の版の重複判定を高速化する](#issue-30) | 1,000版の重複で500,500回の比較 |
 
 <a id="issue-01"></a>
 
