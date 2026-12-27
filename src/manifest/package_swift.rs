@@ -9,7 +9,7 @@
 //! - `.package(url:, "V1"..."V2")` → レンジ
 //! - `.package(path:)` → スキップ (ローカル依存)
 //! - `branch:` / `revision:` / `.branch()` / `.revision()` → スキップ (バージョンなし)
-//! - 行コメント (`//`) とブロックコメント (`/* ... */`) はスキップ
+//! - コメントや文字列 (raw・複数行を含む) 内の `.package()` はスキップ
 //! - 複数行の `.package()` 宣言に対応
 
 use crate::domain::{Dependency, Language, VersionSpec, VersionSpecKind};
@@ -176,116 +176,110 @@ fn swift_dependency(
     Some(Dependency::production(name, spec, Language::Swift))
 }
 
-/// コメントを空白に置き換え、元のバイト位置を保ったまま検索しやすくする
-fn mask_comments(content: &str) -> String {
-    fn push_masked(masked: &mut String, ch: char) {
-        if matches!(ch, '\n' | '\r') {
-            masked.push(ch);
-        } else {
-            for _ in 0..ch.len_utf8() {
-                masked.push(' ');
-            }
-        }
+/// コメントを空白、文字列の本文を同じバイト数の `_` に置き換える。
+/// 引用符を残して引数の位置を調べ、URL と版の値は元の本文から読む (#377)。
+fn mask_comments_and_strings(content: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum Context<'a> {
+        String { quotes: &'a [u8], hashes: &'a [u8] },
+        Interpolation(usize),
     }
 
-    let mut masked = String::with_capacity(content.len());
-    let mut index = 0;
     let bytes = content.as_bytes();
-    let mut in_string = false;
-    let mut block_depth = 0usize;
-
+    let mut masked = bytes.to_vec();
+    let mut stack = Vec::new();
+    let mut body_start = 0;
+    let mut index = 0;
     while index < bytes.len() {
-        if block_depth > 0 {
-            if bytes[index..].starts_with(b"/*") {
-                masked.push_str("  ");
-                block_depth += 1;
-                index += 2;
-                continue;
-            }
-
-            if bytes[index..].starts_with(b"*/") {
-                masked.push_str("  ");
-                block_depth -= 1;
-                index += 2;
-                continue;
-            }
-
-            let ch = content[index..]
-                .chars()
-                .next()
-                .expect("有効な UTF-8 文字を読む");
-            push_masked(&mut masked, ch);
-            index += ch.len_utf8();
-            continue;
-        }
-
-        if in_string {
-            if bytes[index] == b'\\' {
-                masked.push('\\');
+        let rest = &bytes[index..];
+        if let Some(Context::String { quotes, hashes }) = stack.last().copied() {
+            if rest
+                .strip_prefix(quotes)
+                .is_some_and(|s| s.starts_with(hashes))
+            {
+                stack.pop();
+                if stack.is_empty() {
+                    masked[body_start..index].fill(b'_');
+                }
+                index += quotes.len() + hashes.len();
+            } else if rest[0] == b'\\' && rest[1..].starts_with(hashes) {
+                // raw string のエスケープにも開始時と同じ数の `#` が要る。
+                index += 1 + hashes.len();
+                if bytes.get(index) == Some(&b'(') {
+                    stack.push(Context::Interpolation(1));
+                }
                 index += 1;
-                if index < bytes.len() {
-                    let ch = content[index..]
-                        .chars()
-                        .next()
-                        .expect("有効な UTF-8 文字を読む");
-                    masked.push(ch);
-                    index += ch.len_utf8();
-                }
-                continue;
-            }
-
-            let ch = content[index..]
-                .chars()
-                .next()
-                .expect("有効な UTF-8 文字を読む");
-            masked.push(ch);
-            index += ch.len_utf8();
-
-            if ch == '"' {
-                in_string = false;
+            } else {
+                index += 1;
             }
             continue;
         }
 
-        if bytes[index..].starts_with(b"//") {
-            masked.push_str("  ");
+        if rest.starts_with(b"//") {
+            let len = rest
+                .iter()
+                .position(|b| matches!(b, b'\n' | b'\r'))
+                .unwrap_or(rest.len());
+            masked[index..index + len].fill(b' ');
+            index += len;
+            continue;
+        }
+        if rest.starts_with(b"/*") {
+            let start = index;
             index += 2;
-            while index < bytes.len() {
-                let ch = content[index..]
-                    .chars()
-                    .next()
-                    .expect("有効な UTF-8 文字を読む");
-                if matches!(ch, '\n' | '\r') {
-                    masked.push(ch);
-                    index += ch.len_utf8();
-                    break;
+            let mut depth = 1usize;
+            while index < bytes.len() && depth > 0 {
+                if bytes[index..].starts_with(b"/*") {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index..].starts_with(b"*/") {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
                 }
-                push_masked(&mut masked, ch);
-                index += ch.len_utf8();
             }
+            masked[start..index].fill(b' ');
             continue;
         }
 
-        if bytes[index..].starts_with(b"/*") {
-            masked.push_str("  ");
-            block_depth = 1;
-            index += 2;
+        if rest[0] == b'"' {
+            let mut start = index;
+            while start > 0 && bytes[start - 1] == b'#' {
+                start -= 1;
+            }
+            // #"""# は引用符 1 個の文字列。三重引用符の直後が改行なら複数行。
+            let multiline =
+                rest.starts_with(b"\"\"\"") && matches!(rest.get(3), Some(b'\r' | b'\n'));
+            let quotes = &rest[..if multiline { 3 } else { 1 }];
+            if stack.is_empty() {
+                body_start = index + quotes.len();
+            }
+            stack.push(Context::String {
+                quotes,
+                hashes: &bytes[start..index],
+            });
+            index += quotes.len();
             continue;
         }
 
-        let ch = content[index..]
-            .chars()
-            .next()
-            .expect("有効な UTF-8 文字を読む");
-        masked.push(ch);
-        index += ch.len_utf8();
-
-        if ch == '"' {
-            in_string = true;
+        // 補間式の中の文字列や括弧で外側の文字列を閉じない。
+        if let Some(Context::Interpolation(depth)) = stack.last_mut() {
+            match rest[0] {
+                b'(' => *depth += 1,
+                b')' if *depth == 1 => {
+                    stack.pop();
+                }
+                b')' => *depth -= 1,
+                _ => {}
+            }
         }
+        index += 1;
     }
-
-    masked
+    if !stack.is_empty() {
+        masked[body_start..].fill(b'_');
+    }
+    String::from_utf8(masked).expect("ASCII の区切りで囲まれた範囲だけを置換した")
 }
 
 /// parse が依存として読む `.package(...)` の宣言 1 つ
@@ -297,13 +291,14 @@ struct SwiftDeclaration {
     dependency: Dependency,
 }
 
-/// コメントを伏せた本文から、版の指定を解析できた `.package(...)` の宣言を、書かれた順に返す。
+/// コード中で版の指定を解析できた `.package(...)` の宣言を、書かれた順に返す。
 ///
 /// parse と書き換えはこの一覧を共有する。同じ URL の宣言が複数あると、parse は解析できた
 /// 宣言の先頭を採るので、書き換えも同じ宣言を選ぶ。以前の書き換えは最初に現れた URL に固定して
 /// いたので、`#if` で分けた最初の宣言が `branch:` の形だと対象がずれ、報告した更新を書き換え
 /// られなかった (#170)。
-fn swift_declarations(clean: &str) -> Vec<SwiftDeclaration> {
+fn swift_declarations(content: &str) -> Vec<SwiftDeclaration> {
+    let clean = mask_comments_and_strings(content);
     let mut found = Vec::new();
 
     // より具体的なパターンを先に、汎用の FROM_RE を最後に試す (同じ位置では先のものが残る)
@@ -315,18 +310,15 @@ fn swift_declarations(clean: &str) -> Vec<SwiftDeclaration> {
         (&FROM_RE, VersionSpecKind::Caret),
     ];
     for (regex, kind) in single {
-        for caps in regex.captures_iter(clean) {
+        for caps in regex.captures_iter(&clean) {
             let (Some(whole), Some(url), Some(version)) = (caps.get(0), caps.get(1), caps.get(2))
             else {
                 continue;
             };
-            if let Some(dependency) = swift_dependency(
-                url.as_str(),
-                kind,
-                version.as_str().to_string(),
-                version.as_str(),
-                &[],
-            ) {
+            let value = &content[version.range()];
+            if let Some(dependency) =
+                swift_dependency(&content[url.range()], kind, value.to_string(), value, &[])
+            {
                 found.push(SwiftDeclaration {
                     start: whole.start(),
                     version: version.range(),
@@ -338,19 +330,20 @@ fn swift_declarations(clean: &str) -> Vec<SwiftDeclaration> {
 
     let ranges: [(&Regex, &str); 2] = [(&RANGE_HALF_OPEN_RE, "..<"), (&RANGE_CLOSED_RE, "...")];
     for (regex, operator) in ranges {
-        for caps in regex.captures_iter(clean) {
+        for caps in regex.captures_iter(&clean) {
             let (Some(whole), Some(url), Some(lower), Some(upper)) =
                 (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
             else {
                 continue;
             };
-            let raw = format!("{}{operator}{}", lower.as_str(), upper.as_str());
+            let start = &content[lower.range()];
+            let end = &content[upper.range()];
             if let Some(dependency) = swift_dependency(
-                url.as_str(),
+                &content[url.range()],
                 VersionSpecKind::Range,
-                raw,
-                lower.as_str(),
-                &[upper.as_str()],
+                format!("{start}{operator}{end}"),
+                start,
+                &[end],
             ) {
                 found.push(SwiftDeclaration {
                     start: whole.start(),
@@ -368,12 +361,9 @@ fn swift_declarations(clean: &str) -> Vec<SwiftDeclaration> {
 
 impl ManifestParser for PackageSwiftParser {
     fn parse(&self, content: &str) -> Result<Vec<Dependency>, ManifestError> {
-        // コメントをマスクし、URL やバージョン文字列の位置を保ったまま全体を走査する
-        let clean = mask_comments(content);
-
         // パッケージ名で重複を除去する (先に書かれた宣言を採る)
         let mut seen = std::collections::HashSet::new();
-        let dependencies = swift_declarations(&clean)
+        let dependencies = swift_declarations(content)
             .into_iter()
             .filter(|declaration| seen.insert(declaration.dependency.name.clone()))
             .map(|declaration| declaration.dependency)
@@ -408,8 +398,7 @@ impl ManifestParser for PackageSwiftParser {
 
         // parse が採る宣言 (同じ名前の宣言のうち、版の指定を解析できた最初のもの) の版
         // (範囲なら下限) の文字列だけを差し替える (#170)
-        let masked = mask_comments(content);
-        let declaration = swift_declarations(&masked)
+        let declaration = swift_declarations(content)
             .into_iter()
             .find(|declaration| declaration.dependency.name == package)
             .ok_or_else(|| ManifestError::InvalidVersionSpec {
@@ -434,6 +423,73 @@ mod tests {
 
     fn parse(content: &str) -> Result<Vec<Dependency>, ManifestError> {
         PackageSwiftParser.parse(content)
+    }
+
+    /// #377: 文字列の中の例と同じ URL の実宣言が後ろにある。
+    #[test]
+    fn raw_string_does_not_shadow_the_real_package() {
+        let content = r##"let note = #".package(url: "git@github.com:owner/repo.git", from: "1.0.0")"#
+let package = Package(
+    name: "Demo",
+    dependencies: [
+        .package(url: "git@github.com:owner/repo.git", from: "2.0.0")
+    ]
+)
+"##;
+        let deps = parse(content).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "owner/repo");
+        assert_eq!(deps[0].version_spec.version, "2.0.0");
+
+        let updated = PackageSwiftParser
+            .update_version(content, "owner/repo", "2.1.0")
+            .unwrap();
+        assert_eq!(updated, content.replace("2.0.0", "2.1.0"));
+        assert_eq!(parse(&updated).unwrap()[0].version_spec.version, "2.1.0");
+    }
+
+    #[test]
+    fn package_examples_inside_strings_are_never_updated() {
+        let content = r###"let example = "例 \" .package(url: \"git@github.com:a/b\", from: \"1.0.0\")"
+let raw = ##"引用 "# \##"## .package(url: "git@github.com:a/b", exact: "1.0.0")"##
+let multi = """
+    .package(url: "https://github.com/a/b", "1.0.0"..<"2.0.0")
+    """
+let rawMulti = ##"""
+    """# .package(url: "git@github.com:a/b", .upToNextMinor(from: "1.0.0"))
+    /* 例 */
+    """##
+let package = Package(name: "Demo", dependencies: [
+    .package(url: "https://github.com/c/d", exact: "3.0.0")
+])
+"###;
+        assert!(
+            PackageSwiftParser
+                .update_version(content, "a/b", "1.1.0")
+                .is_err()
+        );
+        let deps = parse(content).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "c/d");
+    }
+
+    #[test]
+    fn string_delimiters_and_interpolation_preserve_the_next_version_offset() {
+        let content = r###"let quote = #"""#
+let note = "例 \(String(describing: #".package(url: "git@github.com:a/b", from: "0.1.0")"#))"
+let path = ##"末尾のバックスラッシュ \"##
+let package = Package(name: "Demo", dependencies: [
+    .package(name: "Example", /* 説明 */ url: "https://github.com/a/b", "1.0.0"..<"2.0.0")
+])
+"###
+        .replace('\n', "\r\n");
+        let deps = parse(&content).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].version_spec.raw, "1.0.0..<2.0.0");
+        let updated = PackageSwiftParser
+            .update_version(&content, "a/b", "1.2.3")
+            .unwrap();
+        assert_eq!(updated, content.replace("1.0.0", "1.2.3"));
     }
 
     /// 回帰テスト (#170): 同じ URL の宣言が複数あると、parse が採る宣言 (版の指定を解析できた
