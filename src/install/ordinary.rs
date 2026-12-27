@@ -47,6 +47,17 @@ pub(crate) trait Checks {
     ) -> (LockAgeAuditResult, Option<AuditReceipt>);
     /// `program` は pnpm の lock を読む実行ファイル。install と同じ実体を渡す (#237)。
     async fn node_baseline(&self, directory: &Path, manager: &str, program: &Path) -> NodeBaseline;
+    async fn pnpm_baselines(
+        &self,
+        directory: &Path,
+        program: &Path,
+    ) -> (NodeBaseline, NodeBaseline) {
+        (
+            self.node_baseline(directory, "pnpm", program).await,
+            self.node_osv_snapshot(directory, "pnpm", program, true)
+                .await,
+        )
+    }
     async fn node_osv_snapshot(
         &self,
         directory: &Path,
@@ -109,6 +120,13 @@ impl Checks for SystemChecks<'_> {
     }
     async fn node_baseline(&self, directory: &Path, manager: &str, program: &Path) -> NodeBaseline {
         crate::node_lock::read_baseline(directory, manager, program).await
+    }
+    async fn pnpm_baselines(
+        &self,
+        directory: &Path,
+        program: &Path,
+    ) -> (NodeBaseline, NodeBaseline) {
+        crate::node_lock::pnpm_install_baselines(directory, program).await
     }
     async fn node_osv_snapshot(
         &self,
@@ -208,8 +226,7 @@ pub(crate) async fn run_with(
     // mise が入れ直したパッケージマネージャーは、ここで実体を解決し直す (#237)。
     tx.execute_linked_mise(&mut install);
     // 新しいパッケージマネージャーで、lockfile を書き換える前の版を読む。
-    let baselines = node_baselines(plan, result, &mut tx, checks, false).await;
-    let osv_baselines = node_baselines(plan, result, &mut tx, checks, true).await;
+    let (baselines, osv_baselines) = node_baselines(plan, result, &mut tx, checks).await;
     tx.prepare_uv(orchestrator).await;
     if !baselines.is_empty() || !osv_baselines.is_empty() {
         tx.stage_npm();
@@ -337,25 +354,24 @@ async fn node_baselines(
     result: &OrchestratorResult,
     tx: &mut InstallTransactions,
     checks: &impl Checks,
-    osv: bool,
-) -> BTreeMap<PathBuf, NodeBaseline> {
+) -> (
+    BTreeMap<PathBuf, NodeBaseline>,
+    BTreeMap<PathBuf, NodeBaseline>,
+) {
     let pending = tx.pending_report();
     let pm = SystemPackageManager::new();
     let mut baselines = BTreeMap::new();
+    let mut osv_baselines = BTreeMap::new();
+    let osv = checks.osv_enabled();
     for job in &plan.node_audits {
         let installs = plan.jobs.iter().any(|install| {
             install.language == Language::Node && install.directory == job.directory
         });
-        if !installs
-            || pending.holds(&job.directory.join("package.json"))
-            || !(if osv {
-                checks.osv_enabled()
-            } else {
-                job.policy
-                    .as_ref()
-                    .is_ok_and(|policy| policy.min_age.is_some())
-            })
-        {
+        let age = job
+            .policy
+            .as_ref()
+            .is_ok_and(|policy| policy.min_age.is_some());
+        if !installs || pending.holds(&job.directory.join("package.json")) || !(age || osv) {
             continue;
         }
         let Some((directory, manager)) = pending
@@ -364,32 +380,46 @@ async fn node_baselines(
         else {
             continue;
         };
-        if matches!(manager, "pnpm" | "npm") {
-            let program = pending.pnpm_program(&directory);
-            baselines.insert(
-                job.directory.clone(),
-                if let Some(pin) = result.pnpm_pin_baseline(&directory) {
-                    match tx.checked_pin_baseline(pin) {
-                        Ok(Some((_, snapshot))) if osv => crate::node_lock::osv_packages(snapshot)
-                            .map_or_else(NodeBaseline::Unknown, NodeBaseline::Known),
-                        Ok(Some((_, snapshot))) => NodeBaseline::Known(snapshot.packages.clone()),
-                        Ok(None) => NodeBaseline::Known(BTreeSet::new()),
-                        Err(reason) => {
-                            tx.fail_holder(&directory.join("pnpm-lock.yaml"), reason.clone());
-                            NodeBaseline::Unknown(reason)
-                        }
-                    }
-                } else if osv {
-                    checks
-                        .node_osv_snapshot(&directory, manager, &program, true)
-                        .await
-                } else {
-                    checks.node_baseline(&directory, manager, &program).await
-                },
-            );
+        if !matches!(manager, "pnpm" | "npm") {
+            continue;
+        }
+        let program = pending.pnpm_program(&directory);
+        if let Some(pin) = result.pnpm_pin_baseline(&directory) {
+            let checked = tx.checked_pin_baseline(pin);
+            if let Err(reason) = &checked {
+                tx.fail_holder(&directory.join("pnpm-lock.yaml"), reason.clone());
+            }
+            let baseline = |for_osv| match &checked {
+                Ok(Some((_, snapshot))) if for_osv => crate::node_lock::osv_packages(snapshot)
+                    .map_or_else(NodeBaseline::Unknown, NodeBaseline::Known),
+                Ok(Some((_, snapshot))) => NodeBaseline::Known(snapshot.packages.clone()),
+                Ok(None) => NodeBaseline::Known(BTreeSet::new()),
+                Err(reason) => NodeBaseline::Unknown(reason.clone()),
+            };
+            if age {
+                baselines.insert(job.directory.clone(), baseline(false));
+            }
+            if osv {
+                osv_baselines.insert(job.directory.clone(), baseline(true));
+            }
+        } else if age && osv && manager == "pnpm" {
+            let (before, verified) = checks.pnpm_baselines(&directory, &program).await;
+            baselines.insert(job.directory.clone(), before);
+            osv_baselines.insert(job.directory.clone(), verified);
+        } else {
+            if age {
+                let before = checks.node_baseline(&directory, manager, &program).await;
+                baselines.insert(job.directory.clone(), before);
+            }
+            if osv {
+                let verified = checks
+                    .node_osv_snapshot(&directory, manager, &program, true)
+                    .await;
+                osv_baselines.insert(job.directory.clone(), verified);
+            }
         }
     }
-    baselines
+    (baselines, osv_baselines)
 }
 
 /// 共有 Cargo.lock ごとに監査し、監査自身の差し戻しを採用して、復元する単位を失敗にする。

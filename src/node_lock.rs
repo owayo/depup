@@ -24,7 +24,7 @@ const PUBLICATION_CONCURRENCY: usize = 8;
 mod osv_baseline;
 mod targets;
 pub(crate) use osv_baseline::{
-    BaselineCache, osv_direct_baselines, osv_lock_snapshot, osv_packages,
+    BaselineCache, osv_direct_baselines, osv_lock_snapshot, osv_packages, pnpm_install_baselines,
 };
 pub use targets::verify_pnpm_update_targets;
 pub(crate) use targets::{DirectEdges, target_failures};

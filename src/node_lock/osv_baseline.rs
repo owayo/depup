@@ -33,17 +33,56 @@ async fn pnpm_osv_baseline(
     directory: &Path,
     program: &Path,
 ) -> Result<(Vec<u8>, BTreeSet<(String, String)>), String> {
+    let (_, bytes, snapshot) = pnpm_baseline_graph(directory, program, false).await?;
+    Ok((bytes, osv_packages(&snapshot)?))
+}
+
+/// install 直前だけ、同じ pnpm が読んだグラフから両方の基準を作る。
+/// age は元の版、OSV は実効 registry を確かめた公開版だけを使う。
+pub(crate) async fn pnpm_install_baselines(
+    directory: &Path,
+    program: &Path,
+) -> (NodeBaseline, NodeBaseline) {
+    if let Err(e) = std::fs::symlink_metadata(directory.join("pnpm-lock.yaml"))
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        let empty = NodeBaseline::Known(BTreeSet::new());
+        return (empty.clone(), empty);
+    }
+    match pnpm_baseline_graph(directory, program, true).await {
+        Ok((packages, _, snapshot)) => (
+            NodeBaseline::Known(packages),
+            osv_packages(&snapshot).map_or_else(NodeBaseline::Unknown, NodeBaseline::Known),
+        ),
+        Err(error) => (
+            NodeBaseline::Unknown(error.clone()),
+            NodeBaseline::Unknown(error),
+        ),
+    }
+}
+
+async fn pnpm_baseline_graph(
+    directory: &Path,
+    program: &Path,
+    keep_age: bool,
+) -> Result<(BTreeSet<(String, String)>, Vec<u8>, LockSnapshot), String> {
     // manifest の書き換え後の警告は、実行前の版の同一性を失わせない。
     let deadline = Instant::now() + NODE_AUDIT_BUDGET;
     let path = directory.join("pnpm-lock.yaml");
     let bytes = read_lock(&path, deadline).await?;
     let (value, _) = list_pnpm_lockfile(directory, program, deadline).await?;
     let mut snapshot = parse_pnpm_snapshot(&value)?;
+    drop(value);
+    let packages = if keep_age {
+        snapshot.packages.clone()
+    } else {
+        BTreeSet::new()
+    };
     verify_pnpm_registry_sources(directory, program, &mut snapshot, deadline).await?;
     if read_lock(&path, deadline).await? != bytes {
         return Err("pnpm lock changed during OSV baseline verification".into());
     }
-    Ok((bytes, osv_packages(&snapshot)?))
+    Ok((packages, bytes, snapshot))
 }
 
 pub(crate) fn osv_packages(snapshot: &LockSnapshot) -> Result<BTreeSet<(String, String)>, String> {
@@ -251,6 +290,67 @@ fn npm_direct_dependencies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_pnpm_lock_needs_no_list_for_either_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let empty = NodeBaseline::Known(BTreeSet::new());
+        assert_eq!(
+            pnpm_install_baselines(temp.path(), &temp.path().join("absent")).await,
+            (empty.clone(), empty)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_pnpm_list_supplies_age_and_osv_with_separate_source_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("pnpm");
+        let lock = temp.path().join("pnpm-lock.yaml");
+        let calls = temp.path().join("calls");
+        let example = BTreeSet::from([("example".to_owned(), "1.0.0".to_owned())]);
+        for (registry, edit) in [
+            ("https://registry.npmjs.org/", ""),
+            ("https://packages.example.com/", ""),
+            (
+                "https://registry.npmjs.org/",
+                "echo changed >> pnpm-lock.yaml",
+            ),
+        ] {
+            std::fs::write(&lock, "lockfileVersion: '9.0'\n").unwrap();
+            std::fs::write(&calls, "").unwrap();
+            crate::test_support::exec::write_script(
+                &program,
+                &format!(
+                    r#"#!/bin/sh
+if [ "$1" = config ]; then
+  {edit}
+  printf '%s\n' '"{registry}"'
+else
+  echo list >> calls
+  printf '%s\n' '[{{"dependencies":{{"example":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/example/-/example-1.0.0.tgz"}}}}}}]'
+  echo 'manifest differs from lockfile' >&2
+fi
+"#
+                ),
+                0o755,
+            );
+            let (age, osv) = pnpm_install_baselines(temp.path(), &program).await;
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "list\n");
+            if !edit.is_empty() {
+                assert!(matches!(age, NodeBaseline::Unknown(_)));
+                assert!(matches!(osv, NodeBaseline::Unknown(_)));
+            } else {
+                assert_eq!(age, NodeBaseline::Known(example.clone()));
+                let expected = if registry.contains("npmjs") {
+                    example.clone()
+                } else {
+                    BTreeSet::new()
+                };
+                assert_eq!(osv, NodeBaseline::Known(expected));
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
