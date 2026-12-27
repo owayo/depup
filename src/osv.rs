@@ -7,7 +7,7 @@
 //! API はパブリックで、認証トークンは不要。
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -185,7 +185,8 @@ struct OsvBatchResponse {
 /// 一括照会だけで安全と判断せず、同じ ID と更新時刻の詳細がそろった版だけを再利用する。
 #[derive(Debug, Default)]
 struct RecordCache {
-    details: HashMap<RecordId, Arc<OsvVuln>>,
+    // ID ごとに更新日時を区別する。一括照会は完全一致、修正版の表示は該当 ID の全履歴を使う。
+    details: HashMap<String, BTreeMap<String, Arc<OsvVuln>>>,
 }
 
 #[derive(Debug, Deserialize, Hash, PartialEq, Eq)]
@@ -197,10 +198,29 @@ struct RecordId {
 }
 
 impl RecordCache {
+    fn insert_detail(&mut self, record: &OsvVuln) {
+        if !record.id.is_empty() && !record.modified.is_empty() {
+            self.details
+                .entry(record.id.clone())
+                .or_default()
+                .entry(record.modified.clone())
+                .or_insert_with(|| Arc::new(record.clone()));
+        }
+    }
+
+    fn details_for(&self, ids: &HashSet<&str>) -> Vec<Arc<OsvVuln>> {
+        ids.iter()
+            .filter_map(|id| self.details.get(*id))
+            .flat_map(BTreeMap::values)
+            .filter(|record| record.withdrawn.is_none())
+            .cloned()
+            .collect()
+    }
+
     fn resolve(&self, key: &LookupKey, ids: &[RecordId]) -> Option<Vec<Advisory>> {
         let mut records = Vec::new();
         for id in ids {
-            let record = self.details.get(id)?;
+            let record = self.details.get(&id.id)?.get(&id.modified)?;
             if record.withdrawn.is_none() && !record.informational(&key.0, &key.1) {
                 records.push(record.as_ref().clone().into_advisory(&key.0, &key.1));
             }
@@ -634,16 +654,24 @@ impl OsvChecker {
         name: &str,
         version: &str,
         advisories: &[Advisory],
-    ) -> std::collections::BTreeMap<String, Vec<String>> {
-        let mut fixes = std::collections::BTreeMap::new();
+    ) -> BTreeMap<String, Vec<String>> {
         let Ok(current) = semver::Version::parse(version) else {
-            return fixes;
+            return BTreeMap::new();
         };
-        let cache = self.records.lock().await;
-        for (key, record) in &cache.details {
-            if !advisories.iter().any(|a| a.id == key.id) || record.withdrawn.is_some() {
-                continue;
-            }
+        let ids = advisories.iter().map(|a| a.id.as_str()).collect();
+        let records = self.records.lock().await.details_for(&ids);
+        Self::collect_fixes(ecosystem, name, &current, records.iter().map(AsRef::as_ref))
+    }
+
+    // 範囲の走査・版の解析と整列はキャッシュのロックを解放してから行う。
+    fn collect_fixes<'a>(
+        ecosystem: &str,
+        name: &str,
+        current: &semver::Version,
+        records: impl Iterator<Item = &'a OsvVuln>,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut fixes = BTreeMap::new();
+        for record in records {
             let versions = record
                 .affected
                 .as_array()
@@ -655,11 +683,12 @@ impl OsvChecker {
                 .flat_map(|range| range["events"].as_array().into_iter().flatten())
                 .filter_map(|event| event["fixed"].as_str())
                 .filter_map(|s| semver::Version::parse(s).ok())
-                .filter(|v| v.cmp_precedence(&current).is_gt())
+                .filter(|v| v.cmp_precedence(current).is_gt())
                 .collect::<std::collections::BTreeSet<_>>();
+            // 同じ ID の複数の記録は更新日時のキー順で、修正版を明記したものだけが上書きする。
             if !versions.is_empty() {
                 fixes.insert(
-                    key.id.clone(),
+                    record.id.clone(),
                     versions.into_iter().map(|v| v.to_string()).collect(),
                 );
             }
@@ -769,16 +798,7 @@ impl OsvChecker {
             {
                 let mut records = self.records.lock().await;
                 for record in &page.vulns {
-                    if !record.id.is_empty() && !record.modified.is_empty() {
-                        let key = RecordId {
-                            id: record.id.clone(),
-                            modified: record.modified.clone(),
-                        };
-                        records
-                            .details
-                            .entry(key)
-                            .or_insert_with(|| Arc::new(record.clone()));
-                    }
+                    records.insert_detail(record);
                 }
             }
             advisories.extend(page.into_advisories(ecosystem, name));
@@ -1984,6 +2004,123 @@ mod tests {
                 expected
             );
             assert_eq!(log.lock().unwrap().len(), MAX_QUERY_PAGES);
+        }
+    }
+
+    #[tokio::test]
+    async fn reported_fixes_keep_the_last_nonempty_revision_in_modified_key_order() {
+        let (url, _) = serve_osv_after(Duration::ZERO, |_, body| {
+            // 更新日時順とは逆に受け取る。後の空の結果や取り下げは上書きしない。
+            let text = match body["page_token"].as_str() {
+                None => {
+                    r#"{"next_page_token":"next","vulns":[
+                    {"id":"A","modified":"2026-01-02","affected":[
+                        {"package":{"ecosystem":"npm","name":"lib"},"ranges":[
+                            {"type":"SEMVER","events":[{"fixed":"1.10.0"},{"fixed":"1.0.0"}]},
+                            {"type":"ECOSYSTEM","events":[{"fixed":"1.9.0"},{"fixed":"1.10.0"}]},
+                            {"type":"GIT","events":[{"fixed":"2.0.0"}]}]},
+                        {"package":{"ecosystem":"npm","name":"other"},"ranges":[
+                            {"type":"SEMVER","events":[{"fixed":"3.0.0"}]}]}]},
+                    {"id":"A","modified":"2026-01-03","affected":[]},
+                    {"id":"B","modified":"2026-01-01","affected":[]}
+                ]}"#
+                }
+                Some(_) => {
+                    r#"{"vulns":[
+                    {"id":"A","modified":"2026-01-01","affected":[
+                        {"package":{"ecosystem":"npm","name":"lib"},"ranges":[
+                            {"type":"SEMVER","events":[{"fixed":"1.1.0"}]}]}]},
+                    {"id":"A","modified":"2026-01-04","withdrawn":"2026-01-05","affected":[
+                        {"package":{"ecosystem":"npm","name":"lib"},"ranges":[
+                            {"type":"SEMVER","events":[{"fixed":"4.0.0"}]}]}]},
+                    {"id":"C","modified":"2026-01-01","affected":[
+                        {"package":{"ecosystem":"npm","name":"lib"},"ranges":[
+                            {"type":"SEMVER","events":[{"fixed":"5.0.0"}]}]}]}
+                ]}"#
+                }
+            };
+            ("200 OK", text.into())
+        });
+        let checker = OsvChecker::with_api(&url, 1);
+        let mut advisories = checker.advisories("npm", "lib", "1.0.0").await.unwrap();
+        // C の詳細はキャッシュにあるが、この所見の対象には含めない。
+        advisories.retain(|a| a.id != "C");
+        let fixes = checker
+            .reported_fixes("npm", "lib", "1.0.0", &advisories)
+            .await;
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes["A"], ["1.9.0", "1.10.0"]);
+        let other = checker
+            .reported_fixes("npm", "other", "1.0.0", &advisories)
+            .await;
+        assert_eq!(other["A"], ["3.0.0"]);
+    }
+
+    /// 1 所見に 1 勧告。各方式でロックを取得した直後から解放直前までの 500 回の合計を測る。
+    #[tokio::test]
+    #[ignore = "ロック保持時間の計測用"]
+    async fn measure_reported_fixes_lock_time() {
+        use std::time::Instant;
+        use tokio::sync::Mutex;
+
+        let current = semver::Version::new(1, 0, 0);
+        let mut record: OsvVuln = serde_json::from_str(
+            r#"{"modified":"2026-01-01","affected":[
+                {"package":{"ecosystem":"npm","name":"lib"},"ranges":[
+                    {"type":"SEMVER","events":[{"fixed":"1.1.0"}]}]}]}"#,
+        )
+        .unwrap();
+        for size in [100, 1_000, 10_000] {
+            let mut flat = HashMap::new();
+            let mut indexed = RecordCache::default();
+            for i in 0..size {
+                record.id = format!("TEST-{i}");
+                indexed.insert_detail(&record);
+                let key = RecordId {
+                    id: record.id.clone(),
+                    modified: record.modified.clone(),
+                };
+                flat.insert(
+                    key,
+                    Arc::clone(&indexed.details[&record.id][&record.modified]),
+                );
+            }
+            let flat = Mutex::new(flat);
+            let indexed = Mutex::new(indexed);
+            let mut full_time = Duration::ZERO;
+            let mut indexed_time = Duration::ZERO;
+            let mut selected = 0;
+            for i in 0..500 {
+                let id = format!("TEST-{}", i % size);
+                let cache = flat.lock().await;
+                let start = Instant::now();
+                let matching = cache.iter().filter_map(|(key, record)| {
+                    (key.id == id && record.withdrawn.is_none()).then_some(record.as_ref())
+                });
+                let expected = OsvChecker::collect_fixes("npm", "lib", &current, matching);
+                full_time += start.elapsed();
+                drop(cache);
+
+                let ids = HashSet::from([id.as_str()]);
+                let cache = indexed.lock().await;
+                let start = Instant::now();
+                let records = cache.details_for(&ids);
+                indexed_time += start.elapsed();
+                drop(cache);
+                selected += records.len();
+                let fixes = OsvChecker::collect_fixes(
+                    "npm",
+                    "lib",
+                    &current,
+                    records.iter().map(AsRef::as_ref),
+                );
+                assert_eq!(fixes, expected);
+            }
+            assert_eq!(selected, 500);
+            println!(
+                "records={size} full_scan={} full_lock={full_time:?} indexed_scan={selected} indexed_lock={indexed_time:?}",
+                500 * size
+            );
         }
     }
 
