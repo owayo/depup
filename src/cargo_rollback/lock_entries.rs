@@ -1,7 +1,7 @@
 //! Cargo.lock のパッケージと依存辺を、取得元・多重度を含めて意味で比較する。
 
 use crate::manifest::parse_dependency_ref;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) type LockId = (String, String, Option<String>);
 
@@ -79,7 +79,7 @@ fn package_id(package: &toml::Value) -> Option<LockId> {
     ))
 }
 
-fn resolve_edge(ids: &[LockId], reference: &toml::Value) -> Edge {
+fn resolve_edge(by_name: &HashMap<&str, Vec<&LockId>>, reference: &toml::Value) -> Edge {
     let Some(text) = reference.as_str() else {
         return Edge::Invalid(reference.to_string());
     };
@@ -87,12 +87,14 @@ fn resolve_edge(ids: &[LockId], reference: &toml::Value) -> Edge {
         return Edge::Unresolved(text.into());
     };
     // git の取得元の `#<commit>` は参照には含まれない。
-    let mut matches = ids.iter().filter(|id| {
-        id.0 == reference.name
-            && reference
-                .version
-                .as_ref()
-                .is_none_or(|version| id.1 == *version)
+    let Some(ids) = by_name.get(reference.name.as_str()) else {
+        return Edge::Unresolved(text.into());
+    };
+    let mut matches = ids.iter().copied().filter(|id| {
+        reference
+            .version
+            .as_ref()
+            .is_none_or(|version| id.1 == *version)
             && reference.source.as_deref().is_none_or(|source| {
                 id.2.as_deref()
                     .is_some_and(|own| own.split('#').next() == Some(source))
@@ -117,6 +119,11 @@ pub(super) fn lock_tables(content: &str) -> BTreeMap<LockId, LockEntry> {
         .iter()
         .filter_map(|package| package_id(package))
         .collect();
+    // 同じ ID が重複していても、参照先を一意に決められないことを検出する。
+    let mut by_name: HashMap<&str, Vec<&LockId>> = HashMap::with_capacity(ids.len());
+    for id in &ids {
+        by_name.entry(&id.0).or_default().push(id);
+    }
     packages
         .into_iter()
         .filter_map(|package| {
@@ -128,7 +135,7 @@ pub(super) fn lock_tables(content: &str) -> BTreeMap<LockId, LockEntry> {
                 && let Some(toml::Value::Array(references)) = table.remove("dependencies")
             {
                 for reference in &references {
-                    *edges.entry(resolve_edge(&ids, reference)).or_insert(0) += 1;
+                    *edges.entry(resolve_edge(&by_name, reference)).or_insert(0) += 1;
                 }
             }
             Some((id, LockEntry { fields, edges }))

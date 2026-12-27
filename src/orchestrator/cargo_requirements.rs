@@ -344,7 +344,8 @@ impl Alignment<'_> {
         }
         self.load_universes(releases, &unit, &mut problem).await;
         let Some(mut component) = problem
-            .conflicts()
+            .solver()
+            .conflicts
             .filter(|conflicts| !conflicts.is_empty())
         else {
             return Vec::new();
@@ -427,7 +428,8 @@ impl Alignment<'_> {
         }
         self.load_universes(releases, &unit, &mut problem).await;
 
-        let Outcome::Solved(solution) = problem.solve(SEARCH_BUDGET) else {
+        let mut solver = problem.solver();
+        let Outcome::Solved(solution) = solver.solve(SEARCH_BUDGET) else {
             return Vec::new();
         };
         let mut changes = Vec::new();
@@ -441,7 +443,7 @@ impl Alignment<'_> {
             };
             let conflict = CargoRequirementConflict {
                 candidate: candidate.clone(),
-                requirements: problem.explain(&solution, position),
+                requirements: solver.explain(position),
             };
             match std::mem::replace(&mut payloads[position][selected], Payload::Original) {
                 Payload::Lowered { result, warnings } => changes.push((

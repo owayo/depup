@@ -7,7 +7,7 @@
 
 use crate::cargo_rollback::series::{SemverSeries, version_series};
 use semver::{BuildMetadata, Op, Version, VersionReq};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// crate 1 つの要求を満たせるかを確かめるときに試す、系列への割り当ての数の上限
 const SATISFIABILITY_BUDGET: usize = 10_000;
@@ -82,6 +82,7 @@ pub(crate) struct Problem {
 }
 
 /// 割り当てた選択肢が crate 1 つに課す要求 1 件
+#[derive(Clone, Copy)]
 struct Demand<'a> {
     /// 要求を課す宣言の番号
     declaration: usize,
@@ -90,114 +91,84 @@ struct Demand<'a> {
     edge: Option<&'a Edge>,
 }
 
-impl Demand<'_> {
-    fn requirement(&self) -> &VersionReq {
+impl<'a> Demand<'a> {
+    fn requirement(&self) -> &'a VersionReq {
         self.edge
             .map_or(&self.choice.requirement, |edge| &edge.requirement)
     }
 }
 
-impl Problem {
-    /// 割り当てた宣言が `package` に課す要求
-    fn demands<'a>(&'a self, assignment: &[Option<&'a Choice>], package: &str) -> Vec<Demand<'a>> {
-        let mut demands = Vec::new();
-        for (index, (declaration, choice)) in self.declarations.iter().zip(assignment).enumerate() {
-            let Some(choice) = choice else {
-                continue;
-            };
-            if declaration.package == package {
-                demands.push(Demand {
-                    declaration: index,
-                    choice,
-                    edge: None,
-                });
-            }
-            for edge in choice.edges.iter().filter(|edge| edge.package == package) {
-                demands.push(Demand {
-                    declaration: index,
-                    choice,
-                    edge: Some(edge),
-                });
-            }
+/// 公開版の集合が変わらない間だけ、その crate の要求と各版の一致結果を共有する。
+#[derive(Default)]
+struct Constraints<'a> {
+    versions: Option<&'a [Version]>,
+    demands: Vec<Demand<'a>>,
+    matches: HashMap<&'a VersionReq, Vec<bool>>,
+    /// 探索全体で組を覚えると予算に比例して増えるため、直前の 1 組だけを残す。
+    last: Option<(Vec<&'a VersionReq>, Option<bool>)>,
+}
+
+impl<'a> Constraints<'a> {
+    fn satisfied(&mut self) -> Option<bool> {
+        if let Some((requirements, result)) = &self.last
+            && self
+                .demands
+                .iter()
+                .map(Demand::requirement)
+                .eq(requirements.iter().copied())
+        {
+            return *result;
         }
-        demands
+        let requirements: Vec<_> = self.demands.iter().map(Demand::requirement).collect();
+        let result = self.holds(&requirements);
+        self.last = Some((requirements, result));
+        result
     }
 
-    /// `package` への要求を同時に満たせるか。版の全体が分からない crate は満たせるとみなす
-    fn holds(&self, package: &str, requirements: &[&VersionReq]) -> Option<bool> {
-        match self.universes.get(package) {
-            Some(versions) => satisfiable(versions, requirements),
+    fn holds(&mut self, requirements: &[&'a VersionReq]) -> Option<bool> {
+        match self.versions {
+            Some(versions) => satisfiable(versions, requirements, &mut self.matches),
             None => Some(true),
         }
     }
+}
 
-    /// 割り当てで満たせない crate。確かめきれなければ `None`
-    fn unsatisfied(&self, assignment: &[Option<&Choice>]) -> Option<BTreeSet<String>> {
-        let mut unsatisfied = BTreeSet::new();
-        for package in self.universes.keys() {
-            let demands = self.demands(assignment, package);
-            let requirements: Vec<_> = demands.iter().map(Demand::requirement).collect();
-            if !self.holds(package, &requirements)? {
-                unsatisfied.insert(package.clone());
-            }
+/// 候補を広げたら公開版の集合も変わりうるので、問題を借用する間だけ使う (#405)。
+pub(super) struct Solver<'a> {
+    problem: &'a Problem,
+    packages: BTreeMap<&'a str, Constraints<'a>>,
+    /// 先頭の選択肢で新しく生じる衝突。初期判定の手数が尽きたら None。
+    pub(super) conflicts: Option<BTreeSet<String>>,
+}
+
+impl Problem {
+    pub(super) fn solver(&self) -> Solver<'_> {
+        // 版が分からない crate の要求も、衝突の説明には使う。
+        let mut packages = BTreeMap::<&str, Constraints<'_>>::new();
+        for declaration in &self.declarations {
+            packages.entry(&declaration.package).or_default();
         }
-        Some(unsatisfied)
-    }
-
-    /// 実行前のマニフェストのままでも満たせない crate。利用者の宣言が元から衝突している
-    /// crate で、この実行の更新が起こした衝突ではないので、確かめる対象から外す
-    fn preexisting(&self) -> Option<BTreeSet<String>> {
-        let current: Vec<_> = self
-            .declarations
-            .iter()
-            .map(|declaration| Some(&declaration.current))
-            .collect();
-        self.unsatisfied(&current)
-    }
-
-    /// 先頭の選択肢の組が新しく起こす衝突の crate。確かめきれなければ `None`
-    pub fn conflicts(&self) -> Option<BTreeSet<String>> {
-        let first: Vec<_> = self
-            .declarations
-            .iter()
-            .map(|declaration| declaration.choices.first())
-            .collect();
-        let preexisting = self.preexisting()?;
-        Some(
-            self.unsatisfied(&first)?
-                .difference(&preexisting)
-                .cloned()
-                .collect(),
-        )
-    }
-
-    /// 要求を満たす組を探す。`budget` は試す選択肢の数の上限
-    pub fn solve(&self, mut budget: usize) -> Outcome {
-        let Some(preexisting) = self.preexisting() else {
-            return Outcome::Unverified;
+        for (name, versions) in &self.universes {
+            packages.entry(name).or_default().versions = Some(versions);
+        }
+        let mut solver = Solver {
+            problem: self,
+            packages,
+            conflicts: None,
         };
-        match self.conflicts() {
-            None => return Outcome::Unverified,
-            Some(conflicts) if conflicts.is_empty() => return Outcome::Consistent,
-            Some(_) => {}
+        // 元からの衝突も先頭の組の判定までは数える。64 件を超えたときの扱いを保つため。
+        if let Some(existing) =
+            solver.unsatisfied(self.declarations.iter().map(|d| Some(&d.current)))
+            && let Some(mut first) =
+                solver.unsatisfied(self.declarations.iter().map(|d| d.choices.first()))
+        {
+            first.retain(|package| !existing.contains(package));
+            solver
+                .packages
+                .retain(|package, _| !existing.contains(*package));
+            solver.conflicts = Some(first);
         }
-        let checked = Problem {
-            declarations: self.declarations.clone(),
-            universes: self
-                .universes
-                .iter()
-                .filter(|(package, _)| !preexisting.contains(*package))
-                .map(|(package, versions)| (package.clone(), versions.clone()))
-                .collect(),
-        };
-        let order = checked.order();
-        let mut assignment = vec![None; checked.declarations.len()];
-        let mut unverified = false;
-        match checked.search(&order, &mut assignment, &mut budget, &mut unverified) {
-            Some(solution) => Outcome::Solved(solution),
-            None if unverified => Outcome::Unverified,
-            None => Outcome::Unsolvable,
-        }
+        solver
     }
 
     /// 探索の順序。選択肢が 1 つの宣言 (固定の制約) を先に置き、残りは依存元から
@@ -265,140 +236,6 @@ impl Problem {
         order
     }
 
-    /// `order` の順に選択肢を割り当て、割り当て済みの要求で満たせない crate が出たら戻る。
-    /// 要求は増えるほど満たしにくくなるので、途中の割り当てで満たせなければ枝ごと捨ててよい
-    fn search<'a>(
-        &'a self,
-        order: &[usize],
-        assignment: &mut Vec<Option<&'a Choice>>,
-        budget: &mut usize,
-        unverified: &mut bool,
-    ) -> Option<Vec<usize>> {
-        let Some((&index, rest)) = order.split_first() else {
-            return Some(
-                assignment
-                    .iter()
-                    .zip(&self.declarations)
-                    .map(|(choice, declaration)| {
-                        let choice = choice.expect("全宣言に割り当て済み");
-                        declaration
-                            .choices
-                            .iter()
-                            .position(|candidate| std::ptr::eq(candidate, choice))
-                            .expect("割り当てた選択肢は宣言の選択肢")
-                    })
-                    .collect(),
-            );
-        };
-        let declaration = &self.declarations[index];
-        for choice in &declaration.choices {
-            if *budget == 0 {
-                *unverified = true;
-                break;
-            }
-            *budget -= 1;
-            assignment[index] = Some(choice);
-            let touched: BTreeSet<&str> = std::iter::once(declaration.package.as_str())
-                .chain(choice.edges.iter().map(|edge| edge.package.as_str()))
-                .collect();
-            let mut consistent = true;
-            for package in touched {
-                let demands = self.demands(assignment, package);
-                let requirements: Vec<_> = demands.iter().map(Demand::requirement).collect();
-                match self.holds(package, &requirements) {
-                    Some(true) => {}
-                    Some(false) => {
-                        consistent = false;
-                        break;
-                    }
-                    None => {
-                        *unverified = true;
-                        consistent = false;
-                        break;
-                    }
-                }
-            }
-            if consistent && let Some(solution) = self.search(rest, assignment, budget, unverified)
-            {
-                return Some(solution);
-            }
-        }
-        assignment[index] = None;
-        None
-    }
-
-    /// `assignment` (宣言ごとの選択肢の番号) で、宣言 `index` の先頭の選択肢を満たせない
-    /// 理由の要求を、説明の文で返す
-    pub fn explain(&self, assignment: &[usize], index: usize) -> Vec<String> {
-        let mut trial: Vec<Option<&Choice>> = self
-            .declarations
-            .iter()
-            .zip(assignment)
-            .map(|(declaration, &choice)| declaration.choices.get(choice))
-            .collect();
-        let declaration = &self.declarations[index];
-        let Some(first) = declaration.choices.first() else {
-            return Vec::new();
-        };
-        trial[index] = Some(first);
-        // 元からの衝突は探索でも見ていないので、説明にも使わない
-        let preexisting = self.preexisting().unwrap_or_default();
-        let others = |package: &str| -> Vec<Demand<'_>> {
-            if preexisting.contains(package) {
-                return Vec::new();
-            }
-            self.demands(&trial, package)
-                .into_iter()
-                .filter(|demand| demand.declaration != index)
-                .collect()
-        };
-        let mut statements = Vec::new();
-        // 先頭の選択肢の要求と両立しない、ほかの宣言と公開版の依存の要求
-        for demand in others(&declaration.package) {
-            if self.holds(
-                &declaration.package,
-                &[&first.requirement, demand.requirement()],
-            ) == Some(false)
-            {
-                statements.push(self.statement(&demand));
-            }
-        }
-        // 先頭の選択肢の公開版の依存のうち、ほかの要求と両立しないもの
-        for edge in &first.edges {
-            if preexisting.contains(&edge.package) {
-                continue;
-            }
-            let demands = others(&edge.package);
-            let mut requirements: Vec<_> = demands.iter().map(Demand::requirement).collect();
-            requirements.push(&edge.requirement);
-            if self.holds(&edge.package, &requirements) != Some(false) {
-                continue;
-            }
-            statements.push(self.statement(&Demand {
-                declaration: index,
-                choice: first,
-                edge: Some(edge),
-            }));
-            for demand in &demands {
-                if self.holds(&edge.package, &[&edge.requirement, demand.requirement()])
-                    == Some(false)
-                {
-                    statements.push(self.statement(demand));
-                }
-            }
-        }
-        if statements.is_empty() {
-            statements.extend(
-                others(&declaration.package)
-                    .iter()
-                    .map(|demand| self.statement(demand)),
-            );
-        }
-        let mut seen = BTreeSet::new();
-        statements.retain(|statement| seen.insert(statement.clone()));
-        statements
-    }
-
     /// 要求 1 件の説明 (`gpui-base 0.10.0 requires gpui-pre =0.3.12` /
     /// `Cargo.toml declares gpui-pre =0.3.9`)
     fn statement(&self, demand: &Demand<'_>) -> String {
@@ -419,6 +256,180 @@ impl Problem {
                 edge.requirement
             ),
         }
+    }
+}
+
+impl<'a> Solver<'a> {
+    /// 探索の順が宣言順と異なる場合も、ビット位置と理由文は元の宣言順に保つ。
+    /// 同じ宣言から同じ crate に複数の辺があるときは記載順に追加する。
+    fn assign(&mut self, index: usize, choice: &'a Choice) {
+        let declaration = &self.problem.declarations[index];
+        for edge in std::iter::once(None).chain(choice.edges.iter().map(Some)) {
+            let package = edge.map_or(&declaration.package, |edge| &edge.package);
+            if let Some(state) = self.packages.get_mut(package.as_str()) {
+                let position = state.demands.partition_point(|d| d.declaration <= index);
+                state.demands.insert(
+                    position,
+                    Demand {
+                        declaration: index,
+                        choice,
+                        edge,
+                    },
+                );
+            }
+        }
+    }
+
+    fn unsatisfied(
+        &mut self,
+        choices: impl Iterator<Item = Option<&'a Choice>>,
+    ) -> Option<BTreeSet<String>> {
+        for (index, choice) in choices.enumerate() {
+            if let Some(choice) = choice {
+                self.assign(index, choice);
+            }
+        }
+        let mut conflicts = BTreeSet::new();
+        for (&package, state) in &mut self.packages {
+            if !state.satisfied()? {
+                conflicts.insert(package.to_string());
+            }
+            state.demands.clear();
+        }
+        Some(conflicts)
+    }
+
+    /// 要求を満たす組を探す。予算は試す選択肢の数で数える。
+    pub(super) fn solve(&mut self, mut budget: usize) -> Outcome {
+        match &self.conflicts {
+            None => return Outcome::Unverified,
+            Some(conflicts) if conflicts.is_empty() => return Outcome::Consistent,
+            Some(_) => {}
+        }
+        for state in self.packages.values_mut() {
+            state.demands.clear();
+        }
+        let order = self.problem.order();
+        let mut assignment = vec![0; order.len()];
+        let mut unverified = false;
+        if self.search(&order, &mut assignment, &mut budget, &mut unverified) {
+            Outcome::Solved(assignment)
+        } else if unverified {
+            Outcome::Unverified
+        } else {
+            Outcome::Unsolvable
+        }
+    }
+
+    /// 追加した要求だけを戻す。解が見つかった場合は説明に使うため残す。
+    fn search(
+        &mut self,
+        order: &[usize],
+        assignment: &mut [usize],
+        budget: &mut usize,
+        unverified: &mut bool,
+    ) -> bool {
+        let Some((&index, rest)) = order.split_first() else {
+            return true;
+        };
+        let declaration = &self.problem.declarations[index];
+        for (selected, choice) in declaration.choices.iter().enumerate() {
+            if *budget == 0 {
+                *unverified = true;
+                break;
+            }
+            *budget -= 1;
+            assignment[index] = selected;
+            self.assign(index, choice);
+            let touched: BTreeSet<&str> = std::iter::once(declaration.package.as_str())
+                .chain(choice.edges.iter().map(|edge| edge.package.as_str()))
+                .collect();
+            let consistent = touched.iter().all(|&package| {
+                let Some(state) = self.packages.get_mut(package) else {
+                    return true;
+                };
+                state.satisfied().unwrap_or_else(|| {
+                    *unverified = true;
+                    false
+                })
+            });
+            if consistent && self.search(rest, assignment, budget, unverified) {
+                return true;
+            }
+            for package in touched {
+                if let Some(state) = self.packages.get_mut(package) {
+                    state.demands.retain(|d| d.declaration != index);
+                }
+            }
+        }
+        false
+    }
+
+    fn holds(&mut self, package: &str, requirements: &[&'a VersionReq]) -> Option<bool> {
+        match self.packages.get_mut(package) {
+            Some(state) => state.holds(requirements),
+            None => Some(true),
+        }
+    }
+
+    fn others(&self, package: &str, index: usize) -> Vec<Demand<'a>> {
+        self.packages
+            .get(package)
+            .into_iter()
+            .flat_map(|state| &state.demands)
+            .filter(|demand| demand.declaration != index)
+            .copied()
+            .collect()
+    }
+
+    /// 解のほかの宣言と、宣言の先頭の選択肢を両立できない理由を返す。
+    pub(super) fn explain(&mut self, index: usize) -> Vec<String> {
+        let declaration = &self.problem.declarations[index];
+        let Some(first) = declaration.choices.first() else {
+            return Vec::new();
+        };
+        let mut statements = Vec::new();
+        // 先頭の選択肢の要求と両立しない、ほかの宣言と公開版の依存の要求
+        for demand in self.others(&declaration.package, index) {
+            if self.holds(
+                &declaration.package,
+                &[&first.requirement, demand.requirement()],
+            ) == Some(false)
+            {
+                statements.push(self.problem.statement(&demand));
+            }
+        }
+        // 先頭の選択肢の公開版の依存のうち、ほかの要求と両立しないもの
+        for edge in &first.edges {
+            let demands = self.others(&edge.package, index);
+            let mut requirements: Vec<_> = demands.iter().map(Demand::requirement).collect();
+            requirements.push(&edge.requirement);
+            if self.holds(&edge.package, &requirements) != Some(false) {
+                continue;
+            }
+            statements.push(self.problem.statement(&Demand {
+                declaration: index,
+                choice: first,
+                edge: Some(edge),
+            }));
+            for demand in &demands {
+                if self.holds(&edge.package, &[&edge.requirement, demand.requirement()])
+                    == Some(false)
+                {
+                    statements.push(self.problem.statement(demand));
+                }
+            }
+        }
+        if statements.is_empty() {
+            statements.extend(
+                self.others(&declaration.package, index)
+                    .iter()
+                    .map(|demand| self.problem.statement(demand)),
+            );
+        }
+        let mut seen = BTreeSet::new();
+        statements.retain(|statement| seen.insert(statement.clone()));
+        statements
     }
 }
 
@@ -446,7 +457,11 @@ pub(crate) fn same_release(a: &Version, b: &Version) -> bool {
 
 /// `requirements` のすべてを、系列ごとに 1 版まで選んだ `versions` の版で満たせるか。
 /// 確かめる手数の上限に達したら `None`
-pub(crate) fn satisfiable(versions: &[Version], requirements: &[&VersionReq]) -> Option<bool> {
+fn satisfiable<'a>(
+    versions: &[Version],
+    requirements: &[&'a VersionReq],
+    matches: &mut HashMap<&'a VersionReq, Vec<bool>>,
+) -> Option<bool> {
     const MAX_REQUIREMENTS: usize = u64::BITS as usize;
     if requirements.len() > MAX_REQUIREMENTS {
         return None;
@@ -458,12 +473,21 @@ pub(crate) fn satisfiable(versions: &[Version], requirements: &[&VersionReq]) ->
     };
     // 系列ごとに、1 版で同時に満たせる要求の集合 (ほかの集合に含まれるものは除く)
     let mut by_series: BTreeMap<SemverSeries, BTreeSet<u64>> = BTreeMap::new();
-    for version in versions {
-        let mask = requirements
-            .iter()
-            .enumerate()
-            .filter(|(_, requirement)| requirement.matches(version))
-            .fold(0u64, |mask, (bit, _)| mask | (1 << bit));
+    let mut masks = vec![0u64; versions.len()];
+    for (bit, &requirement) in requirements.iter().enumerate() {
+        let matched = matches.entry(requirement).or_insert_with(|| {
+            versions
+                .iter()
+                .map(|version| requirement.matches(version))
+                .collect()
+        });
+        for (mask, &hit) in masks.iter_mut().zip(matched.iter()) {
+            if hit {
+                *mask |= 1 << bit;
+            }
+        }
+    }
+    for (version, mask) in versions.iter().zip(masks) {
         if mask != 0 {
             by_series
                 .entry(version_series(version))
@@ -530,6 +554,10 @@ fn cover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn satisfiable(versions: &[Version], requirements: &[&VersionReq]) -> Option<bool> {
+        super::satisfiable(versions, requirements, &mut HashMap::new())
+    }
 
     fn versions(list: &[&str]) -> Vec<Version> {
         list.iter()
@@ -604,16 +632,17 @@ mod tests {
             universes: gpui_universes(),
         };
         assert_eq!(
-            problem.conflicts(),
+            problem.solver().conflicts,
             Some(BTreeSet::from(["gpui-pre".to_string()]))
         );
-        let Outcome::Solved(solution) = problem.solve(1_000) else {
+        let mut solver = problem.solver();
+        let Outcome::Solved(solution) = solver.solve(1_000) else {
             panic!("解が見つからない");
         };
         // gpui-base は最新の 0.10.0 を保ち、gpui-pre はそれが要求する 0.3.12 に下げる
         assert_eq!(solution, vec![1, 0]);
         assert_eq!(
-            problem.explain(&solution, 0),
+            solver.explain(0),
             ["gpui-base 0.10.0 requires gpui-pre =0.3.12"]
         );
     }
@@ -628,12 +657,13 @@ mod tests {
             ],
             universes: gpui_universes(),
         };
-        let Outcome::Solved(solution) = problem.solve(1_000) else {
+        let mut solver = problem.solver();
+        let Outcome::Solved(solution) = solver.solve(1_000) else {
             panic!("解が見つからない");
         };
         assert_eq!(solution, vec![1, 0]);
         assert_eq!(
-            problem.explain(&solution, 0),
+            solver.explain(0),
             ["gpui-base 0.8.0 requires gpui-pre =0.3.9"]
         );
     }
@@ -649,12 +679,13 @@ mod tests {
             ],
             universes: gpui_universes(),
         };
-        let Outcome::Solved(solution) = problem.solve(1_000) else {
+        let mut solver = problem.solver();
+        let Outcome::Solved(solution) = solver.solve(1_000) else {
             panic!("解が見つからない");
         };
         assert_eq!(solution, vec![0, 2]);
         assert_eq!(
-            problem.explain(&solution, 1),
+            solver.explain(1),
             [
                 "gpui-base 0.10.0 requires gpui-pre =0.3.12",
                 "Cargo.toml declares gpui-pre =0.3.9",
@@ -675,7 +706,7 @@ mod tests {
             ],
             universes: gpui_universes(),
         };
-        assert_eq!(problem.solve(1_000), Outcome::Solved(vec![1, 0]));
+        assert_eq!(problem.solver().solve(1_000), Outcome::Solved(vec![1, 0]));
     }
 
     /// 系列が違えば共存できるので、衝突にしない
@@ -691,8 +722,8 @@ mod tests {
                 versions(&["0.3.0", "0.3.1", "0.4.0"]),
             )]),
         };
-        assert_eq!(problem.conflicts(), Some(BTreeSet::new()));
-        assert_eq!(problem.solve(1_000), Outcome::Consistent);
+        assert_eq!(problem.solver().conflicts, Some(BTreeSet::new()));
+        assert_eq!(problem.solver().solve(1_000), Outcome::Consistent);
     }
 
     /// 依存元が 2 つあり、同じ系列の違う版を要求すれば、依存先をどう選んでも満たせない。
@@ -716,12 +747,13 @@ mod tests {
                 versions(&["0.3.0", "0.3.1", "0.3.2"]),
             )]),
         };
-        let Outcome::Solved(solution) = problem.solve(1_000) else {
+        let mut solver = problem.solver();
+        let Outcome::Solved(solution) = solver.solve(1_000) else {
             panic!("解が見つからない");
         };
         assert_eq!(solution, vec![0, 1, 0]);
         assert_eq!(
-            problem.explain(&solution, 1),
+            solver.explain(1),
             [
                 "left 2.0.0 requires shared =0.3.2",
                 "right 1.0.0 requires shared =0.3.1",
@@ -755,7 +787,7 @@ mod tests {
         };
         // plugin 3.0.0 は core 0.3.9 を要求するが、core はそこまで上げられない (選択肢に無い)。
         // 次点の plugin 2.0.0 と、それが要求する core 0.3.2 の組を選ぶ
-        assert_eq!(problem.solve(1_000), Outcome::Solved(vec![1, 1]));
+        assert_eq!(problem.solver().solve(1_000), Outcome::Solved(vec![1, 1]));
     }
 
     /// 実行前のマニフェストのままでも満たせない crate は、この実行の衝突として扱わない
@@ -771,8 +803,8 @@ mod tests {
                 versions(&["1.0.0", "1.0.1", "1.0.2"]),
             )]),
         };
-        assert_eq!(problem.conflicts(), Some(BTreeSet::new()));
-        assert_eq!(problem.solve(1_000), Outcome::Consistent);
+        assert_eq!(problem.solver().conflicts, Some(BTreeSet::new()));
+        assert_eq!(problem.solver().solve(1_000), Outcome::Consistent);
     }
 
     /// 解けない衝突で、試す手数が尽きたら解とも衝突とも決めない
@@ -788,8 +820,8 @@ mod tests {
             ],
             universes: gpui_universes(),
         };
-        assert_eq!(problem.solve(2), Outcome::Unverified);
-        assert_eq!(problem.solve(1_000), Outcome::Solved(vec![1, 0]));
+        assert_eq!(problem.solver().solve(2), Outcome::Unverified);
+        assert_eq!(problem.solver().solve(1_000), Outcome::Solved(vec![1, 0]));
     }
 
     /// 選択肢をどう組んでも満たせなければ、解けないと返す (今の要求を選択肢に持たない宣言。
@@ -812,7 +844,116 @@ mod tests {
             ],
             universes: gpui_universes(),
         };
-        assert_eq!(problem.solve(1_000), Outcome::Unsolvable);
+        assert_eq!(problem.solver().solve(1_000), Outcome::Unsolvable);
+    }
+
+    /// 依存元 2 つと依存先の 8 通りを枝刈りなしで試し、優先順・選択・説明を照合する。
+    #[test]
+    fn search_matches_exhaustive_choices_and_explanations() {
+        let pins = ["=1.0.0", "=1.0.1", "=2.0.0"];
+        for left in pins {
+            for right in pins {
+                for target in pins {
+                    let dependent = |name, pin| {
+                        declaration(
+                            name,
+                            &[
+                                ("=2.0.0", vec![edge("core", pin)]),
+                                ("=1.0.0", vec![edge("core", pins[0])]),
+                            ],
+                        )
+                    };
+                    // 宣言順と探索順が異なる。理由には宣言順で要求を並べる。
+                    let problem = Problem {
+                        declarations: vec![
+                            declaration("core", &[(target, vec![]), (pins[0], vec![])]),
+                            dependent("right", right),
+                            dependent("left", left),
+                        ],
+                        universes: BTreeMap::from([(
+                            "core".into(),
+                            versions(&["1.0.0", "1.0.1", "2.0.0"]),
+                        )]),
+                    };
+                    // 1.0.0 と 1.0.1 だけが同じ系列の別の版。
+                    let compatible = |selected: &[&str]| {
+                        !(selected.contains(&pins[0]) && selected.contains(&pins[1]))
+                    };
+                    let mut expected = None;
+                    for mask in 0..8 {
+                        let indices = [mask & 1, (mask >> 1) & 1, mask >> 2];
+                        let chosen = [
+                            [target, pins[0]][indices[0]],
+                            [right, pins[0]][indices[1]],
+                            [left, pins[0]][indices[2]],
+                        ];
+                        if compatible(&chosen) {
+                            expected = Some((indices, chosen));
+                            break;
+                        }
+                    }
+                    let (indices, chosen) = expected.unwrap();
+                    let mut solver = problem.solver();
+                    if indices == [0, 0, 0] {
+                        assert_eq!(solver.solve(0), Outcome::Consistent);
+                        continue;
+                    }
+                    assert_eq!(solver.solve(0), Outcome::Unverified);
+                    assert_eq!(solver.solve(100), Outcome::Solved(indices.to_vec()));
+                    if indices[0] == 1 {
+                        let mut reasons = Vec::new();
+                        for (index, name) in [(1, "right"), (2, "left")] {
+                            if !compatible(&[target, chosen[index]]) {
+                                let version = ["2.0.0", "1.0.0"][indices[index]];
+                                reasons.push(format!(
+                                    "{name} {version} requires core {}",
+                                    chosen[index]
+                                ));
+                            }
+                        }
+                        assert_eq!(solver.explain(0), reasons);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sixty_four_demands_are_checked_but_one_more_is_unverified() {
+        let mut problem = Problem {
+            declarations: vec![
+                declaration("core", &[("=1.0.1", vec![]), ("=1.0.0", vec![])]),
+                declaration("app", &[("=2.0.0", vec![edge("core", "=1.0.0"); 63])]),
+            ],
+            universes: BTreeMap::from([("core".into(), versions(&["1.0.0", "1.0.1"]))]),
+        };
+        assert_eq!(problem.solver().solve(2), Outcome::Unverified);
+        assert_eq!(problem.solver().solve(3), Outcome::Solved(vec![1, 0]));
+        problem.declarations[1].choices[0]
+            .edges
+            .push(edge("core", "=1.0.0"));
+        assert_eq!(problem.solver().solve(100), Outcome::Unverified);
+    }
+
+    #[test]
+    fn expanding_the_problem_rechecks_new_versions_and_ignores_old_conflicts() {
+        let mut problem = Problem {
+            declarations: vec![
+                declaration("core", &[("=1.0.1", vec![]), ("=1.0.0", vec![])]),
+                declaration("old", &[("=1.0.0", vec![])]),
+            ],
+            universes: BTreeMap::from([
+                ("core".into(), versions(&["1.0.0"])),
+                ("old".into(), versions(&["2.0.0"])),
+            ]),
+        };
+        assert_eq!(problem.solver().solve(10), Outcome::Solved(vec![1, 0]));
+        problem
+            .universes
+            .get_mut("core")
+            .unwrap()
+            .push(Version::new(1, 0, 1));
+        assert_eq!(problem.solver().solve(10), Outcome::Consistent);
     }
 
     #[test]
