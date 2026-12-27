@@ -3093,14 +3093,11 @@ fn looks_like_semver_tag(tag: &str) -> bool {
 
 /// 指定されたタグ群から semver 互換タグを新しい順に返す。
 /// プレリリースと semver 形状でないタグ (日付タグ等) は除外する。
-fn stable_tags(tags: &[String]) -> Vec<&String> {
-    let mut stable: Vec<_> = tags
-        .iter()
-        .filter(|t| !crate::update::is_prerelease_version(t))
-        .filter(|t| looks_like_semver_tag(t))
-        .collect();
-    stable.sort_by(|a, b| compare_versions(b, a));
-    stable
+fn stable_tags(mut tags: Vec<String>) -> Vec<String> {
+    tags.retain(|t| looks_like_semver_tag(t) && !crate::update::is_prerelease_version(t));
+    // 同順位なら all_tag_names の辞書順を保つ。
+    tags.sort_by(|a, b| compare_versions(b, a));
+    tags
 }
 
 #[cfg(test)]
@@ -3122,7 +3119,7 @@ mod git_helper_tests {
             "v1.2.4".to_string(),
         ];
         assert_eq!(
-            stable_tags(&tags).first().map(|s| s.to_string()),
+            stable_tags(tags).into_iter().next(),
             Some("v1.2.4".to_string())
         );
     }
@@ -3136,20 +3133,20 @@ mod git_helper_tests {
         ];
         // プレリリースは除外、v1.0.5 が最新
         assert_eq!(
-            stable_tags(&tags).first().map(|s| s.to_string()),
+            stable_tags(tags).into_iter().next(),
             Some("v1.0.5".to_string())
         );
     }
 
     #[test]
     fn test_latest_semver_tag_empty() {
-        assert!(stable_tags(&[]).is_empty());
+        assert!(stable_tags(Vec::new()).is_empty());
     }
 
     #[test]
     fn test_latest_semver_tag_all_prereleases() {
         let tags = vec!["v1.0.0-alpha".to_string(), "v1.0.0-beta".to_string()];
-        assert_eq!(stable_tags(&tags).first().map(|s| s.to_string()), None);
+        assert_eq!(stable_tags(tags).into_iter().next(), None);
     }
 
     #[test]
@@ -3163,7 +3160,7 @@ mod git_helper_tests {
             "nightly".to_string(),
         ];
         assert_eq!(
-            stable_tags(&tags).first().map(|s| s.to_string()),
+            stable_tags(tags).into_iter().next(),
             Some("v1.2.3".to_string())
         );
     }

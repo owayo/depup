@@ -12,7 +12,7 @@ mod age;
 pub(crate) use age::{GitAge, valid_trusted_git_url};
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::{Mutex, OnceCell};
@@ -99,12 +99,21 @@ pub enum GitRemoteError {
     UnsupportedUrlScheme { url: String },
 }
 
+/// 同じ URL から得た参照と、Cargo のタグ依存でだけ必要な安定版の順。
+/// 公開 API が返す変更可能な `GitRemoteRefs` と分けて保持する。
+pub(crate) struct GitRemoteSnapshot {
+    url: String,
+    pub(crate) refs: GitRemoteRefs,
+    pub(crate) stable_tags: OnceLock<Vec<String>>,
+}
+
+type CachedRemote = Arc<OnceCell<Result<Arc<GitRemoteSnapshot>, GitRemoteError>>>;
+
 /// URL 単位でキャッシュする `git ls-remote` クライアント
 #[derive(Clone, Default)]
 pub struct GitRemote {
-    cache: Arc<Mutex<HashMap<String, Result<GitRemoteRefs, GitRemoteError>>>>,
+    cache: Arc<Mutex<HashMap<String, CachedRemote>>>,
     dates: age::Dates,
-    fetch_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl GitRemote {
@@ -116,7 +125,21 @@ impl GitRemote {
     /// `git ls-remote <url>` を実行して refs を取得する。
     /// 同一 URL に対する以降の呼び出しはキャッシュ結果を返す。
     pub async fn fetch(&self, url: &str) -> Result<GitRemoteRefs, GitRemoteError> {
+        Ok(self.fetch_shared(url).await?.refs.clone())
+    }
+
+    pub(crate) async fn fetch_shared(
+        &self,
+        url: &str,
+    ) -> Result<Arc<GitRemoteSnapshot>, GitRemoteError> {
         self.fetch_cached(url, || run_ls_remote(url)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_refs(&self, url: &str, output: &str) -> Arc<GitRemoteSnapshot> {
+        self.fetch_cached(url, || async { Ok(parse_ls_remote_output(output)) })
+            .await
+            .unwrap()
     }
 
     /// 同じ URL の並行取得を 1 回に集約して結果をキャッシュする。
@@ -124,44 +147,29 @@ impl GitRemote {
         &self,
         url: &str,
         fetch: F,
-    ) -> Result<GitRemoteRefs, GitRemoteError>
+    ) -> Result<Arc<GitRemoteSnapshot>, GitRemoteError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<GitRemoteRefs, GitRemoteError>>,
     {
-        {
-            let cache = self.cache.lock().await;
-            if let Some(cached) = cache.get(url) {
-                return cached.clone();
-            }
-        }
-
-        let fetch_lock = {
-            let mut locks = self.fetch_locks.lock().await;
-            Arc::clone(
-                locks
-                    .entry(url.to_string())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
-        };
-        let _fetch_guard = fetch_lock.lock().await;
-
-        // ロック待ちの間に先行タスクが登録した結果を再確認する。
-        {
-            let cache = self.cache.lock().await;
-            if let Some(cached) = cache.get(url) {
-                return cached.clone();
-            }
-        }
-
-        let result = fetch().await;
-
-        {
+        let entry = {
             let mut cache = self.cache.lock().await;
-            cache.insert(url.to_string(), result.clone());
-        }
-
-        result
+            match cache.get(url) {
+                Some(entry) => Arc::clone(entry),
+                None => Arc::clone(cache.entry(url.to_owned()).or_default()),
+            }
+        };
+        // 失敗も同じ実行内で共有する。別 URL の取得やタグの整列中はマップをロックしない。
+        entry
+            .get_or_init(|| async {
+                Ok(Arc::new(GitRemoteSnapshot {
+                    url: url.to_owned(),
+                    refs: fetch().await?,
+                    stable_tags: OnceLock::new(),
+                }))
+            })
+            .await
+            .clone()
     }
 }
 
@@ -554,9 +562,63 @@ not-a-sha\trefs/heads/bogus
         });
 
         let (first_result, second_result) = tokio::join!(first, second);
-        assert!(first_result.is_ok());
-        assert!(second_result.is_ok());
+        assert!(Arc::ptr_eq(&first_result.unwrap(), &second_result.unwrap()));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_refs_keep_public_copies_independent_and_cache_failures() {
+        let remote = GitRemote::new();
+        let url = "https://example.com/repo.git";
+        let snapshot = remote
+            .seed_refs(url, "aaaaaaa\trefs/heads/main\nbbbbbbb\trefs/tags/v1.0.0\n")
+            .await;
+        let mut owned = remote.fetch(url).await.unwrap();
+        owned.heads.clear();
+        owned.tags.clear();
+        let cached = remote.clone().fetch_shared(url).await.unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &cached));
+        assert_eq!(cached.refs.branch_commit("main"), Some("aaaaaaa"));
+        assert_eq!(cached.refs.tag_commit("v1.0.0"), Some("bbbbbbb"));
+        assert!(cached.stable_tags.get().is_none());
+
+        let failed = "https://example.com/missing.git";
+        let _ = remote
+            .fetch_cached(failed, || async {
+                Err(GitRemoteError::Timeout {
+                    url: failed.to_owned(),
+                    seconds: 1,
+                })
+            })
+            .await;
+        assert!(matches!(
+            remote
+                .fetch_cached(failed, || async { panic!("failure must be cached") })
+                .await,
+            Err(GitRemoteError::Timeout { seconds: 1, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn stable_tag_order_is_lazy_and_shared_by_url() {
+        let remote = GitRemote::new();
+        let url = "https://example.com/repo.git";
+        let snapshot = remote
+            .seed_refs(
+                url,
+                "aaaaaaa\trefs/tags/v1.0.0\n\
+                 bbbbbbb\trefs/tags/v1.2.0\n\
+                 ccccccc\trefs/tags/v1.2.0^{}\n\
+                 ddddddd\trefs/tags/1.2.0\n\
+                 eeeeeee\trefs/tags/20250101-hotfix\n\
+                 fffffff\trefs/tags/v2.0.0-rc.1\n",
+            )
+            .await;
+        assert!(snapshot.stable_tags.get().is_none());
+        let tags = snapshot.stable_tags();
+        assert_eq!(tags, ["1.2.0", "v1.2.0", "v1.0.0"]);
+        let cached = remote.fetch_shared(url).await.unwrap();
+        assert!(std::ptr::eq(tags, cached.stable_tags()));
     }
 
     #[tokio::test]
