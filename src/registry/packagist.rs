@@ -130,7 +130,7 @@ impl PackagistAdapter {
                 ));
             }
         }
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
         versions
     }
 }

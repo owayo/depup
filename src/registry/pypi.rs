@@ -154,7 +154,7 @@ impl RegistryAdapter for PyPIAdapter {
         }
 
         // バージョンでソート
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
 
         Ok(versions)
     }

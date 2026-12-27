@@ -314,7 +314,7 @@ impl RegistryAdapter for MavenCentralAdapter {
                 info
             })
             .collect::<Vec<_>>();
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
         // 検証済みの完全な一覧だけを反映し、古い取得元の対応表を置き換える。
         self.package_sources
             .lock()

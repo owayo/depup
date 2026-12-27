@@ -116,7 +116,7 @@ impl NpmPackageResponse {
         }
 
         // バージョンでソート
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
 
         versions
     }

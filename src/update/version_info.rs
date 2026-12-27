@@ -28,6 +28,19 @@ pub struct VersionInfo {
 }
 
 impl VersionInfo {
+    /// レジストリの返却順は共通の Ord に合わせ、言語別の候補選択とは分ける。
+    /// 同順位の版は入力順のまま、比較用の成分は各版につき一度だけ作る。
+    pub(crate) fn sort_registry_versions(versions: &mut [Self]) {
+        versions.sort_by_cached_key(|info| {
+            let (epoch, mut core, pre, post) = parse_version_components(&info.version);
+            // compare_core_pre_post は不足した桁を 0 で補い、プレリリースを先に置く。
+            while core.last().is_some_and(|part| part.0 == "0") {
+                core.pop();
+            }
+            (epoch, core, pre.is_none(), pre, post)
+        });
+    }
+
     /// 新しいVersionInfoを作成する
     pub fn new(version: impl Into<String>, released_at: DateTime<Utc>) -> Self {
         Self::with_released_at(version, Some(released_at))
@@ -1274,6 +1287,44 @@ mod tests {
         let cloned = info.clone();
 
         assert_eq!(info, cloned);
+    }
+
+    #[test]
+    fn registry_sort_preserves_the_common_order_and_equal_spellings() {
+        let inputs = [
+            "1.0+z",
+            "1.0.0-1",
+            "1!1.0",
+            "1.0.0+build",
+            "1.0.0-alpha.2",
+            "1.0a1.post1",
+            "1.0a1",
+            "1.0.0",
+            "0",
+            "00.0",
+            "1.0.0-rc.10",
+            "1.0.0-rc.2",
+            "1.0.0.Final",
+            "1.0.0-M2",
+            "1.0.post2",
+            "1.0.dev1",
+            "1.0.0.0abcé",
+            "1.0.0+local",
+            "1.0.0-999999999999999999999999",
+            "123456789012345678901234.0.0",
+            "1.0.0-0",
+            "1.0.0-2",
+            "1.0.0.1",
+        ];
+        for offset in 0..inputs.len() {
+            let mut actual = inputs.map(VersionInfo::undated);
+            actual.rotate_left(offset);
+            let mut expected = actual.clone();
+            expected.sort();
+            VersionInfo::sort_registry_versions(&mut actual);
+            // VersionInfo::eq は同順位の綴りを区別しない。
+            assert_eq!(actual.map(|v| v.version), expected.map(|v| v.version));
+        }
     }
 
     #[test]

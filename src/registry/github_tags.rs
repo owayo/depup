@@ -718,7 +718,7 @@ impl RegistryAdapter for GitHubTagsAdapter {
         );
 
         // バージョンでソート
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
         self.source_tags
             .lock()
             .unwrap()

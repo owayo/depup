@@ -509,7 +509,7 @@ impl RegistryAdapter for GoProxyAdapter {
             .collect();
 
         // バージョンでソート
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
 
         Ok(versions)
     }
