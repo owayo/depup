@@ -122,6 +122,8 @@ depup --submodules --only third_party/example
 
 depup はサブモジュールの Git コマンドの標準入力を閉じます。`git ls-remote` と `git fetch` では、`GIT_SSH`、`GIT_SSH_COMMAND`、各サブモジュールで有効な `core.sshCommand` を尊重します。どれも指定がなければ `ssh -o ControlMaster=no -o BatchMode=yes` を使い、パスフレーズの入力やホスト鍵の確認が必要な場合は待たずに失敗します。
 
+事前確認は `--dry-run` のときも含めて最大4件まで並行し、結果はパス順に表示します。更新時はパス、親が記録したコミット、作業ツリー、追跡先を確かめ直し、パス順に1件ずつ fetch と checkout を実行します。
+
 既定の更新先はリモートの `HEAD` です。`.gitmodules` に `submodule.<name>.branch` があれば指定されたブランチを使い、親リポジトリのローカル Git 設定にも同じキーがあればそちらを優先します。`branch = .` は親リポジトリの現在のブランチ名を使います。[Git のサブモジュールの仕様](https://git-scm.com/docs/git-submodule)を参照してください。
 
 サブモジュールでブランチをチェックアウトしている場合は、そのブランチのローカル設定 `branch.<name>.remote` を使います。未設定なら `origin` です。更新後に `HEAD` が切り離されても同じリモートを追跡できるよう、チェックアウトを検証した後に、更新先のコミット ID とリモート名をサブモジュールのローカル Git 設定 `depup.submoduleRemote` に保存します。`--dry-run` の場合や、リモートが `origin` だけで過去の記録がない場合は保存しません。

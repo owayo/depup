@@ -122,6 +122,8 @@ depup --submodules --only third_party/example
 
 depup closes standard input for submodule Git commands. For `git ls-remote` and `git fetch`, it honors `GIT_SSH`, `GIT_SSH_COMMAND`, and the effective `core.sshCommand` of each submodule. If none is set, depup uses `ssh -o ControlMaster=no -o BatchMode=yes` so SSH fails promptly when a passphrase or host key confirmation is required.
 
+depup checks up to four submodules in parallel, including during a dry run. It reports results in path order. When applying updates, it runs fetch and checkout one submodule at a time and rechecks the path, gitlink, working tree and tracking remote before making changes.
+
 depup uses the remote's `HEAD` by default and honors `submodule.<name>.branch` in `.gitmodules`, with the parent repository's local Git configuration taking precedence. A branch value of `.` follows the parent repository's current branch. See [Git's submodule documentation](https://git-scm.com/docs/git-submodule).
 
 On a branch, depup uses the submodule's local `branch.<name>.remote` setting, defaulting to `origin`. To keep tracking the same remote after detaching `HEAD`, depup saves the new commit ID and remote name in the submodule's local Git setting `depup.submoduleRemote` after verifying the checkout. It skips this write during dry runs and when `origin` is the only remote and there is no previous record.
