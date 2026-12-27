@@ -46,8 +46,11 @@ impl AuditChanges {
     }
 
     pub(super) fn observe(&mut self, content: &str) {
+        if self.checkpoint == content {
+            return;
+        }
         if !self.checkpoint.is_empty() {
-            self.between_commands_changed |= self.checkpoint != content;
+            self.between_commands_changed = true;
             let before = lock_tables(&self.checkpoint);
             let after = lock_tables(content);
             self.disown(
@@ -830,6 +833,59 @@ mod tests {
             content.push_str(&format!("\n[[package]]\nname = {name:?}\nversion = {version:?}\nsource = {source:?}\ndependencies = {dependencies:?}\n"));
         }
         content
+    }
+
+    #[test]
+    fn unchanged_checkpoint_keeps_prior_external_changes() {
+        let original = lock(&[("sample", "1.0.0", PUBLIC, &[])]);
+        let changed = lock(&[("sample", "1.0.1", PUBLIC, &[])]);
+        let mut changes = AuditChanges::default();
+        changes.observe(&original);
+        changes.observe(&original);
+        assert!(changes.allows_snapshot_restore(Some(original.as_bytes())));
+        changes.observe(&changed);
+        changes.observe(&changed);
+        assert!(!changes.allows_snapshot_restore(Some(changed.as_bytes())));
+        assert_eq!(
+            changes.external_packages(),
+            ["sample 1.0.0", "sample 1.0.1"]
+        );
+    }
+
+    #[test]
+    fn same_name_index_preserves_duplicate_ids_and_git_sources() {
+        use crate::cargo_rollback::lock_entries::Edge;
+        let source = "git+https://example.com/lib";
+        let git = format!("{source}#abcdef");
+        let reference = format!("lib 1.0.0 ({source})");
+        let content = lock(&[
+            ("lib", "1.0.0", PUBLIC, &[]),
+            ("lib", "1.0.0", PUBLIC, &[]),
+            ("lib", "1.0.0", &git, &[]),
+            (
+                "root",
+                "1.0.0",
+                PRIVATE,
+                &["lib", "lib 1.0.0", &reference, &reference, "absent"],
+            ),
+        ]);
+        let tables = lock_tables(&content);
+        let root = ("root".into(), "1.0.0".into(), Some(PRIVATE.into()));
+        let edges = &tables[&root].edges;
+        let resolved = Edge::Package(("lib".into(), "1.0.0".into(), Some(git)));
+        assert_eq!(edges[&resolved], 2);
+        for name in ["lib", "lib 1.0.0", "absent"] {
+            assert_eq!(edges[&Edge::Unresolved(name.into())], 1);
+        }
+        let duplicate = lock(&[
+            ("lib", "1.0.0", PUBLIC, &[]),
+            ("lib", "1.0.0", PUBLIC, &[]),
+            ("root", "1.0.0", PRIVATE, &["lib"]),
+        ]);
+        assert_eq!(
+            lock_tables(&duplicate)[&root].edges[&Edge::Unresolved("lib".into())],
+            1
+        );
     }
 
     fn partial(installed: String, current: &str) -> AuditState {
