@@ -97,7 +97,7 @@ pub struct CliArgs {
     pub python: bool,
 
     /// Python の依存を指定したグループだけに絞る（例: dependency-groups.dev、--python を兼ねる）
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["github_actions", "submodules"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["github_actions", "submodules", "audit_lock"])]
     pub python_group: Option<crate::manifest::PythonGroup>,
 
     /// Rust（Cargo.toml）の依存関係だけを更新する
@@ -412,6 +412,18 @@ mod tests {
             "--python-group=dependency-groups.test",
         ] {
             assert!(CliArgs::try_parse_from(command.into_iter().chain([incompatible])).is_err());
+        }
+    }
+
+    #[test]
+    fn audit_lock_rejects_python_group_even_with_supported_languages() {
+        for languages in [vec![], vec!["--node"], vec!["--rust"]] {
+            let args = ["depup", "--audit-lock"].into_iter().chain(languages);
+            assert!(CliArgs::try_parse_from(args.clone()).is_ok());
+            let error =
+                CliArgs::try_parse_from(args.chain(["--python-group", "dependency-groups.dev"]))
+                    .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
 

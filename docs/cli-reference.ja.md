@@ -18,7 +18,7 @@ depup [OPTIONS] [PATH]
 | `--dry-run` | `-n` | ファイルを変更せずに更新内容を表示 |
 | `--verbose` | | 詳細出力を有効化 |
 | `--quiet` | `-q` | 最小限の出力 |
-| `--audit-lock` | | Cargo・npm・pnpm の既存の版を OSV で監査する。更新は行わない。 |
+| `--audit-lock` | | Cargo・npm・pnpm の既存の版を OSV で監査する。更新は行わない。`--python-group` とは併用できない。 |
 | `--node` | | Node.js の依存関係のみ更新 |
 | `--python` | | Python の依存関係のみ更新 |
 | `--python-group <PATH>` | | Python を選択し、更新範囲を[依存グループまたはセクション 1 つ](ecosystems.ja.md#python)に絞る（例 `dependency-groups.dev`） |

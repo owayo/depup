@@ -18,7 +18,7 @@ depup [OPTIONS] [PATH]
 | `--dry-run` | `-n` | Show what would be updated without making changes |
 | `--verbose` | | Enable verbose output |
 | `--quiet` | `-q` | Minimal output |
-| `--audit-lock` | | Check installed versions in Cargo, npm and pnpm lockfiles against OSV without updating files. |
+| `--audit-lock` | | Check installed versions in Cargo, npm and pnpm lockfiles against OSV without updating files. Cannot be combined with `--python-group`. |
 | `--node` | | Update only Node.js dependencies |
 | `--python` | | Update only Python dependencies |
 | `--python-group <PATH>` | | Select Python and limit its updates to [one dependency group or section](ecosystems.md#python), e.g. `dependency-groups.dev`. |
