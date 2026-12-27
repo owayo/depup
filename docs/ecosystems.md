@@ -77,6 +77,8 @@ depup reads the following files under the given root.
 | `action.yml` or `action.yaml` in the root | `runs.steps[].uses` of a composite action (`runs.using: composite`) |
 | `action.yml` or `action.yaml` anywhere under `.github/actions/` | Same as above |
 
+After listing all files, depup checks references in up to four files at a time. It runs up to four GitHub lookups and four Docker Hub lookups concurrently across those files. Repeated references share the same tag data. depup reports results in file and reference order and checks that each file is unchanged before writing it.
+
 For example, if `v4.4.0` is the newest eligible release of `actions/checkout@v4`, depup writes the following step.
 
 ```yaml

@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
+use tokio::sync::{OnceCell, Semaphore};
 
 fn is_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
@@ -83,10 +83,15 @@ impl HubTag {
     }
 }
 
+pub(crate) const MAX_IMAGE_LOOKUPS: usize = 4;
+
+type SharedTag = Arc<OnceCell<Result<Arc<HubTag>, String>>>;
+
 pub(crate) struct DockerHub<'a> {
     client: &'a HttpClient,
     api: &'a str,
-    tags: HashMap<String, Result<HubTag, String>>,
+    tags: Mutex<HashMap<String, SharedTag>>,
+    limit: Semaphore,
 }
 
 impl<'a> DockerHub<'a> {
@@ -94,7 +99,8 @@ impl<'a> DockerHub<'a> {
         Self {
             client,
             api: "https://hub.docker.com",
-            tags: HashMap::new(),
+            tags: Mutex::default(),
+            limit: Semaphore::new(MAX_IMAGE_LOOKUPS),
         }
     }
 
@@ -107,32 +113,36 @@ impl<'a> DockerHub<'a> {
     }
 
     /// 同じタグの全出現箇所に対し、1 回の応答から日付とダイジェストを決める。
-    pub async fn lookup(&mut self, image: &Image<'_>) -> Result<&HubTag, String> {
+    pub async fn lookup(&self, image: &Image<'_>) -> Result<Arc<HubTag>, String> {
         let url = format!(
             "{}/v2/namespaces/{}/repositories/{}/tags/{}",
             self.api, image.namespace, image.repository, image.tag
         );
-        let entry = match self.tags.entry(url) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let result = self
+        // 同じ URL を待つ側は並行枠を使わない。失敗も実行中は同じ結果を返す。
+        let entry = self
+            .tags
+            .lock()
+            .unwrap()
+            .entry(url.clone())
+            .or_default()
+            .clone();
+        entry
+            .get_or_init(|| async {
+                let _permit = self.limit.acquire().await.unwrap();
+                let tag = self
                     .client
-                    .get_json::<HubTag>(entry.key(), image.name, "Docker Hub")
+                    .get_json::<HubTag>(&url, image.name, "Docker Hub")
                     .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|tag| {
-                        if tag.name != image.tag || !is_digest(&tag.digest) {
-                            return Err(
-                                "Docker Hub returned a different tag or invalid SHA-256 digest"
-                                    .into(),
-                            );
-                        }
-                        Ok(tag)
-                    });
-                entry.insert(result)
-            }
-        };
-        entry.as_ref().map_err(Clone::clone)
+                    .map_err(|e| e.to_string())?;
+                if tag.name != image.tag || !is_digest(&tag.digest) {
+                    return Err(
+                        "Docker Hub returned a different tag or invalid SHA-256 digest".into(),
+                    );
+                }
+                Ok(Arc::new(tag))
+            })
+            .await
+            .clone()
     }
 }
 

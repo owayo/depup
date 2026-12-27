@@ -393,6 +393,12 @@ impl GitHubTagsAdapter {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_token(mut self) -> Self {
+        self.token = Some("test-token".into());
+        self
+    }
+
     /// リポジトリ用のタグ URL を構築
     fn build_url(&self, owner_repo: &str) -> String {
         format!(
