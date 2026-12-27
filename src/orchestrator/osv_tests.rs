@@ -72,10 +72,48 @@ async fn run(
         &UpdateJudge::with_time(filter, now()),
         dep,
         versions,
+        None,
         &mut context,
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn prefetch_keeps_the_candidate_separate_from_the_lock_and_rejudges_after_exclusion() {
+    let mut orchestrator = Orchestrator::new(CliArgs::parse_from(["depup", "--osv"])).unwrap();
+    orchestrator.osv_checker = Some(OsvChecker::mock(&[
+        ("1.0.3", Ok(OsvCheck::Safe)),
+        ("1.0.2", vulnerable()),
+        ("1.0.1", Ok(OsvCheck::Safe)),
+    ]));
+    let judge = UpdateJudge::with_time(UpdateFilter::new(), now());
+    let mut fetched = FetchedVersions {
+        dep: dependency(),
+        versions: Arc::new(vec![
+            version("1.0.0", 30),
+            version("1.0.1", 20),
+            version("1.0.2", 10),
+        ]),
+        initial: None,
+        requires_python: None,
+    };
+    orchestrator.prefetch_osv(&mut fetched, &judge, Some("1.0.3"));
+    assert!(
+        matches!(&fetched.initial, Some(UpdateResult::Update { new_version, .. }) if new_version == "1.0.2")
+    );
+    let result = orchestrator
+        .judge_fetched(
+            fetched,
+            &OfflineRegistry,
+            &judge,
+            None,
+            Some("1.0.3".into()),
+        )
+        .await;
+    assert!(
+        matches!(result.outcome, UpdateResult::Update { new_version, osv_checked: true, .. } if new_version == "1.0.1")
+    );
 }
 
 #[tokio::test]
@@ -95,6 +133,7 @@ async fn gradle_plugin_markers_do_not_get_an_osv_check_mark() {
                 Language::Java,
             ),
             versions: Arc::new(vec![version("1.0.0", 30), version("1.0.1", 20)]),
+            initial: None,
             requires_python: None,
         };
         let result = orchestrator
@@ -429,6 +468,7 @@ async fn osv_tradeoff_default_flags_candidate_priority_and_output() {
                 version("1.0.2", 15),
                 version("1.0.3", 1),
             ],
+            None,
             &mut context,
         )
         .await
@@ -536,6 +576,7 @@ async fn an_advisory_free_version_below_the_actual_lock_does_not_displace_a_fix(
             version("1.0.2", 20),
             version("1.0.3", 10),
         ],
+        None,
         &mut context,
     )
     .await
@@ -576,6 +617,7 @@ async fn a_safe_locked_version_still_allows_manifest_lower_bound_updates() {
             &UpdateJudge::with_time(UpdateFilter::new(), now()),
             &dependency(),
             vec![version("1.0.0", 40), version(candidate, 20)],
+            None,
             &mut context,
         )
         .await
@@ -613,6 +655,7 @@ async fn run_with_warnings(
         &UpdateJudge::with_time(UpdateFilter::new(), now()),
         &dependency(),
         versions,
+        None,
         &mut context,
     )
     .await

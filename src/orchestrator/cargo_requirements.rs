@@ -562,6 +562,7 @@ impl Alignment<'_> {
                         judge,
                         dependency,
                         allowed,
+                        None,
                         &mut osv,
                     )
                     .await

@@ -665,6 +665,7 @@ impl Orchestrator {
         Prepared::Pending(FetchedVersions {
             dep,
             versions,
+            initial: None,
             requires_python,
         })
     }
@@ -673,10 +674,10 @@ impl Orchestrator {
     ///
     /// 後半を待つ間に照会が進み、同時に待つ照会は /v1/querybatch にまとまる。最初の候補が
     /// lock の基準版より古ければ、`judge_with_osv` と同じく先に確かめる基準版を問い合わせる。
-    /// 予測が外れても、照会が 1 回増えるだけ。
+    /// 更新先と照会先は別に扱い、最初の判定は後半で一度だけ使う。
     fn prefetch_osv(
         &self,
-        fetched: &FetchedVersions,
+        fetched: &mut FetchedVersions,
         judge: &UpdateJudge,
         osv_baseline: Option<&str>,
     ) {
@@ -684,23 +685,17 @@ impl Orchestrator {
         let Some((checker, ecosystem)) = self.osv_for_package(dep.language, &dep.name) else {
             return;
         };
-        let UpdateResult::Update {
-            new_version: target,
-            ..
-        } = judge.judge(dep, versions)
-        else {
-            return;
-        };
-        let first = match osv_baseline {
-            Some(baseline)
-                if compare_dependency_versions(dep, &target, baseline)
-                    == std::cmp::Ordering::Less =>
-            {
-                baseline
-            }
-            _ => &target,
-        };
-        checker.prefetch(ecosystem, &dep.name, first);
+        let result = judge.judge(dep, versions);
+        if let UpdateResult::Update { new_version, .. } = &result {
+            let first = osv_baseline
+                .filter(|baseline| compare_dependency_versions(dep, new_version, baseline).is_lt())
+                .unwrap_or(new_version);
+            checker.prefetch(ecosystem, &dep.name, first);
+        }
+        // 所有者の確認結果は、ほかの宣言の照会で後から補われることがある。
+        if judge.age_cutoff().is_none() || judge.age_exemptions().owners.is_empty() {
+            fetched.initial = Some(result);
+        }
     }
 
     /// 依存の確認の後半: 候補の判定 → OSV チェック。
@@ -717,6 +712,7 @@ impl Orchestrator {
         let FetchedVersions {
             dep,
             versions,
+            initial,
             requires_python,
         } = fetched;
         // OSV チェック: judge で採用しようとした候補だけを問い合わせる。
@@ -733,7 +729,7 @@ impl Orchestrator {
                     warnings: &mut osv_warnings,
                     baseline: osv_baseline.as_deref(),
                 };
-                judge_with_osv(self, adapter, judge, &dep, versions, &mut context).await
+                judge_with_osv(self, adapter, judge, &dep, versions, initial, &mut context).await
             }
             None => Ok(judge.judge_with_requires_python(&dep, &versions, requires_python.as_ref())),
         };
@@ -1186,9 +1182,9 @@ impl Orchestrator {
                                 }
                                 Prepared::Done(result)
                             }
-                            Prepared::Pending(fetched) => {
+                            Prepared::Pending(mut fetched) => {
                                 self.prefetch_osv(
-                                    &fetched,
+                                    &mut fetched,
                                     &manifest.judge,
                                     pending.osv_baseline.as_deref(),
                                 );
@@ -2261,6 +2257,7 @@ impl Orchestrator {
                 FetchedVersions {
                     dep: dep.clone(),
                     versions: Arc::new(versions),
+                    initial: None,
                     requires_python: None,
                 },
                 &*manifest.adapter,
@@ -2324,6 +2321,8 @@ enum TagCheck {
 struct FetchedVersions {
     dep: Dependency,
     versions: SharedVersions,
+    /// 公開日を補った後に OSV の先読みで選んだ判定。再選択には使わない。
+    initial: Option<UpdateResult>,
     /// mise の Python の `requires-python` (ほかの依存は `None`)
     requires_python: Option<pep440_rs::VersionSpecifiers>,
 }
@@ -2651,6 +2650,7 @@ async fn judge_with_osv(
     judge: &UpdateJudge,
     dep: &Dependency,
     versions: impl Into<SharedVersions>,
+    mut initial: Option<UpdateResult>,
     context: &mut OsvJudgeContext<'_>,
 ) -> Result<UpdateResult, String> {
     let bar = context.bar;
@@ -2662,27 +2662,32 @@ async fn judge_with_osv(
     let mut fallbacks = OsvFallbacks::default();
     let mut prepared = HashSet::new();
     loop {
-        allowed = orchestrator
-            .resolve_java_release_dates(dep, adapter, judge, allowed)
-            .await?;
-        // Go は前半で最初の候補までしか公開日を調べない。
-        // その版を除外したら、残った版から更新できる候補を探し直す。
-        if dep.language == Language::Go && !fallbacks.chain.is_empty() {
-            allowed = match orchestrator
-                .resolve_tag_release_dates(dep, adapter, judge, allowed, false)
-                .await
-            {
-                Ok(versions) => versions,
-                Err(TagDateError::Failed(error)) => return Err(error),
-                Err(TagDateError::Unchecked(version)) => {
-                    return Ok(UpdateResult::skip(
-                        dep.clone(),
-                        SkipReason::ReleaseDateUnchecked(version),
-                    ));
-                }
-            };
-        }
-        let result = judge.judge(dep, &allowed);
+        let result = if let Some(result) = initial.take() {
+            result
+        } else {
+            allowed = orchestrator
+                .resolve_java_release_dates(dep, adapter, judge, allowed)
+                .await?;
+            // Go は前半で最初の候補までしか公開日を調べない。
+            // その版を除外したら、残った版から更新できる候補を探し直す。
+            if dep.language == Language::Go && !fallbacks.chain.is_empty() {
+                allowed = match orchestrator
+                    .resolve_tag_release_dates(dep, adapter, judge, allowed, false)
+                    .await
+                {
+                    Ok(versions) => versions,
+                    Err(TagDateError::Failed(error)) => return Err(error),
+                    Err(TagDateError::Unchecked(version)) => {
+                        return Ok(UpdateResult::skip(
+                            dep.clone(),
+                            SkipReason::ReleaseDateUnchecked(version),
+                        ));
+                    }
+                };
+            }
+            judge.judge(dep, &allowed)
+        };
+
         let UpdateResult::Update {
             new_version: target,
             ..
@@ -5309,6 +5314,7 @@ mod tests {
             &judge,
             &dep,
             versions,
+            None,
             &mut context,
         )
         .await
