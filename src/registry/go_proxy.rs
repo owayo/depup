@@ -199,7 +199,7 @@ fn latest_version_for_retractions<'a>(
 /// バージョンが Go の `+incompatible` 版かどうかを判定する。
 ///
 /// Go 本体 (`modload.filterVersions`) と同じく末尾一致で判定する。
-fn is_incompatible_version(version: &str) -> bool {
+pub(super) fn is_incompatible_version(version: &str) -> bool {
     version.ends_with("+incompatible")
 }
 
@@ -241,11 +241,6 @@ fn last_compatible_before_incompatible<'a>(versions: &[&'a str]) -> Option<&'a s
 ///
 /// `last_compatible_has_go_mod` は [`last_compatible_before_incompatible`] が返した
 /// 版の go.mod 実在フラグ。判定対象が無い (`None`) 場合は `false` を渡す。
-///
-/// 制限: Go は現在版が `+incompatible` のとき (`preferIncompatible`) 全候補を許可するが、
-/// `RegistryAdapter::fetch_versions` は現在版を受け取らないためこの分岐は再現できない。
-/// その結果 `+incompatible` を使っているプロジェクトは更新候補が現在版より低くなり
-/// 「更新なし」になる。ダウングレードを書き込むよりは安全側と判断している。
 fn filter_incompatible_versions<'a>(
     versions: &[&'a str],
     last_compatible_has_go_mod: bool,
@@ -454,6 +449,15 @@ impl RegistryAdapter for GoProxyAdapter {
     }
 
     async fn fetch_versions(&self, module: &str) -> Result<Vec<VersionInfo>, RegistryError> {
+        self.fetch_versions_including(module, &[]).await
+    }
+
+    async fn fetch_versions_including(
+        &self,
+        module: &str,
+        required: &[String],
+    ) -> Result<Vec<VersionInfo>, RegistryError> {
+        let prefer_incompatible = required.iter().any(|v| is_incompatible_version(v));
         // まずバージョン一覧を取得
         let list_url = self.build_list_url(module);
         let version_list = self
@@ -490,7 +494,9 @@ impl RegistryAdapter for GoProxyAdapter {
         // (どちらも「最も新しい compatible 版」) ので取得結果を控えて使い回す。
         let mut cached_go_mod: Option<(&str, String)> = None;
         let mut last_compatible_has_go_mod = false;
-        if let Some(last_compatible) = last_compatible_before_incompatible(&version_strings) {
+        if !prefer_incompatible
+            && let Some(last_compatible) = last_compatible_before_incompatible(&version_strings)
+        {
             match self.fetch_go_mod(module, last_compatible).await {
                 Ok(go_mod) => {
                     last_compatible_has_go_mod = !is_synthesized_go_mod(&go_mod, module);
@@ -586,6 +592,44 @@ impl RegistryAdapter for GoProxyAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn incompatible_requirement_keeps_legacy_tags_but_honors_retractions() {
+        let base = crate::test_support::http::serve_routes(vec![
+            (
+                "/example.com/mod/@v/list",
+                "200 OK\r\n",
+                "v1.1.0\nv2.0.0+incompatible\nv2.1.0+incompatible\nv2.2.0+incompatible\n",
+            ),
+            (
+                "/example.com/mod/@v/v1.1.0.mod",
+                "200 OK\r\n",
+                "module example.com/mod\ngo 1.23\n",
+            ),
+            (
+                "/example.com/mod/@v/v2.2.0+incompatible.mod",
+                "200 OK\r\n",
+                "module example.com/mod\nretract v2.2.0+incompatible\n",
+            ),
+        ]);
+        let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+        for (current, expected) in [
+            ("v1.0.0", vec!["v1.1.0"]),
+            (
+                "v2.0.0+incompatible",
+                vec!["v1.1.0", "v2.0.0+incompatible", "v2.1.0+incompatible"],
+            ),
+        ] {
+            let versions = adapter
+                .fetch_versions_including("example.com/mod", &[current.to_owned()])
+                .await
+                .unwrap();
+            assert_eq!(
+                versions.into_iter().map(|v| v.version).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn test_go_proxy_adapter_language() {

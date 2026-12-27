@@ -1,7 +1,7 @@
 //! 実行全体で共有するバージョン取得、キャッシュ、並行数制御。
 
 use super::RegistryAdapter;
-use crate::domain::Language;
+use crate::domain::{Dependency, Language};
 use crate::error::RegistryError;
 use crate::update::VersionInfo;
 use chrono::{DateTime, Utc};
@@ -62,11 +62,40 @@ impl VersionFetcher {
         }
     }
 
+    /// Go の +incompatible を使っている宣言だけ、通常は外す旧形式のタグも候補にする。
+    pub(crate) async fn fetch_for_dependency(
+        &self,
+        adapter: &(dyn RegistryAdapter + Send + Sync),
+        dep: &Dependency,
+    ) -> Result<Vec<VersionInfo>, RegistryError> {
+        if dep.language == Language::Go
+            && super::go_proxy::is_incompatible_version(&dep.version_spec.raw)
+        {
+            self.fetch_scoped(
+                adapter,
+                &dep.name,
+                std::slice::from_ref(&dep.version_spec.raw),
+            )
+            .await
+        } else {
+            self.fetch(adapter, &dep.name).await
+        }
+    }
+
     /// 同時実行制御とキャッシュ付きでレジストリからバージョンを取得する
     pub(crate) async fn fetch(
         &self,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
+    ) -> Result<Vec<VersionInfo>, RegistryError> {
+        self.fetch_scoped(adapter, package, &[]).await
+    }
+
+    async fn fetch_scoped(
+        &self,
+        adapter: &(dyn RegistryAdapter + Send + Sync),
+        package: &str,
+        incompatible: &[String],
     ) -> Result<Vec<VersionInfo>, RegistryError> {
         // mise は現在ディレクトリと native age により一覧自体が変わる。
         // その一覧を別の age スコープへ再利用しない (mise 自身のリモートキャッシュは使える)。
@@ -74,7 +103,11 @@ impl VersionFetcher {
             let _permit = self.general_semaphore.acquire().await.unwrap();
             return adapter.fetch_versions(package).await;
         }
-        let cache_key = Self::cache_key(adapter, package);
+        let mut cache_key = Self::cache_key(adapter, package);
+        if !incompatible.is_empty() {
+            // 版一覧とその取得失敗を通常版の宣言に流用しない。公開日は同じタグで共通。
+            cache_key.1.push_str("\0+incompatible");
+        }
 
         // まずキャッシュを確認
         {
@@ -112,7 +145,14 @@ impl VersionFetcher {
 
         let _permit = semaphore.acquire().await.unwrap();
 
-        let result = adapter.fetch_versions(package).await.inspect_err(|error| {
+        let result = if incompatible.is_empty() {
+            adapter.fetch_versions(package).await
+        } else {
+            adapter
+                .fetch_versions_including(package, incompatible)
+                .await
+        }
+        .inspect_err(|error| {
             *failure = Some(error.clone());
         })?;
 
