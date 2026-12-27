@@ -59,6 +59,21 @@ impl ManifestParser for PackageJsonParser {
         Language::Node
     }
 
+    fn version_edits(
+        &self,
+        content: &str,
+        updates: &[(&str, &str)],
+    ) -> Option<Vec<super::VersionEdits>> {
+        let parser = get_parser(Language::Node);
+        super::json_sections::version_edits(
+            content,
+            dependency_object_ranges(content),
+            updates,
+            "package.json",
+            |old, new| format_node_update(parser.as_ref(), old, new),
+        )
+    }
+
     fn update_version(
         &self,
         content: &str,

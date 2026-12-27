@@ -360,6 +360,14 @@ impl ManifestParser for PyprojectTomlParser {
         Language::Python
     }
 
+    fn version_edits(
+        &self,
+        content: &str,
+        updates: &[(&str, &str)],
+    ) -> Option<Vec<super::VersionEdits>> {
+        ScopedPyprojectParser(None).version_edits(content, updates)
+    }
+
     fn update_version(
         &self,
         content: &str,
@@ -418,6 +426,55 @@ impl ManifestParser for ScopedPyprojectParser {
         Language::Python
     }
 
+    fn version_edits(
+        &self,
+        content: &str,
+        updates: &[(&str, &str)],
+    ) -> Option<Vec<super::VersionEdits>> {
+        let root = document(content).ok()?;
+        let mut indexes = HashMap::with_capacity(updates.len());
+        for (index, &(package, _)) in updates.iter().enumerate() {
+            if indexes
+                .insert(normalize_python_package_name(package), index)
+                .is_some()
+            {
+                return None;
+            }
+        }
+        let mut by_package: Vec<Vec<_>> = (0..updates.len()).map(|_| Vec::new()).collect();
+        for declaration in declarations(&root, self) {
+            if let Some(&index) = indexes.get(&normalize_python_package_name(declaration.name)) {
+                by_package[index].push(declaration);
+            }
+        }
+        let excluded = non_pypi_source_names(&root);
+        let blocked = uses_non_pypi_default_index(&root);
+        let parser = get_parser(Language::Python);
+        let mut plans = Vec::with_capacity(updates.len());
+        for (&(package, version), declarations) in updates.iter().zip(by_package) {
+            let plan = if excluded.contains(&normalize_python_package_name(package)) {
+                Err(invalid_spec(package, "package uses a non-PyPI source"))
+            } else if blocked {
+                Err(invalid_spec(
+                    package,
+                    "manifest configures a non-PyPI default index",
+                ))
+            } else {
+                plan_declarations(content, package, version, declarations, parser.as_ref())
+            };
+            // 引用符などで後の宣言の解釈が変わりうる場合は、毎回 TOML を読み直す。
+            if let Ok(edits) = &plan
+                && edits
+                    .iter()
+                    .any(|(_, value)| value.contains(['"', '\'', '\\', '\r', '\n']))
+            {
+                return None;
+            }
+            plans.push(plan);
+        }
+        Some(plans)
+    }
+
     fn update_version(
         &self,
         content: &str,
@@ -436,30 +493,11 @@ impl ManifestParser for ScopedPyprojectParser {
             ));
         }
         let parser = get_parser(Language::Python);
-        let mut edits = Vec::new();
-        for declaration in declarations(&root, self) {
-            if normalize_python_package_name(declaration.name) != name {
-                continue;
-            }
-            let Some(spec) = declaration.version_spec(parser.as_ref()) else {
-                continue;
-            };
-            let updated = spec
-                .try_format_updated(new_version)
-                .ok_or_else(|| invalid_spec(package, "constraint cannot be updated safely"))?;
-            edits.push(declaration.edit(content, updated).ok_or_else(|| {
-                invalid_spec(
-                    package,
-                    "could not locate version constraint in TOML string",
-                )
-            })?);
-        }
-        if edits.is_empty() {
-            return Err(invalid_spec(
-                package,
-                "package not found or version could not be updated",
-            ));
-        }
+        let matching = declarations(&root, self)
+            .into_iter()
+            .filter(|declaration| normalize_python_package_name(declaration.name) == name);
+        let mut edits =
+            plan_declarations(content, package, new_version, matching, parser.as_ref())?;
         edits.sort_unstable_by_key(|(span, _)| span.start);
         let mut result = String::with_capacity(content.len());
         let mut copied = 0;
@@ -472,6 +510,38 @@ impl ManifestParser for ScopedPyprojectParser {
         Ok(result)
     }
 }
+
+fn plan_declarations<'a>(
+    content: &str,
+    package: &str,
+    new_version: &str,
+    declarations: impl IntoIterator<Item = Declaration<'a>>,
+    parser: &dyn VersionParser,
+) -> super::VersionEdits {
+    let mut edits = Vec::new();
+    for declaration in declarations {
+        let Some(spec) = declaration.version_spec(parser) else {
+            continue;
+        };
+        let updated = spec
+            .try_format_updated(new_version)
+            .ok_or_else(|| invalid_spec(package, "constraint cannot be updated safely"))?;
+        edits.push(declaration.edit(content, updated).ok_or_else(|| {
+            invalid_spec(
+                package,
+                "could not locate version constraint in TOML string",
+            )
+        })?);
+    }
+    if edits.is_empty() {
+        return Err(invalid_spec(
+            package,
+            "package not found or version could not be updated",
+        ));
+    }
+    Ok(edits)
+}
+
 fn source_name_is_non_pypi(source: &str) -> bool {
     !source.eq_ignore_ascii_case("pypi")
 }

@@ -231,6 +231,76 @@ fn ambiguous_variables<'a>(
         .collect()
 }
 
+/// 依存ごとの結果は入力順に残し、本文は原文での出現順に一度だけ組み立てる。
+struct Batch {
+    content: String,
+    results: std::vec::IntoIter<Result<bool, ManifestError>>,
+}
+
+fn plan_batch(
+    parser: &dyn ManifestParser,
+    body: &str,
+    manifest: &ManifestUpdateResult,
+    ambiguous: impl Fn(&Dependency) -> bool,
+) -> Option<Batch> {
+    if manifest.results.len() < 2
+        || !matches!(
+            manifest.language,
+            Language::Node | Language::Php | Language::Python
+        )
+    {
+        return None;
+    }
+    let mut updates = Vec::new();
+    for item in &manifest.results {
+        if let UpdateResult::Update {
+            dependency,
+            new_version,
+            ..
+        } = item
+        {
+            if dependency.git_source.is_some() || dependency.variable_name.is_some() {
+                return None;
+            }
+            if !ambiguous(dependency) {
+                updates.push((dependency.manifest_name(), new_version.as_str()));
+            }
+        }
+    }
+    if updates.len() < 2 {
+        return None;
+    }
+    let plans = parser.version_edits(body, &updates)?;
+    if plans.len() != updates.len() {
+        return None;
+    }
+    let mut results = Vec::with_capacity(plans.len());
+    let mut edits = Vec::new();
+    for plan in plans {
+        results.push(plan.map(|changes| {
+            let changed = changes
+                .iter()
+                .any(|(span, value)| body.get(span.clone()) != Some(value.as_str()));
+            edits.extend(changes);
+            changed
+        }));
+    }
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let mut content = String::with_capacity(body.len());
+    let mut cursor = 0;
+    for (span, replacement) in edits {
+        // 同じ箇所を何度も更新する場合も、従来どおり直前の結果を次の入力にする。
+        content.push_str(body.get(cursor..span.start)?);
+        content.push_str(&replacement);
+        cursor = span.end;
+    }
+    content.push_str(body.get(cursor..)?);
+    Some(Batch {
+        content,
+        results: results.into_iter(),
+    })
+}
+
 impl ManifestWriter {
     /// 新しい `ManifestWriter` を作る
     pub fn new(dry_run: bool) -> Self {
@@ -305,8 +375,18 @@ impl ManifestWriter {
             &ambiguous_declarations,
         );
 
-        // 更新は順番に適用する
-        let mut current_content = body.to_string();
+        let ambiguous = |dependency: &Dependency| {
+            ambiguous_declarations.contains(dependency.manifest_name())
+                || dependency
+                    .variable_name
+                    .as_deref()
+                    .is_some_and(|name| ambiguous_variables.contains(name))
+        };
+        let (mut current_content, mut batch) =
+            match plan_batch(parser, body, manifest_result, ambiguous) {
+                Some(batch) => (batch.content, Some(batch.results)),
+                None => (body.to_string(), None),
+            };
         // 曖昧として拒否した依存キー。版や取得元の食い違う宣言が別々の更新になっても、
         // 同じ依存のエラーは 1 行だけ出す
         let mut refused_ambiguous: HashSet<&str> = HashSet::new();
@@ -325,12 +405,7 @@ impl ManifestWriter {
                     continue;
                 }
 
-                let ambiguous_variable = dependency
-                    .variable_name
-                    .as_deref()
-                    .is_some_and(|name| ambiguous_variables.contains(name));
-                if ambiguous_declarations.contains(dependency.manifest_name()) || ambiguous_variable
-                {
+                if ambiguous(dependency) {
                     let reason = format!(
                         "Refusing to update ambiguous dependency '{}' because it has multiple declarations or a shared version target",
                         dependency.manifest_name()
@@ -365,20 +440,24 @@ impl ManifestWriter {
                     continue;
                 }
 
-                match parser.update_version(
-                    &current_content,
-                    dependency.manifest_name(),
-                    new_version,
-                ) {
-                    Ok(updated_content) => {
-                        if updated_content != current_content {
-                            current_content = updated_content;
-                            result.updates_applied += 1;
-                            if sync.is_some() {
-                                applied.push(index);
-                            }
+                let outcome = match &mut batch {
+                    Some(results) => results.next().expect("一括編集の結果は更新ごとに 1 件"),
+                    None => parser
+                        .update_version(&current_content, dependency.manifest_name(), new_version)
+                        .map(|updated| {
+                            let changed = updated != current_content;
+                            current_content = updated;
+                            changed
+                        }),
+                };
+                match outcome {
+                    Ok(true) => {
+                        result.updates_applied += 1;
+                        if sync.is_some() {
+                            applied.push(index);
                         }
                     }
+                    Ok(false) => {}
                     Err(e) => {
                         let reason = format!("Failed to update {}: {}", dependency.name, e);
                         result.errors.push(reason.clone());
@@ -430,7 +509,11 @@ impl ManifestWriter {
         }
         // dry-run でなく、実際に変更がある場合のみ書き戻す
         if result.updates_applied > 0 && !self.dry_run {
-            let written = format!("{bom}{current_content}");
+            let written = if bom.is_empty() {
+                current_content
+            } else {
+                format!("{bom}{current_content}")
+            };
             if let Err(source) = write_checked(
                 &guard,
                 &before,
@@ -744,6 +827,150 @@ mod tests {
         let mut file = fs::File::create(&path).unwrap();
         file.write_all(content.as_bytes()).unwrap();
         path
+    }
+
+    /// 一括対応パーサの単件書き換えだけを使い、従来どおり順に反映する。
+    struct Sequential<'a>(&'a dyn ManifestParser);
+
+    impl ManifestParser for Sequential<'_> {
+        fn parse(&self, content: &str) -> Result<Vec<Dependency>, ManifestError> {
+            self.0.parse(content)
+        }
+
+        fn language(&self) -> Language {
+            self.0.language()
+        }
+
+        fn update_version(
+            &self,
+            content: &str,
+            package: &str,
+            new: &str,
+        ) -> Result<String, ManifestError> {
+            self.0.update_version(content, package, new)
+        }
+    }
+
+    #[test]
+    fn batch_matches_sequential_bytes_and_partial_failures() {
+        use crate::manifest::{ComposerJsonParser, PackageJsonParser, PyprojectTomlParser};
+        let cases: &[(&dyn ManifestParser, &str, &str, [&str; 5])] = &[
+            (
+                &PackageJsonParser,
+                "package.json",
+                r#"{
+  "dependencies": {"first":"^1.0.0","dup":"^1.0.0","same":"^2.0.0"},
+  "devDependencies": {"dup":"^1.1.0"},
+  "workspaces":{"catalogs":{"web":{"la\u0073t":"npm:@scope/real@~1.0.0"}}},
+  "overrides":{"first":"^0.1.0"}
+}"#,
+                ["last", "absent", "dup", "same", "first"],
+            ),
+            (
+                &ComposerJsonParser,
+                "composer.json",
+                r#"{
+  "require":{"v/first":"^1.0.0@dev","v/dup":"^1.0.0","v/same":"^2.0.0"},
+  "require-dev":{"v/dup":"~1.0.0","v\u002flast":"~1.0.0"},
+  "extra":{"v/first":"^0.1.0"}
+}"#,
+                ["v/last", "v/absent", "v/dup", "v/same", "v/first"],
+            ),
+            (
+                &PyprojectTomlParser,
+                "pyproject.toml",
+                r#"[project]
+dependencies = [
+ "First_Pkg[extra]>=1.0.0; python_version >= '3.10'", # 保つ
+ 'dup>=1.0.0', 'same>=2.0.0',
+]
+[dependency-groups]
+dev = ["first.pkg[extra]>=1.0.0; python_version >= '3.10'", 'dup>=1.1.0']
+[tool.poetry.dependencies]
+last = {version = "^1.0.0", optional = true} # コメント
+"#,
+                ["last", "absent", "dup", "same", "First_Pkg"],
+            ),
+        ];
+        let dir = TempDir::new().unwrap();
+        for &(parser, file, body, names) in cases {
+            let path = dir.path().join(file);
+            let original = format!("\u{feff}{}", body.replace('\n', "\r\n"));
+            let mut manifest = ManifestUpdateResult::new(&path, parser.language());
+            for name in names {
+                manifest.add_result(UpdateResult::update(
+                    sample_dependency(name, "1.0.0", parser.language()),
+                    "2.0.0",
+                ));
+            }
+            assert!(
+                parser
+                    .version_edits(body, &[(names[0], "2.0.0"), (names[4], "2.0.0")])
+                    .is_some()
+            );
+            for dry_run in [true, false] {
+                let run = |parser: &dyn ManifestParser| {
+                    fs::write(&path, &original).unwrap();
+                    let result = ManifestWriter::new(dry_run)
+                        .apply_updates(&manifest, parser)
+                        .unwrap();
+                    (result, fs::read_to_string(&path).unwrap())
+                };
+                let (reference, expected) = run(&Sequential(parser));
+                let (result, actual) = run(parser);
+                assert_eq!(actual, expected, "{file}");
+                assert_eq!(result.failed_updates, reference.failed_updates, "{file}");
+                assert_eq!(result.errors, reference.errors, "{file}");
+                assert_eq!(result.updates_applied, 2, "{file}");
+                assert_eq!(result.updates_applied, reference.updates_applied);
+                assert_eq!(
+                    result
+                        .failed_updates
+                        .iter()
+                        .map(|f| f.index)
+                        .collect::<Vec<_>>(),
+                    [1, 2]
+                );
+                assert_eq!(result.file_modified, !dry_run);
+                if dry_run {
+                    assert_eq!(actual, original);
+                } else {
+                    assert_eq!(result.journal.unwrap().written, actual.as_bytes());
+                    assert!(actual.starts_with('\u{feff}'));
+                    assert!(actual.contains("\r\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn python_batch_respects_scope_and_falls_back_for_repeated_names() {
+        use crate::manifest::PyprojectTomlParser;
+        let parser = PyprojectTomlParser::for_group("dependency-groups.dev".parse().unwrap());
+        let body = "[project]\ndependencies=['one>=1','two>=1']\n[dependency-groups]\ndev=['one>=1','two>=1']\n";
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pyproject.toml");
+        fs::write(&path, body).unwrap();
+        let mut manifest = ManifestUpdateResult::new(&path, Language::Python);
+        for name in ["one", "two"] {
+            manifest.add_result(UpdateResult::update(
+                sample_dependency(name, "1", Language::Python),
+                "2.0.0",
+            ));
+        }
+        let result = ManifestWriter::new(false)
+            .apply_updates(&manifest, &parser)
+            .unwrap();
+        assert_eq!(result.updates_applied, 2);
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            body.replace("dev=['one>=1','two>=1']", "dev=['one>=2.0.0','two>=2.0.0']")
+        );
+        assert!(
+            parser
+                .version_edits(body, &[("one", "2"), ("ONE", "3")])
+                .is_none()
+        );
     }
 
     #[test]

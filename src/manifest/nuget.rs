@@ -1,7 +1,7 @@
 use super::ManifestParser;
 use crate::{
     domain::{Dependency, Language, ManifestUpdateResult, UpdateResult, VersionSpecKind},
-    error::ManifestError,
+    error::{ManifestError, RegistryError},
     parser::{NuGetVersionParser, VersionParser},
     registry::{HttpClient, NuGetAdapter, is_valid_registry_id_segment},
 };
@@ -175,13 +175,33 @@ fn declarations(xml: &str) -> Result<Vec<Declaration>, ManifestError> {
     Ok(result)
 }
 
+struct ChecksumRequest<'a> {
+    manifest: &'a PathBuf,
+    name: &'a str,
+    version: &'a str,
+    paths: Vec<String>,
+}
+
 impl NuGetParser {
     pub(crate) async fn prepare(
         client: &HttpClient,
         manifests: &[ManifestUpdateResult],
         skip: &BTreeSet<PathBuf>,
     ) -> BTreeMap<PathBuf, Self> {
+        let adapter = NuGetAdapter::new(client.clone());
+        Self::prepare_with(manifests, skip, async |name, url| {
+            adapter.download_package(name, url).await
+        })
+        .await
+    }
+
+    async fn prepare_with(
+        manifests: &[ManifestUpdateResult],
+        skip: &BTreeSet<PathBuf>,
+        mut download: impl AsyncFnMut(&str, &str) -> Result<Vec<u8>, RegistryError>,
+    ) -> BTreeMap<PathBuf, Self> {
         let mut parsers = BTreeMap::new();
+        let mut requests: BTreeMap<String, Vec<ChecksumRequest<'_>>> = BTreeMap::new();
         for m in manifests.iter().filter(|m| {
             m.language == Language::NuGet && m.has_judged_updates() && !skip.contains(&m.path)
         }) {
@@ -211,16 +231,43 @@ impl NuGetParser {
                 else {
                     continue;
                 };
-                let paths: Vec<_> = item.hashes.keys().cloned().collect();
-                let values = NuGetAdapter::new(client.clone())
-                    .checksums(&dependency.name, new_version, &paths)
-                    .await
-                    .map_err(|e| e.to_string());
-                parser
-                    .prepared
-                    .insert((dependency.name.clone(), new_version.clone()), values);
+                match NuGetAdapter::package_url(&dependency.name, new_version) {
+                    Ok(url) => requests.entry(url).or_default().push(ChecksumRequest {
+                        manifest: &m.path,
+                        name: &dependency.name,
+                        version: new_version,
+                        paths: item.hashes.keys().cloned().collect(),
+                    }),
+                    Err(error) => {
+                        parser.prepared.insert(
+                            (dependency.name.clone(), new_version.clone()),
+                            Err(error.to_string()),
+                        );
+                    }
+                }
             }
             parsers.insert(m.path.clone(), parser);
+        }
+
+        // 配布 URL ごとに 1 個ずつ処理し、複数の nupkg を同時にメモリに載せない。
+        // 書き込み時の再照合には各宣言の元の表記と要求したファイルだけを残す。
+        for (url, group) in requests {
+            let id = group[0].name;
+            let mut package = download(id, &url)
+                .await
+                .and_then(|bytes| NuGetAdapter::package_hashes(id, bytes));
+            for request in group {
+                let values = match &mut package {
+                    Ok(package) => package
+                        .checksums(request.name, &request.paths)
+                        .map_err(|err| err.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                parsers.get_mut(request.manifest).unwrap().prepared.insert(
+                    (request.name.to_owned(), request.version.to_owned()),
+                    values,
+                );
+            }
         }
         parsers
     }
@@ -399,5 +446,152 @@ mod tests {
                 .replace(&a, &b)
                 .replace("1.2.0", "1.3.0")
         );
+    }
+
+    fn checksum_project(
+        path: PathBuf,
+        id: &str,
+        version: &str,
+        member: &str,
+    ) -> ManifestUpdateResult {
+        let empty = "0".repeat(64);
+        let xml = format!(
+            r#"<Project><ItemGroup><PackageReference Include="{id}" Version="1.0.0">
+<DepupSha256>
+{empty} .
+{empty} {member}
+</DepupSha256>
+</PackageReference></ItemGroup></Project>"#
+        );
+        std::fs::write(&path, &xml).unwrap();
+        let mut result = ManifestUpdateResult::new(path, Language::NuGet);
+        let dependency = NuGetParser::default().parse(&xml).unwrap().remove(0);
+        result.add_result(UpdateResult::update(dependency, version));
+        result
+    }
+
+    #[tokio::test]
+    async fn share_one_archive_across_projects_but_recheck_each_declaration() {
+        use crate::manifest::ManifestWriter;
+        use sha2::{Digest, Sha256};
+        use std::io::{Cursor, Write};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for member in ["lib/a", "lib/b"] {
+            zip.start_file(member, stored).unwrap();
+            zip.write_all(member.as_bytes()).unwrap();
+        }
+        zip.start_file("data", stored).unwrap();
+        zip.write_all(&vec![0; 8 * 1024 * 1024]).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let expected_digest = |content: &[u8]| {
+            use std::fmt::Write as _;
+            let mut digest = String::new();
+            for byte in Sha256::digest(content) {
+                write!(digest, "{byte:02x}").unwrap();
+            }
+            digest
+        };
+        let archive_digest = expected_digest(&bytes);
+        let mut manifests = Vec::new();
+        for n in 0..20 {
+            let (name, version) = if n % 2 == 0 {
+                ("Foo", "2.0")
+            } else {
+                ("FOO", "2.0.0.0")
+            };
+            let member = if n % 3 == 0 { "lib/b" } else { "lib/a" };
+            manifests.push(checksum_project(
+                root.path().join(format!("{n}.csproj")),
+                name,
+                version,
+                member,
+            ));
+        }
+        let mut downloads = 0;
+        let parsers = NuGetParser::prepare_with(&manifests, &BTreeSet::new(), async |_, url| {
+            assert!(url.ends_with("/foo/2.0.0/foo.2.0.0.nupkg"));
+            downloads += 1;
+            Ok(bytes.clone())
+        })
+        .await;
+        assert_eq!(downloads, 1);
+        eprintln!(
+            "{} projects, {downloads} download, {} bytes",
+            manifests.len(),
+            bytes.len()
+        );
+        for (n, manifest) in manifests.iter().enumerate() {
+            let parser = &parsers[&manifest.path];
+            let before = std::fs::read_to_string(&manifest.path).unwrap();
+            let preview = ManifestWriter::new(true)
+                .apply_updates(manifest, parser)
+                .unwrap();
+            assert!(preview.failed_updates.is_empty());
+            assert_eq!(std::fs::read_to_string(&manifest.path).unwrap(), before);
+            let member = if n % 3 == 0 { "lib/b" } else { "lib/a" };
+            if n == 0 {
+                // 別の要求で既にハッシュが分かっていても、準備後に変更された宣言には使わない。
+                let changed = before.replace(member, "lib/a");
+                std::fs::write(&manifest.path, &changed).unwrap();
+                let failed = ManifestWriter::new(false)
+                    .apply_updates(manifest, parser)
+                    .unwrap();
+                assert_eq!(failed.failed_updates.len(), 1);
+                assert_eq!(std::fs::read_to_string(&manifest.path).unwrap(), changed);
+                continue;
+            }
+            let write = ManifestWriter::new(false)
+                .apply_updates(manifest, parser)
+                .unwrap();
+            assert_eq!(write.updates_applied, 1);
+            let xml = std::fs::read_to_string(&manifest.path).unwrap();
+            assert!(xml.contains(&format!("{archive_digest} .")));
+            assert!(xml.contains(&format!("{} {member}", expected_digest(member.as_bytes()))));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_member_and_broken_archive_only_fail_their_own_requests() {
+        use std::io::{Cursor, Write};
+        let root = tempfile::tempdir().unwrap();
+        let manifests = ["missing", "present", "broken", "skipped"].map(|member| {
+            let version = match member {
+                "broken" => "3.0",
+                "skipped" => "4.0",
+                _ => "2.0",
+            };
+            checksum_project(
+                root.path().join(format!("{member}.csproj")),
+                "Foo",
+                version,
+                member,
+            )
+        });
+        let mut requests = Vec::new();
+        let skip = BTreeSet::from([manifests[3].path.clone()]);
+        let parsers = NuGetParser::prepare_with(&manifests, &skip, async |_, url| {
+            requests.push(url.to_owned());
+            if url.ends_with("foo.3.0.0.nupkg") {
+                return Ok(b"invalid".to_vec());
+            }
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file("present", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"content").unwrap();
+            Ok(zip.finish().unwrap().into_inner())
+        })
+        .await;
+        assert_eq!(requests.len(), 2);
+        assert!(!parsers.contains_key(&manifests[3].path));
+        for (i, manifest) in manifests[..3].iter().enumerate() {
+            let parser = &parsers[&manifest.path];
+            let xml = std::fs::read_to_string(&manifest.path).unwrap();
+            let version = if i == 2 { "3.0" } else { "2.0" };
+            assert_eq!(parser.update_version(&xml, "Foo", version).is_ok(), i == 1);
+        }
     }
 }

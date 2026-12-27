@@ -82,6 +82,16 @@ mise exec -- cargo run --release --locked --example manifest_update_bench -- 100
 
 This uses the same warmup, timing, and allocation counters as the JSON cases. It covers simple versions with 1, 100, and 1,000 dependencies, and inline tables, dotted keys, and multiline tables with 100 dependencies. The three table forms also have git tag cases. Inputs use single quotes, CRLF, and a final line without a newline; each case checks the complete output and validates the TOML. Recorded measurements and scope limits are in [benchmarks/cargo-manifest](../benchmarks/cargo-manifest/README.md).
 
+## Batch Manifest Updates
+
+```bash
+mise exec -- cargo run --release --locked --example manifest_update_bench -- 1000 3 writer
+```
+
+In `writer` mode, the first argument sets the number of dependencies per file and the second sets the sample count. This command compares updates to 1, 100, and 1,000 entries in `package.json`, `composer.json`, and `pyproject.toml`. Each sample runs both modes in the same build, reversing their order on alternate samples. A single update takes the same path in both modes.
+
+The benchmark times `apply_updates` from reading a temporary file through saving it, counts allocations and requested bytes during that call, and checks the entire output. The CSV column `scans` counts the initial dependency parse and each document scan used to locate edits.
+
 ## crates.io Fetch Benchmark
 
 This measures the whole CLI run, including fetching version lists from crates.io. Results depend on the network and the registry, so build release binaries before and after a change and run them alternately.

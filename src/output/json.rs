@@ -36,7 +36,7 @@ struct JsonOutput<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     lock_age_failures: Vec<crate::domain::LockAgeFailure>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    lock_age_exemptions: Vec<crate::domain::LockAgeExemption>,
+    lock_age_exemptions: &'a Vec<crate::domain::LockAgeExemption>,
     #[serde(skip_serializing_if = "Option::is_none")]
     submodules: Option<&'a [SubmoduleResult]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,18 +48,18 @@ struct JsonOutput<'a> {
     /// サマリ統計
     summary: JsonSummary,
     /// マニフェストごとの結果
-    manifests: Vec<JsonManifest>,
+    manifests: Vec<JsonManifest<'a>>,
     /// 発生したエラー
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    errors: Vec<String>,
+    errors: &'a Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<Diagnostic<'a>>,
 }
 
 #[derive(Serialize)]
-struct Diagnostic {
+struct Diagnostic<'a> {
     severity: &'static str,
-    message: String,
+    message: &'a str,
 }
 
 #[derive(Serialize)]
@@ -98,39 +98,41 @@ struct JsonLanguageSummary {
 
 /// マニフェスト結果の JSON 表現
 #[derive(Serialize)]
-struct JsonManifest {
+struct JsonManifest<'a> {
     age_seconds: Option<u64>,
-    age_source: Option<String>,
+    age_source: Option<&'a str>,
     /// マニフェストファイルのパス
     path: String,
     /// マニフェストの言語
     language: String,
     /// 更新のリスト (書き込めなかった更新は含めない)
-    updates: Vec<JsonUpdate>,
+    #[serde(serialize_with = "serialize_updates")]
+    updates: &'a ManifestUpdateResult,
     /// 書き込めなかった更新のリスト。各要素の `error` に理由が入る
-    failed: Vec<JsonUpdate>,
+    #[serde(serialize_with = "serialize_failed")]
+    failed: &'a ManifestUpdateResult,
     /// スキップのリスト (OSV の候補枯渇は常時、それ以外は verbose のみ)
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    skips: Vec<JsonSkip>,
+    #[serde(skip_serializing_if = "JsonSkips::is_empty")]
+    skips: JsonSkips<'a>,
 }
 
 /// 更新の JSON 表現
 #[derive(Serialize)]
-struct JsonUpdate {
-    manifest_name: String,
+struct JsonUpdate<'a> {
+    manifest_name: &'a str,
     osv_checked: bool,
-    osv_skipped: Vec<String>,
+    osv_skipped: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     released_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    osv_risk_tradeoff: Option<crate::osv::RiskTradeoff>,
+    osv_risk_tradeoff: Option<&'a crate::osv::RiskTradeoff>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    age_exemption: Option<crate::update::AgeExemption>,
+    age_exemption: Option<&'a crate::update::AgeExemption>,
     /// 同じ Cargo workspace の直接依存の要求に合わせて、judge の更新先から下げた理由 (#236)
     #[serde(skip_serializing_if = "Option::is_none")]
-    cargo_requirement: Option<CargoRequirementConflict>,
+    cargo_requirement: Option<&'a CargoRequirementConflict>,
     /// パッケージ名
-    name: String,
+    name: &'a str,
     /// 種別: `registry` または `git`
     kind: &'static str,
     /// 旧バージョン
@@ -147,7 +149,7 @@ struct JsonUpdate {
     reference: Option<JsonGitReference>,
     /// マニフェストへ書き込めなかった理由 (`failed` の要素だけ)
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    error: Option<&'a str>,
 }
 
 /// git 参照の JSON 表現 (branch/tag/rev/default_branch)
@@ -184,11 +186,11 @@ impl JsonGitReference {
 
 /// スキップの JSON 表現
 #[derive(Serialize)]
-struct JsonSkip {
+struct JsonSkip<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    age_exemption: Option<crate::update::AgeExemption>,
+    age_exemption: Option<&'a crate::update::AgeExemption>,
     /// パッケージ名
-    name: String,
+    name: &'a str,
     /// 現在のバージョン
     version: String,
     /// スキップ理由
@@ -197,10 +199,10 @@ struct JsonSkip {
     #[serde(skip_serializing_if = "Option::is_none")]
     released_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    osv: Option<crate::domain::OsvBlocked>,
+    osv: Option<&'a crate::domain::OsvBlocked>,
     /// Cargo の直接依存の要求で据え置いた理由 (#236)
     #[serde(skip_serializing_if = "Option::is_none")]
-    cargo_requirement: Option<CargoRequirementConflict>,
+    cargo_requirement: Option<&'a CargoRequirementConflict>,
 }
 
 impl JsonFormatter {
@@ -236,7 +238,7 @@ impl JsonFormatter {
     }
 
     /// 更新 1 件を JSON 表現に変換する (`Skip` 結果は `None`)
-    fn update_to_json(result: &UpdateResult) -> Option<JsonUpdate> {
+    fn update_to_json(result: &UpdateResult) -> Option<JsonUpdate<'_>> {
         let UpdateResult::Update {
             dependency,
             new_version,
@@ -258,14 +260,14 @@ impl JsonFormatter {
                 _ => git.current_commit.clone().unwrap_or_default(),
             };
             Some(JsonUpdate {
-                manifest_name: dependency.manifest_name().to_string(),
+                manifest_name: dependency.manifest_name(),
                 released_at: *released_at,
                 osv_checked: *osv_checked,
-                osv_skipped: osv_skipped.clone(),
-                osv_risk_tradeoff: osv_risk_tradeoff.clone(),
-                age_exemption: age_exemption.clone(),
-                cargo_requirement: cargo_requirement.clone(),
-                name: dependency.name.clone(),
+                osv_skipped,
+                osv_risk_tradeoff: osv_risk_tradeoff.as_ref(),
+                age_exemption: age_exemption.as_ref(),
+                cargo_requirement: cargo_requirement.as_ref(),
+                name: &dependency.name,
                 kind: "git",
                 from,
                 to: new_version.clone(),
@@ -276,108 +278,145 @@ impl JsonFormatter {
                 // (CI の JSON 成果物・ログにトークンが残る)。
                 source: Some(crate::registry::redact_url(&git.url)),
                 reference: Some(JsonGitReference::from_reference(&git.reference)),
-                error: write_error.clone(),
+                error: write_error.as_deref(),
             })
         } else {
             Some(JsonUpdate {
-                manifest_name: dependency.manifest_name().to_string(),
+                manifest_name: dependency.manifest_name(),
                 released_at: *released_at,
                 osv_checked: *osv_checked,
-                osv_skipped: osv_skipped.clone(),
-                osv_risk_tradeoff: osv_risk_tradeoff.clone(),
-                age_exemption: age_exemption.clone(),
-                cargo_requirement: cargo_requirement.clone(),
-                name: dependency.name.clone(),
+                osv_skipped,
+                osv_risk_tradeoff: osv_risk_tradeoff.as_ref(),
+                age_exemption: age_exemption.as_ref(),
+                cargo_requirement: cargo_requirement.as_ref(),
+                name: &dependency.name,
                 kind: "registry",
                 from: super::registry_version(dependency, None),
                 to: super::registry_version(dependency, Some(new_version)),
                 dev: dependency.is_dev,
                 source: None,
                 reference: None,
-                error: write_error.clone(),
+                error: write_error.as_deref(),
             })
         }
     }
 
-    /// マニフェスト結果を JSON 表現に変換
-    fn manifest_to_json(&self, manifest: &ManifestUpdateResult) -> JsonManifest {
-        let updates: Vec<JsonUpdate> = manifest
-            .updates()
-            .filter_map(Self::update_to_json)
-            .collect();
-        let failed: Vec<JsonUpdate> = manifest
-            .failed_updates()
-            .filter_map(Self::update_to_json)
-            .collect();
-
-        let skips: Vec<JsonSkip> = manifest
-            .skips()
-            .filter(|result| {
-                // OSV の候補枯渇と Cargo の要求による据え置きは、利用者が手を打つ診断なので常に出す
-                self.verbosity == Verbosity::Verbose
-                    || result.git_age_notice()
-                    || (manifest.language == crate::domain::Language::NuGet
-                        && matches!(
-                            result,
-                            UpdateResult::Skip {
-                                reason: SkipReason::NonPublicSource(_)
-                                    | SkipReason::SourceUnverified(_),
-                                ..
-                            }
-                        ))
-                    || matches!(
-                        result,
-                        UpdateResult::Skip {
-                            reason: SkipReason::KnownVulnerabilities(_)
-                                | SkipReason::NuGetLegacy
-                                | SkipReason::CargoRequirement(_),
-                            ..
-                        }
-                    )
-            })
-            .filter_map(|result| {
-                if let UpdateResult::Skip {
-                    dependency,
-                    reason,
-                    released_at,
-                    age_exemption,
-                } = result
-                {
-                    Some(JsonSkip {
-                        age_exemption: age_exemption.clone(),
-                        name: dependency.name.clone(),
-                        // `updates[].from` とテキストの出力と同じく元の表記 (Go の `v1.6.0`) を出す。
-                        // 以前は比較用の版を出していたので `v` が落ち、同じ依存の書式が割れていた (#179)
-                        version: super::registry_version(dependency, None),
-                        reason: Self::skip_reason_to_string(reason),
-                        released_at: released_at.map(|d| d.to_rfc3339()),
-                        osv: match reason {
-                            SkipReason::KnownVulnerabilities(diagnostic) => {
-                                Some(diagnostic.clone())
-                            }
-                            _ => None,
-                        },
-                        cargo_requirement: match reason {
-                            SkipReason::CargoRequirement(conflict) => Some(conflict.clone()),
-                            _ => None,
-                        },
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
-
+    fn manifest_to_json<'a>(&self, manifest: &'a ManifestUpdateResult) -> JsonManifest<'a> {
         JsonManifest {
             age_seconds: manifest.age_seconds,
-            age_source: manifest.age_source.clone(),
+            age_source: manifest.age_source.as_deref(),
             path: manifest.path.display().to_string(),
             language: manifest.language.display_name().to_string(),
-            updates,
-            failed,
-            skips,
+            updates: manifest,
+            failed: manifest,
+            skips: JsonSkips {
+                manifest,
+                verbosity: self.verbosity,
+            },
         }
     }
+}
+
+// 配列を作り置きせず、表示用に整えた値を 1 件ずつシリアライザへ送る。
+fn serialize_updates<S: serde::Serializer>(
+    manifest: &ManifestUpdateResult,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(manifest.updates().filter_map(JsonFormatter::update_to_json))
+}
+
+fn serialize_failed<S: serde::Serializer>(
+    manifest: &ManifestUpdateResult,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(
+        manifest
+            .failed_updates()
+            .filter_map(JsonFormatter::update_to_json),
+    )
+}
+
+struct JsonSkips<'a> {
+    manifest: &'a ManifestUpdateResult,
+    verbosity: Verbosity,
+}
+
+impl JsonSkips<'_> {
+    fn visible(&self) -> impl Iterator<Item = &UpdateResult> {
+        let manifest = self.manifest;
+        manifest.skips().filter(|result| {
+            // OSV の候補枯渇と Cargo の要求による据え置きは、利用者が手を打つ診断なので常に出す
+            self.verbosity == Verbosity::Verbose
+                || result.git_age_notice()
+                || (manifest.language == crate::domain::Language::NuGet
+                    && matches!(
+                        result,
+                        UpdateResult::Skip {
+                            reason: SkipReason::NonPublicSource(_)
+                                | SkipReason::SourceUnverified(_),
+                            ..
+                        }
+                    ))
+                || matches!(
+                    result,
+                    UpdateResult::Skip {
+                        reason: SkipReason::KnownVulnerabilities(_)
+                            | SkipReason::NuGetLegacy
+                            | SkipReason::CargoRequirement(_),
+                        ..
+                    }
+                )
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.visible().next().is_none()
+    }
+}
+
+impl Serialize for JsonSkips<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.visible().filter_map(|result| {
+            if let UpdateResult::Skip {
+                dependency,
+                reason,
+                released_at,
+                age_exemption,
+            } = result
+            {
+                Some(JsonSkip {
+                    age_exemption: age_exemption.as_ref(),
+                    name: &dependency.name,
+                    // `updates[].from` とテキストの出力と同じく元の表記 (Go の `v1.6.0`) を出す。
+                    // 以前は比較用の版を出していたので `v` が落ち、同じ依存の書式が割れていた (#179)
+                    version: super::registry_version(dependency, None),
+                    reason: JsonFormatter::skip_reason_to_string(reason),
+                    released_at: released_at.map(|d| d.to_rfc3339()),
+                    osv: match reason {
+                        SkipReason::KnownVulnerabilities(diagnostic) => Some(diagnostic),
+                        _ => None,
+                    },
+                    cargo_requirement: match reason {
+                        SkipReason::CargoRequirement(conflict) => Some(conflict),
+                        _ => None,
+                    },
+                })
+            } else {
+                None
+            }
+        }))
+    }
+}
+
+// flush は呼び出し側で行う。途中で書き込みに失敗した場合は Drop 時にも再送しない。
+fn write_json(writer: &mut dyn Write, output: &impl Serialize) -> std::io::Result<()> {
+    let mut buffer = std::io::BufWriter::new(writer);
+    let written = serde_json::to_writer_pretty(&mut buffer, output)
+        .map_err(std::io::Error::from)
+        .and_then(|()| buffer.write_all(b"\n"));
+    let (writer, tail) = buffer.into_parts();
+    written?;
+    writer.write_all(&tail.map_err(std::io::Error::other)?)
 }
 
 impl OutputFormatter for JsonFormatter {
@@ -402,6 +441,7 @@ impl OutputFormatter for JsonFormatter {
             Vec::new()
         };
 
+        let messages: Vec<_> = result.errors.iter().map(ToString::to_string).collect();
         let output = JsonOutput {
             submodules: result.summary.submodules.as_deref(),
             github_actions: result.summary.github_actions.as_deref(),
@@ -423,7 +463,7 @@ impl OutputFormatter for JsonFormatter {
                     ..refresh.clone()
                 })
                 .collect(),
-            lock_age_exemptions: result.summary.lock_age_exemptions.clone(),
+            lock_age_exemptions: &result.summary.lock_age_exemptions,
             lock_age_failures: result
                 .summary
                 .lock_age_failures
@@ -446,11 +486,12 @@ impl OutputFormatter for JsonFormatter {
                 .iter()
                 .map(|m| self.manifest_to_json(m))
                 .collect(),
-            errors: result.errors.iter().map(|e| e.to_string()).collect(),
+            errors: &messages,
             diagnostics: result
                 .errors
                 .iter()
-                .map(|e| Diagnostic {
+                .zip(&messages)
+                .map(|(e, message)| Diagnostic {
                     severity: match e {
                         crate::orchestrator::OrchestratorError::OsvCandidateExcluded { .. } => {
                             "notice"
@@ -458,16 +499,12 @@ impl OutputFormatter for JsonFormatter {
                         e if e.is_warning() => "warning",
                         _ => "error",
                     },
-                    message: e.to_string(),
+                    message,
                 })
                 .collect(),
         };
 
-        let json = serde_json::to_string_pretty(&output).map_err(std::io::Error::other)?;
-
-        writeln!(writer, "{}", json)?;
-
-        Ok(())
+        write_json(writer, &output)
     }
 
     fn format_summary(
@@ -482,11 +519,7 @@ impl OutputFormatter for JsonFormatter {
             by_language: Vec::new(),
         };
 
-        let json = serde_json::to_string_pretty(&output).map_err(std::io::Error::other)?;
-
-        writeln!(writer, "{}", json)?;
-
-        Ok(())
+        write_json(writer, &output)
     }
 
     fn format_manifest(
@@ -496,11 +529,7 @@ impl OutputFormatter for JsonFormatter {
     ) -> std::io::Result<()> {
         let output = self.manifest_to_json(manifest);
 
-        let json = serde_json::to_string_pretty(&output).map_err(std::io::Error::other)?;
-
-        writeln!(writer, "{}", json)?;
-
-        Ok(())
+        write_json(writer, &output)
     }
 }
 
@@ -620,9 +649,10 @@ mod tests {
             manifest.add_result(UpdateResult::skip_already_latest(dep.clone()));
             manifest.add_result(UpdateResult::update(dep, candidate));
             let output = JsonFormatter::new(Verbosity::Verbose).manifest_to_json(&manifest);
-            assert_eq!(output.skips[0].version, current);
-            assert_eq!(output.updates[0].from, current);
-            assert_eq!(output.updates[0].to, target);
+            let json = serde_json::to_value(output).unwrap();
+            assert_eq!(json["skips"][0]["version"], current);
+            assert_eq!(json["updates"][0]["from"], current);
+            assert_eq!(json["updates"][0]["to"], target);
             let mut text = Vec::new();
             crate::output::TextFormatter::with_color(Verbosity::Verbose, false, false)
                 .format_manifest(&manifest, &mut text)
@@ -677,6 +707,32 @@ mod tests {
             serde_json::to_value(JsonFormatter::new(Verbosity::Normal).manifest_to_json(&manifest))
                 .unwrap();
         assert!(normal.get("skips").is_none());
+    }
+
+    #[test]
+    fn buffered_json_matches_pretty_output_and_propagates_broken_pipe() {
+        let value = vec!["a\nあ".repeat(20); 1200];
+        let mut expected = serde_json::to_vec_pretty(&value).unwrap();
+        expected.push(b'\n');
+        let mut actual = Vec::new();
+        write_json(&mut actual, &value).unwrap();
+        assert_eq!(actual, expected);
+
+        #[derive(Default)]
+        struct Closed(usize);
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut closed = Closed::default();
+        let error = write_json(&mut closed, &value).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(closed.0, 1);
     }
 
     #[test]
@@ -865,7 +921,7 @@ mod tests {
         let output = JsonFormatter::new(Verbosity::Normal).manifest_to_json(&manifest);
 
         assert_eq!(
-            output.updates[0].source.as_deref(),
+            serde_json::to_value(output).unwrap()["updates"][0]["source"].as_str(),
             Some("https://***@example.com/org/repo.git")
         );
     }

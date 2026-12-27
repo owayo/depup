@@ -45,6 +45,21 @@ impl ManifestParser for ComposerJsonParser {
         Language::Php
     }
 
+    fn version_edits(
+        &self,
+        content: &str,
+        updates: &[(&str, &str)],
+    ) -> Option<Vec<super::VersionEdits>> {
+        let parser = get_parser(Language::Php);
+        super::json_sections::version_edits(
+            content,
+            super::json_sections::top_level_object_section_ranges(content, &DEPENDENCY_SECTIONS),
+            updates,
+            "composer.json",
+            |old, new| format_composer_update(parser.as_ref(), old, new),
+        )
+    }
+
     fn update_version(
         &self,
         content: &str,
@@ -54,22 +69,11 @@ impl ManifestParser for ComposerJsonParser {
         let parser = get_parser(Language::Php);
 
         // 元の整形を保つため、依存セクション内だけをテキスト置換で更新する
-        let sections = ["require", "require-dev"];
         let (result, updated) = replace_string_property_in_top_level_sections(
             content,
-            &sections,
+            &DEPENDENCY_SECTIONS,
             package,
-            |old_version| {
-                // 末尾の stability flag (`@dev` 等) は退避し、更新後の制約へ再付与する
-                let (constraint, stability) = split_stability_flag(old_version);
-                if let Some(spec) = parser.parse(constraint)
-                    && let Some(new_ver) = spec.try_format_updated(new_version)
-                {
-                    return Some(format!("{}{}", new_ver, stability));
-                }
-                // 解釈できない制約は元の値を維持する
-                None
-            },
+            |old| format_composer_update(parser.as_ref(), old, new_version),
         );
 
         if !updated {
@@ -82,6 +86,19 @@ impl ManifestParser for ComposerJsonParser {
 
         Ok(result)
     }
+}
+
+const DEPENDENCY_SECTIONS: [&str; 2] = ["require", "require-dev"];
+
+fn format_composer_update(
+    parser: &dyn crate::parser::VersionParser,
+    old: &str,
+    new: &str,
+) -> Option<String> {
+    // 末尾の stability flag (@dev 等) は退避し、更新後の制約へ再付与する。
+    let (constraint, stability) = split_stability_flag(old);
+    let updated = parser.parse(constraint)?.try_format_updated(new)?;
+    Some(format!("{updated}{stability}"))
 }
 
 /// パッケージ名がプラットフォームパッケージかどうかを返す

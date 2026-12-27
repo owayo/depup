@@ -82,6 +82,16 @@ mise exec -- cargo run --release --locked --example manifest_update_bench -- 100
 
 ウォームアップ・時間計測・確保量の集計は JSON のケースと共通です。単純指定は依存 1・100・1,000 件、inline table・dotted key・複数行テーブルは各 100 件を測ります。3 つのテーブル形式では git tag の更新も測ります。入力は単一引用符・CRLF・最終行の改行なしとし、出力全体の一致と TOML の妥当性を確認します。測定記録と対象範囲は [benchmarks/cargo-manifest](../benchmarks/cargo-manifest/README.ja.md) にあります。
 
+## ファイル単位の一括更新の性能計測
+
+```bash
+mise exec -- cargo run --release --locked --example manifest_update_bench -- 1000 3 writer
+```
+
+`writer` モードでは、第 1 引数にファイルごとの依存数、第 2 引数にサンプル数を指定します。この例では `package.json`、`composer.json`、`pyproject.toml` で 1・100・1,000 件を更新します。同じビルドで逐次処理と一括処理を実行し、サンプルごとに順序を入れ替えます。更新が 1 件なら、どちらのモードでも単件の処理を使います。
+
+`apply_updates` が一時ファイルを読み込んでから保存するまでの時間と、メモリの確保回数・要求バイト数を同時に記録し、出力全体を照合します。CSV の `scans` は、依存一覧の解析と、編集位置を探すために文書全体を調べた回数の合計です。
+
 ## crates.io の取得の性能計測
 
 crates.io から版の一覧を取る時間を含め、CLI 全体の所要時間を測れます。結果はネットワークとレジストリの状態に左右されるため、変更前と変更後の release ビルドを交互に実行して比べます。
