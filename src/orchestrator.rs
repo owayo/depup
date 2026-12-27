@@ -1102,6 +1102,21 @@ impl Orchestrator {
         let mut pnpm_settings = BTreeMap::new();
         // 出した通知。同じ通知をマニフェストごとに繰り返さない (#108)
         let mut shown_notices = HashSet::new();
+        // 別のマニフェストの範囲指定が先に同じ crate の版一覧を取る場合もある。
+        // すべての完全一致の宣言を先に集め、同じアダプタで候補を取る (#396)。
+        let exact = parsed
+            .iter()
+            .filter(|manifest| manifest.info.language == Language::Rust)
+            .flat_map(|manifest| &manifest.dependencies)
+            .filter(|dep| {
+                !dep.is_git() && dep.version_spec.kind == crate::domain::VersionSpecKind::Exact
+            })
+            .map(|dep| dep.name.to_ascii_lowercase())
+            .collect();
+        let crates_io = Arc::new(
+            self.crates_io_adapter()
+                .for_direct_dependencies(exact, Arc::clone(&self.versions.published)),
+        );
         let mut prepared = Vec::with_capacity(parsed.len());
         for manifest in parsed {
             prepared.push(
@@ -1110,6 +1125,7 @@ impl Orchestrator {
                     progress,
                     &mut pnpm_settings,
                     &mut shown_notices,
+                    &crates_io,
                     auditor,
                 )
                 .await,
@@ -1266,6 +1282,7 @@ impl Orchestrator {
         progress: &mut Progress,
         pnpm_settings: &mut BTreeMap<PathBuf, Result<crate::pnpm_overrides::PnpmOverrides, String>>,
         shown_notices: &mut HashSet<String>,
+        crates_io: &Arc<CratesIoAdapter>,
         auditor: &impl node_preflight::ExistingLockAuditor,
     ) -> Result<PreparedManifest<'a>, OrchestratorError> {
         let ParsedManifest {
@@ -1390,7 +1407,7 @@ impl Orchestrator {
                     .with_exemptions(filter.age_exempt.clone()),
             )
         } else if info.language == Language::Rust {
-            Arc::new(self.crates_io_adapter().defer_owners())
+            crates_io.clone()
         } else if info.language == Language::Java {
             Arc::new(MavenCentralAdapter::for_manifest(
                 self.client.clone(),

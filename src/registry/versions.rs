@@ -16,7 +16,7 @@ type VersionFetchLocks = Arc<Mutex<HashMap<(Language, String), Arc<Mutex<Option<
 type ReleaseDates = Mutex<HashMap<(Language, String, String), Option<DateTime<Utc>>>>;
 /// crate 名 (小文字) → sparse index に載った各版の依存。取得できなかったときは理由
 pub(crate) type PublishedReleases =
-    Mutex<HashMap<String, Arc<Result<Vec<super::PublishedRelease>, String>>>>;
+    Arc<Mutex<HashMap<String, Arc<Result<Vec<super::PublishedRelease>, String>>>>>;
 
 /// 通常チェック・同期・lock 監査で同じ取得状態を共有する。
 pub(crate) struct VersionFetcher {
@@ -24,8 +24,8 @@ pub(crate) struct VersionFetcher {
     fetch_locks: VersionFetchLocks,
     /// 解決した公開日。レジストリが公開日を持たないと答えた版 (`None`) も覚え、問い合わせ直さない
     release_dates: ReleaseDates,
-    /// crates.io の各版が宣言する依存 (#236)。Cargo の直接依存の要求をそろえる段だけが、
-    /// 要る crate について遅延して取る。失敗も覚え、同じ実行で問い合わせ直さない
+    /// crates.io の各版が宣言する依存 (#236)。完全一致の宣言では候補取得時に読めた分を共有し、
+    /// それ以外は要求をそろえる段で必要になったときだけ取得する。取得の失敗も覚える
     pub(crate) published: PublishedReleases,
     general_semaphore: Semaphore,
     crates_io_semaphore: Semaphore,
@@ -55,7 +55,7 @@ impl VersionFetcher {
             cache: Arc::new(Mutex::new(HashMap::new())),
             fetch_locks: Arc::new(Mutex::new(HashMap::new())),
             release_dates: Mutex::new(HashMap::new()),
-            published: Mutex::new(HashMap::new()),
+            published: Arc::default(),
             general_semaphore: Semaphore::new(general_concurrency),
             crates_io_semaphore: Semaphore::new(crates_io_concurrency),
             release_date_semaphore: Semaphore::new(RELEASE_DATE_CONCURRENCY),
