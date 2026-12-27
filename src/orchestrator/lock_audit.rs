@@ -64,9 +64,10 @@ async fn locked(path: &Path) -> Result<(Packages, Option<Graph>), String> {
         return Err("refusing to follow a lockfile symlink".into());
     }
     if path.ends_with("Cargo.lock") {
-        let (text, entries) = crate::cargo_rollback::audit::read_audit_lock(path)?;
+        let (_, document) = crate::manifest::cargo_lock::CargoLockDocument::read(path)?;
         return Ok((
-            entries
+            document
+                .registry_entries()
                 .into_iter()
                 .flat_map(|(name, versions)| {
                     versions
@@ -74,7 +75,7 @@ async fn locked(path: &Path) -> Result<(Packages, Option<Graph>), String> {
                         .map(move |version| (name.clone(), version))
                 })
                 .collect(),
-            Some(Graph::from_lock_content(&text)),
+            Some(Graph::from_packages(&document.lock_packages())),
         ));
     }
     let dir = path.parent().ok_or("lockfile has no directory")?;
@@ -484,7 +485,9 @@ mod tests {
             "1.2.3",
             Ok(vec![advisory]),
         )]));
+        let before = crate::manifest::cargo_lock::parse_count();
         let report = app.audit_locks(&[dir.into()]).await;
+        assert_eq!(crate::manifest::cargo_lock::parse_count() - before, 1);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(report.failed());
         assert_eq!(report.checked, 1);

@@ -106,20 +106,24 @@ impl Orchestrator {
         }
         match manifest.language {
             Language::Rust => {
-                let Some(path) = manifest
-                    .path
-                    .parent()
-                    .and_then(|dir| find_cargo_lock_upward(dir, &self.rust_lock_boundary()))
-                else {
+                let packages = self.cargo_package_filter();
+                let mut eligible = dependencies
+                    .iter()
+                    .filter_map(|dep| {
+                        if dep.is_git() || packages.package_filter_skip_reason(dep).is_some() {
+                            return None;
+                        }
+                        Some((dep, semver::VersionReq::parse(&dep.version_spec.raw).ok()?))
+                    })
+                    .peekable();
+                if eligible.peek().is_none() {
+                    return result;
+                }
+                let Some(lock) = self.cargo_lock_for_manifest(manifest) else {
                     return result;
                 };
-                let Ok((_, entries)) = crate::cargo_rollback::audit::read_audit_lock(&path) else {
-                    return result;
-                };
-                for dep in dependencies {
-                    let Ok(requirement) = semver::VersionReq::parse(&dep.version_spec.raw) else {
-                        continue;
-                    };
+                let entries = lock.registry_entries();
+                for (dep, requirement) in eligible {
                     let matching: Vec<_> = entries
                         .get(&dep.name)
                         .into_iter()
@@ -176,6 +180,105 @@ impl Orchestrator {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[tokio::test]
+    async fn cargo_lock_parse_count_for_shared_workspace() {
+        use crate::manifest::cargo_lock::parse_count;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let members: Vec<_> = (0..100)
+            .map(|i| {
+                let member = root.join(format!("member-{i}"));
+                std::fs::create_dir(&member).unwrap();
+                ManifestInfo::new(member.join("Cargo.toml"), Language::Rust)
+            })
+            .collect();
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "[[package]]\nname='public'\nversion='1.2.3'\nsource='sparse+https://index.crates.io/'\n\
+             [[package]]\nname='tool'\nversion='1.0.0'\nsource='git+https://example.com/tool?tag=main#aaaaaaa'\n\
+             [[package]]\nname='tool'\nversion='1.0.0'\nsource='git+https://example.com/tool?branch=main#bbbbbbb'\n",
+        )
+        .unwrap();
+        for git in [false, true] {
+            let mut manifest =
+                "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\npublic='1'\n".to_string();
+            if git {
+                manifest.push_str("tool={git='https://example.com/tool.git',branch='main'}\n");
+            }
+            for member in &members {
+                std::fs::write(&member.path, &manifest).unwrap();
+            }
+            for osv in [false, true] {
+                let app = Orchestrator::new(CliArgs::parse_from([
+                    "depup",
+                    if osv { "--osv" } else { "--no-osv" },
+                    root.to_str().unwrap(),
+                ]))
+                .unwrap();
+                for count in [1, 10, 100] {
+                    let before = parse_count();
+                    let mut errors = Vec::new();
+                    let parsed =
+                        app.parse_phase(&members[..count], &mut Progress::new(false), &mut errors);
+                    assert!(errors.is_empty());
+                    assert_eq!(parsed.len(), count);
+                    assert_eq!(parse_count() - before, usize::from(git));
+                    for member in parsed {
+                        if git {
+                            let source = member
+                                .dependencies
+                                .iter()
+                                .find_map(|dep| dep.git_source.as_ref())
+                                .unwrap();
+                            assert_eq!(source.current_commit.as_deref(), Some("bbbbbbb"));
+                        }
+                        let baselines = app.osv_baselines(member.info, &member.dependencies).await;
+                        assert_eq!(
+                            baselines.get("public").map(String::as_str),
+                            osv.then_some("1.2.3")
+                        );
+                    }
+                    assert_eq!(
+                        parse_count() - before,
+                        usize::from(git || osv),
+                        "members={count}, git={git}, osv={osv}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cargo_lock_only_excluding_all_dependencies_skips_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("Cargo.toml");
+        std::fs::write(&path,
+            "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\npublic='1'\ntool={git='https://example.com/tool.git'}\n"
+        ).unwrap();
+        std::fs::write(root.join("Cargo.lock"), "version=4\n").unwrap();
+        let app = Orchestrator::new(CliArgs::parse_from([
+            "depup",
+            "--osv",
+            "--only",
+            "absent",
+            root.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let before = crate::manifest::cargo_lock::parse_count();
+        let result = app
+            .process_manifests(
+                &[ManifestInfo::new(path, Language::Rust)],
+                &mut Progress::new(false),
+                NodeWorkspaces::default(),
+            )
+            .await;
+        assert!(result.errors.is_empty());
+        assert_eq!(result.summary.manifests[0].results.len(), 2);
+        assert_eq!(crate::manifest::cargo_lock::parse_count(), before);
+    }
 
     #[tokio::test]
     async fn final_lock_retains_existing_vulnerabilities_without_rejecting_safe_additions() {

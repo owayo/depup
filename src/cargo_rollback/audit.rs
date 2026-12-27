@@ -1,51 +1,26 @@
 //! Cargo.lock の公開日監査と差し戻し。時間予算と再試行の状態は lock ごとに保持する。
 
 use super::batch::{RollbackCandidate, TogetherOutcome, resolve_together_tracked};
-use super::graph::LockGraph;
+use super::graph::{LockGraph, PackageKey};
 use super::scratch::CargoCommand;
 use super::series::same_series;
 use crate::domain::Language;
 use crate::manifest::{RegistryLockEntries, parse_registry_entries};
 use crate::registry::RegistryAdapter;
-use crate::registry::versions::VersionFetcher;
+use crate::registry::versions::{SharedVersions, VersionFetcher};
 use crate::update::{VersionInfo, compare_versions};
-use futures::{StreamExt, stream};
+use futures::future::{BoxFuture, MaybeDone, maybe_done, poll_fn};
+use futures::{FutureExt, StreamExt, stream};
 use indicatif::ProgressBar;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 pub(crate) fn read_audit_lock(path: &Path) -> Result<(String, RegistryLockEntries), String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read Cargo.lock for age audit: {error}"))?;
-    let document: toml::Value = toml::from_str(&content)
-        .map_err(|error| format!("cannot parse Cargo.lock for age audit: {error}"))?;
-    if let Some(packages) = document.get("package") {
-        let packages = packages
-            .as_array()
-            .ok_or("invalid Cargo.lock package list")?;
-        if packages.iter().any(|package| {
-            package.get("name").and_then(toml::Value::as_str).is_none()
-                || package
-                    .get("version")
-                    .and_then(toml::Value::as_str)
-                    .is_none()
-                || package
-                    .get("source")
-                    .is_some_and(|source| source.as_str().is_none())
-        }) {
-            return Err("invalid Cargo.lock package entry".into());
-        }
-    } else if document
-        .get("version")
-        .and_then(toml::Value::as_integer)
-        .is_none()
-    {
-        return Err("invalid Cargo.lock: missing version and package list".into());
-    }
-    let entries = parse_registry_entries(&content);
-    Ok((content, entries))
+    let (content, document) = crate::manifest::cargo_lock::CargoLockDocument::read(path)?;
+    Ok((content, document.registry_entries()))
 }
 
 /// `enforce_lock_age_rust` の最大反復回数。
@@ -83,6 +58,9 @@ const MIN_CARGO_UPDATE_SLICE: Duration = Duration::from_secs(10);
 /// 除去・元の manifest での検証) 続けて起動する。1 件ずつの試行がこの分を食い潰すと、
 /// 衝突した一族が 1 件も戻らないまま終わるので、待っている crate があるときは残しておく。
 const MIN_TOGETHER_SLICE: Duration = Duration::from_secs(20);
+
+/// 差し戻し中の先読みと最終検証、それぞれの同時取得数の上限。
+const LOCK_FETCH_CONCURRENCY: usize = 8;
 
 /// judge がこの実行で選んだ版 (crate 名 → 画面に出した更新先)。
 ///
@@ -655,6 +633,8 @@ impl AuditState {
 #[derive(Default)]
 struct AuditPass {
     has_targets: bool,
+    /// 単独の差し戻しで読み直した lock。連動して外れた版の先読みを打ち切る。
+    locked: RegistryLockEntries,
     together: Vec<RollbackCandidate>,
     any_downgraded: bool,
     budget_exhausted: bool,
@@ -662,6 +642,46 @@ struct AuditPass {
     alone_successes: usize,
     prioritize_singles: bool,
     paused_for_reserve: bool,
+}
+
+type FetchResult = Result<SharedVersions, crate::error::RegistryError>;
+
+struct VersionRequest<'a> {
+    key: &'a PackageKey,
+    fetch: MaybeDone<BoxFuture<'a, FetchResult>>,
+}
+
+impl VersionRequest<'_> {
+    async fn result(mut self) -> FetchResult {
+        (&mut self.fetch).await;
+        Pin::new(&mut self.fetch).take_output().unwrap()
+    }
+}
+
+/// 先頭の要求を優先し、待ち時間にだけ後続を進める。再取得や yank の照会も
+/// 同じ API の許可を待つため、先読みが許可を持ったまま停止しないようにする。
+/// パスを抜ければ未完了の要求も一緒に破棄される。
+async fn fetch_within_budget<T>(
+    state: &AuditState,
+    request: impl Future<Output = T>,
+    pending: &mut [VersionRequest<'_>],
+) -> Option<T> {
+    let remaining = state.remaining();
+    if remaining.is_zero() {
+        return None;
+    }
+    tokio::pin!(request);
+    let fetch = poll_fn(|cx| {
+        let result = request.as_mut().poll(cx);
+        if result.is_pending() {
+            for next in &mut *pending {
+                let _ = Pin::new(&mut next.fetch).poll(cx);
+            }
+        }
+        result
+    });
+    let result = tokio::time::timeout(remaining, fetch).await.ok()?;
+    (!state.remaining().is_zero()).then_some(result)
 }
 
 /// 監査入力と、通常更新フローと共有するバージョン取得元。
@@ -845,6 +865,7 @@ impl<'a> LockAgeAuditor<'a> {
         }
         let mut outcome = AuditPass {
             has_targets: true,
+            locked: entries,
             ..Default::default()
         };
         if let Some(b) = bar {
@@ -865,10 +886,10 @@ impl<'a> LockAgeAuditor<'a> {
             }
         }
 
+        let mut pending: Vec<VersionRequest<'_>> = Vec::new();
         'audit: for (index, (name, version)) in targets.iter().enumerate() {
             let versions = std::slice::from_ref(version);
-            let remaining = state.remaining();
-            if remaining.is_zero() {
+            if state.remaining().is_zero() {
                 // 予算切れ: 監査済みの調整は活かしつつ打ち切る。確かめられなかった件数は
                 // 最後に最終の lock から数える
                 outcome.budget_exhausted = true;
@@ -880,9 +901,30 @@ impl<'a> LockAgeAuditor<'a> {
                 b.set_position(index as u64);
                 b.set_message(format!("Auditing {}", name));
             }
-            // 公開日の取得も残り予算で打ち切る (HTTP クライアント側の上限は予算より長い)
-            let fetched = tokio::time::timeout(remaining, self.versions.fetch(adapter, name)).await;
-            let Ok(fetched) = fetched else {
+            let still_locked = |(name, version): &PackageKey| {
+                outcome
+                    .locked
+                    .get(name)
+                    .is_some_and(|v| v.contains(version))
+            };
+            pending.retain(|request| still_locked(request.key));
+            if !still_locked(&targets[index]) {
+                outcome.completed = index + 1;
+                continue;
+            }
+            // 同名の別版は先の版の refresh を反映した一覧を使う。複数の古い
+            // 一覧を抱えないよう、名前ごとに先頭の版だけを先読みする。
+            for key in targets[index..].iter().take(LOCK_FETCH_CONCURRENCY) {
+                if still_locked(key) && !pending.iter().any(|request| request.key.0 == key.0) {
+                    pending.push(VersionRequest {
+                        key,
+                        fetch: maybe_done(self.versions.fetch(adapter, &key.0).boxed()),
+                    });
+                }
+            }
+            let current = pending.iter().position(|r| r.key.0 == *name).unwrap();
+            let fetch = pending.remove(current).result();
+            let Some(fetched) = fetch_within_budget(state, fetch, &mut pending).await else {
                 outcome.budget_exhausted = true;
                 break;
             };
@@ -911,16 +953,16 @@ impl<'a> LockAgeAuditor<'a> {
                 })
             }) {
                 // check と install の間に公開された版を、古いキャッシュだけで未確認にしない。
-                let remaining = state.remaining();
-                match tokio::time::timeout(
-                    remaining,
+                match fetch_within_budget(
+                    state,
                     self.versions.refresh(adapter, name, versions),
+                    &mut pending,
                 )
                 .await
                 {
-                    Ok(Ok(fresh)) => all_versions = fresh,
-                    Ok(Err(_)) => {}
-                    Err(_) => {
+                    Some(Ok(fresh)) => all_versions = fresh,
+                    Some(Err(_)) => {}
+                    None => {
                         outcome.budget_exhausted = true;
                         break;
                     }
@@ -964,11 +1006,13 @@ impl<'a> LockAgeAuditor<'a> {
                     })
                 {
                     if !state.yanked_before.contains_key(name) {
-                        let remaining = state.remaining();
-                        let fetched =
-                            tokio::time::timeout(remaining, adapter.fetch_yanked_versions(name))
-                                .await;
-                        let Ok(fetched) = fetched else {
+                        let fetched = fetch_within_budget(
+                            state,
+                            adapter.fetch_yanked_versions(name),
+                            &mut pending,
+                        )
+                        .await;
+                        let Some(fetched) = fetched else {
                             outcome.budget_exhausted = true;
                             break 'audit;
                         };
@@ -1056,7 +1100,8 @@ impl<'a> LockAgeAuditor<'a> {
         let key = (name.clone(), current.clone());
         let (content, entries) = read_audit_lock(&lock_path)?;
         state.changes.observe(&content);
-        if let Some(moved) = locked_after_rollback(&entries, name, current) {
+        outcome.locked = entries;
+        if let Some(moved) = locked_after_rollback(&outcome.locked, name, current) {
             let status = match &moved {
                 None => LockAgeStatus::Removed,
                 Some(version) if compare_versions(version, current) == std::cmp::Ordering::Less => {
@@ -1137,7 +1182,8 @@ impl<'a> LockAgeAuditor<'a> {
                 state
                     .changes
                     .applied(&content, &after, std::slice::from_ref(&key));
-                match locked_after_rollback(&locked, name, current) {
+                outcome.locked = locked;
+                match locked_after_rollback(&outcome.locked, name, current) {
                     Some(moved) => {
                         outcome.any_downgraded = true;
                         outcome.alone_successes += 1;
@@ -1465,7 +1511,7 @@ impl<'a> LockAgeAuditor<'a> {
                     .ok();
                 (name.clone(), fetched.map(std::sync::Arc::new))
             }))
-            .buffer_unordered(8);
+            .buffer_unordered(LOCK_FETCH_CONCURRENCY);
             tokio::pin!(requests);
             while tokio::time::Instant::now() < deadline {
                 let Ok(Some((name, known))) =
@@ -1598,6 +1644,9 @@ impl<'a> LockAgeAuditor<'a> {
 
 #[cfg(test)]
 mod helper_tests;
+
+#[cfg(test)]
+mod prefetch_tests;
 
 #[cfg(test)]
 mod yanked_tests;

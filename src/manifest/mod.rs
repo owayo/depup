@@ -7,7 +7,7 @@
 //! - Tauri プロジェクトのサポート (src-tauri/Cargo.toml)
 
 mod bun_settings;
-mod cargo_lock;
+pub(crate) mod cargo_lock;
 mod cargo_toml;
 mod composer_json;
 mod detector;
