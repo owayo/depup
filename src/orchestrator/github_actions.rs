@@ -11,10 +11,10 @@ use crate::cli::CliArgs;
 use crate::domain::{
     ActionResult, ChangeLevel, ReferenceOutcome, UpdateSummary, WorkflowResult, cutoff_from,
 };
-use crate::file_snapshot::{FileGuard, write_checked};
+use crate::file_snapshot::{FileGuard, FileState, write_checked};
 use crate::orchestrator::{OrchestratorError, OrchestratorResult};
 use crate::registry::GitHubTagsAdapter;
-use crate::registry::docker_hub::{DockerHub, Image};
+use crate::registry::docker_hub::{DockerHub, Image, MAX_IMAGE_LOOKUPS};
 use crate::update::UpdateFilter;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -24,6 +24,11 @@ use sites::{Reference, Site};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use targets::{Limits, Target};
+use tokio::sync::Semaphore;
+
+// ファイルを先読みする数と、全ファイルで共有する通信の上限は別にする。
+const FILE_WINDOW: usize = 4;
+const MAX_ACTION_LOOKUPS: usize = 4;
 
 fn is_sha(reference: &str) -> bool {
     reference.len() == 40 && reference.bytes().all(|c| c.is_ascii_hexdigit())
@@ -145,7 +150,7 @@ struct Resolver<'a> {
     max_change: ChangeLevel,
     // 同じアクションが複数の行やファイルにあっても同じ一覧と判定を使う。
     repos: Mutex<HashMap<String, SharedTags>>,
-    pins: std::collections::BTreeSet<inspect::Pin>,
+    github_limit: Semaphore,
 }
 
 fn skip(reason: &str) -> ReferenceOutcome {
@@ -156,7 +161,7 @@ fn skip(reason: &str) -> ReferenceOutcome {
 
 impl Resolver<'_> {
     async fn check_image(
-        &mut self,
+        &self,
         site: &sites::ImageSite<'_>,
         filter: &UpdateFilter,
     ) -> Option<ActionResult> {
@@ -182,7 +187,7 @@ impl Resolver<'_> {
         })
     }
 
-    async fn resolve_image(&mut self, image: &Image<'_>, original: &str) -> ReferenceOutcome {
+    async fn resolve_image(&self, image: &Image<'_>, original: &str) -> ReferenceOutcome {
         let tag = match self.hub.lookup(image).await {
             Ok(tag) => tag,
             Err(error) => return ReferenceOutcome::Failed { error },
@@ -213,7 +218,16 @@ impl Resolver<'_> {
             .package_or_owner(crate::update::Source::GithubActions, repo, tag)
     }
 
-    async fn resolve(&self, site: &Site<'_>) -> Result<ReferenceOutcome, String> {
+    async fn resolve(
+        &self,
+        site: &Site<'_>,
+        warnings: &mut Vec<String>,
+    ) -> Result<ReferenceOutcome, String> {
+        // 一覧・公開日を共有する後続の参照は、先行の照会用の枠を消費しない。
+        let repo = site.repo.to_ascii_lowercase();
+        let shared = self.repos.lock().unwrap().entry(repo).or_default().clone();
+        let mut cached = shared.lock().await;
+        let _permit = self.github_limit.acquire().await.unwrap();
         let source = crate::update::Source::GithubActions;
         if self.cutoff.is_some() && self.exemptions.wants_owners(source, site.repo) {
             crate::registry::owners::github(
@@ -225,9 +239,6 @@ impl Resolver<'_> {
             )
             .await;
         }
-        let repo = site.repo.to_ascii_lowercase();
-        let shared = self.repos.lock().unwrap().entry(repo).or_default().clone();
-        let mut cached = shared.lock().await;
         if cached.is_none() {
             *cached = Some(
                 self.github
@@ -249,10 +260,10 @@ impl Resolver<'_> {
             if let Some(annotation) = annotation
                 && annotated.is_none()
             {
-                eprintln!(
+                warnings.push(format!(
                     "warning: {}@{} does not match the version comment {annotation}",
                     site.action, site.reference
-                );
+                ));
             }
             let hint = site.annotation.and_then(version);
             if let Some(first) = matching.next() {
@@ -285,10 +296,10 @@ impl Resolver<'_> {
                     None => false,
                 };
                 if !verified {
-                    eprintln!(
+                    warnings.push(format!(
                         "warning: cannot verify that {}@{} is reachable from a release tag",
                         site.action, site.reference
-                    );
+                    ));
                 }
                 // v2 のような移動するタグは、前回のコミットを指していないことがある。
                 let Some(hint) = hint else {
@@ -347,12 +358,21 @@ impl Resolver<'_> {
     }
 }
 
-async fn update_file(
+struct PreparedFile {
+    guard: FileGuard,
+    before: FileState,
+    output: Option<String>,
+    actions: Vec<ActionResult>,
+    pins: Vec<inspect::Pin>,
+    warnings: Vec<String>,
+}
+
+async fn prepare_file(
     target: &Target,
     filter: &UpdateFilter,
     dry_run: bool,
-    resolver: &mut Resolver<'_>,
-) -> Result<WorkflowResult> {
+    resolver: &Resolver<'_>,
+) -> Result<PreparedFile> {
     let path = target.path.as_path();
     let guard = FileGuard::capture(path)?;
     let before = guard.read()?;
@@ -360,26 +380,41 @@ async fn update_file(
     let mut actions = Vec::new();
     let mut edits = Vec::new();
     let scan = sites::scan(source, target.kind)?;
-    // 異なるリポジトリを並行して照会し、書き換えと結果の順序は入力にそろえる。
-    let shared = &*resolver;
-    let resolved = stream::iter(scan.sites.iter().map(|item| async move {
-        match item {
-            Reference::Uses(site) if filter.should_process_package(site.repo) => {
+    // 両方のキューを同時に進める。遅い GitHub の応答でイメージの照会を止めない。
+    let uses = stream::iter(scan.sites.iter().filter_map(|item| {
+        let Reference::Uses(site) = item else {
+            return None;
+        };
+        Some(async move {
+            let mut warnings = Vec::new();
+            let outcome = if !filter.should_process_package(site.repo) {
+                None
+            } else {
                 Some(match scan.skip {
                     Some(reason) => skip(reason),
-                    None => shared
-                        .resolve(site)
+                    None => resolver
+                        .resolve(site, &mut warnings)
                         .await
                         .unwrap_or_else(|error| ReferenceOutcome::Failed { error }),
                 })
-            }
-            _ => None,
-        }
+            };
+            (outcome, warnings)
+        })
     }))
-    .buffered(4)
-    .collect::<Vec<_>>()
-    .await;
-    for (item, outcome) in scan.sites.into_iter().zip(resolved) {
+    .buffered(MAX_ACTION_LOOKUPS)
+    .collect::<Vec<_>>();
+    let images = stream::iter(scan.sites.iter().filter_map(|item| match item {
+        Reference::Image(site) => Some(resolver.check_image(site, filter)),
+        _ => None,
+    }))
+    .buffered(MAX_IMAGE_LOOKUPS)
+    .collect::<Vec<_>>();
+    let (uses, images) = tokio::join!(uses, images);
+    let mut uses = uses.into_iter();
+    let mut images = images.into_iter();
+    let mut warnings = Vec::new();
+    let mut pins = Vec::new();
+    for item in scan.sites {
         let site = match item {
             Reference::Uses(site) => site,
             Reference::UnsupportedUses(line) => {
@@ -393,7 +428,7 @@ async fn update_file(
                 continue;
             }
             Reference::Image(site) => {
-                let Some(result) = resolver.check_image(&site, filter).await else {
+                let Some(result) = images.next().unwrap() else {
                     continue;
                 };
                 if let ReferenceOutcome::Updated { to, .. } = &result.outcome
@@ -405,13 +440,15 @@ async fn update_file(
                 continue;
             }
         };
+        let (outcome, notes) = uses.next().unwrap();
+        warnings.extend(notes);
         let Some(outcome) = outcome else { continue };
         let selected = match &outcome {
             ReferenceOutcome::Updated { to, .. } => to.as_str(),
             _ => site.reference,
         };
         if let Some(pin) = inspect::Pin::new(site.action, selected) {
-            resolver.pins.insert(pin);
+            pins.push(pin);
         }
         if let ReferenceOutcome::Updated { to, reference, .. } = &outcome {
             edits.push(site.edit(to, reference));
@@ -429,18 +466,38 @@ async fn update_file(
             outcome,
         });
     }
-    if !dry_run && !edits.is_empty() {
+    let output = (!dry_run && !edits.is_empty()).then(|| {
         let mut output = source.to_owned();
         for (range, replacement) in edits.into_iter().rev() {
             output.replace_range(range, &replacement);
         }
-        if let Err(error) = write_checked(
-            &guard,
-            &before,
-            output.as_bytes(),
-            before.permissions.as_ref(),
-        ) {
-            for action in &mut actions {
+        output
+    });
+    Ok(PreparedFile {
+        guard,
+        before,
+        output,
+        actions,
+        pins,
+        warnings,
+    })
+}
+
+impl PreparedFile {
+    fn apply(mut self, pins: &mut std::collections::BTreeSet<inspect::Pin>) -> Vec<ActionResult> {
+        pins.extend(self.pins);
+        for warning in self.warnings {
+            eprintln!("{warning}");
+        }
+        if let Some(output) = self.output
+            && let Err(error) = write_checked(
+                &self.guard,
+                &self.before,
+                output.as_bytes(),
+                self.before.permissions.as_ref(),
+            )
+        {
+            for action in &mut self.actions {
                 if matches!(action.outcome, ReferenceOutcome::Updated { .. }) {
                     action.age_exemption = None;
                     action.outcome = ReferenceOutcome::Failed {
@@ -449,11 +506,8 @@ async fn update_file(
                 }
             }
         }
+        self.actions
     }
-    Ok(WorkflowResult {
-        path: crate::user_path::for_display(path).into_owned(),
-        actions,
-    })
 }
 
 pub(super) async fn run(
@@ -463,7 +517,7 @@ pub(super) async fn run(
     github: &GitHubTagsAdapter,
     hub: DockerHub<'_>,
 ) -> OrchestratorResult {
-    let mut resolver = Resolver {
+    let resolver = Resolver {
         github,
         hub,
         exemptions: &filter.age_exempt,
@@ -475,8 +529,9 @@ pub(super) async fn run(
             _ => ChangeLevel::Minor,
         },
         repos: Mutex::default(),
-        pins: Default::default(),
+        github_limit: Semaphore::new(MAX_ACTION_LOOKUPS),
     };
+    let mut pins = Default::default();
     let mut results = Vec::new();
     let mut errors = Vec::new();
     // 列挙に失敗したら 1 つも書き換えない。一部だけを処理して成功にすると、固定漏れに気付けない。
@@ -486,13 +541,24 @@ pub(super) async fn run(
             args.path.display()
         ))),
         Ok(targets) => {
-            for target in targets {
+            // ファイルごとに解決した結果を列挙順に取り出し、元の内容を照合してから書く。
+            let mut ready = stream::iter(
+                targets
+                    .iter()
+                    .map(|target| prepare_file(target, filter, args.dry_run, &resolver)),
+            )
+            .buffered(FILE_WINDOW)
+            .zip(stream::iter(&targets));
+            while let Some((result, target)) = ready.next().await {
                 // 更新が無いファイルは結果に出ないので、何を調べたかを確かめられるようにする。
                 if args.verbose {
                     eprintln!("Checking: {}", crate::user_path::display(&target.path));
                 }
-                match update_file(&target, filter, args.dry_run, &mut resolver).await {
-                    Ok(result) => results.push(result),
+                match result {
+                    Ok(file) => results.push(WorkflowResult {
+                        path: crate::user_path::for_display(&target.path).into_owned(),
+                        actions: file.apply(&mut pins),
+                    }),
                     Err(e) => errors.push(OrchestratorError::ManifestParseError {
                         path: crate::user_path::display(&target.path).to_string(),
                         message: e.to_string(),
@@ -502,7 +568,7 @@ pub(super) async fn run(
         }
     }
     let mut summary = UpdateSummary::new(args.dry_run);
-    inspect::inspect(github, resolver.pins).await;
+    inspect::inspect(github, pins).await;
     summary.github_actions = Some(results);
     OrchestratorResult {
         summary,

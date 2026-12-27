@@ -77,6 +77,8 @@ depup --github-actions
 | ルート直下の `action.yml`、`action.yaml` | composite action（`runs.using: composite`）の `runs.steps[].uses` |
 | `.github/actions/` 以下の `action.yml`、`action.yaml` | 同上 |
 
+対象の列挙が完了すると、最大4ファイルの参照を並行して調べます。全ファイルを合わせて GitHub と Docker Hub でそれぞれ最大4件を同時に照会し、同じリポジトリのタグ一覧や同じイメージタグの応答を再利用します。結果はファイルと参照の順に表示し、書き込む直前に元のファイルが変わっていないことを確認します。
+
 たとえば `actions/checkout@v4` で待機期間を満たす最新版が `v4.4.0` なら、次のように書き換えます。
 
 ```yaml
