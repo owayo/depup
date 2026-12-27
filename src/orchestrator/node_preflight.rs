@@ -170,10 +170,10 @@ pub(super) trait ExistingLockAuditor: Sync {
     ) -> NodeLockAuditResult;
 }
 
-pub(super) struct PnpmLockAuditor;
+pub(super) struct PnpmLockAuditor<'a>(pub(super) &'a crate::registry::NpmAdapter);
 
 #[async_trait]
-impl ExistingLockAuditor for PnpmLockAuditor {
+impl ExistingLockAuditor for PnpmLockAuditor<'_> {
     async fn supports_bun_age(&self, directory: &Path) -> bool {
         // プロジェクトが宣言する版と PATH にある版は異なり得る。実際の CLI を確かめる。
         let mut command = std::process::Command::new(resolve_program("bun", directory));
@@ -205,12 +205,13 @@ impl ExistingLockAuditor for PnpmLockAuditor {
         policy: &AgePolicy,
         bar: Option<&ProgressBar>,
     ) -> NodeLockAuditResult {
-        crate::node_lock::audit_node_lock(
+        crate::node_lock::audit_node_lock_with_npm(
             directory,
             "pnpm",
             &resolve_program("pnpm", directory),
             policy,
             bar,
+            Some(self.0),
         )
         .await
     }

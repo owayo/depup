@@ -12,14 +12,29 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// npm レジストリのベース URL
 const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org";
 
+type PublicationDates = HashMap<String, DateTime<Utc>>;
+type PublicationCache = Arc<Mutex<HashMap<String, Publications>>>;
+
+/// 公式の応答に載っていた版の公開日と所有者だけを残す。例外の適用は監査ごと。
+#[derive(Default)]
+struct Publications {
+    dates: PublicationDates,
+    owners: Option<Vec<String>>,
+}
+
 /// npm レジストリアダプタ
+#[derive(Clone)]
 pub struct NpmAdapter {
     client: HttpClient,
     owners: Option<crate::update::owners::OwnerCache>,
+    publications: Option<PublicationCache>,
+    #[cfg(test)]
+    registry_url: String,
 }
 
 /// npm パッケージメタデータレスポンス
@@ -50,6 +65,9 @@ struct NpmPublicationResponse {
     maintainers: Value,
     #[serde(default)]
     time: HashMap<String, Value>,
+    /// time にだけ残った公開履歴を版の存在の証拠として再利用しない。
+    #[serde(default)]
+    versions: HashMap<String, serde::de::IgnoredAny>,
 }
 
 impl NpmPublicationResponse {
@@ -88,7 +106,7 @@ impl NpmVersionMetadata {
 
 impl NpmPackageResponse {
     /// 更新候補を公開日時の有無を保ったバージョン一覧へ変換する。
-    fn into_versions(self) -> Vec<VersionInfo> {
+    fn into_versions(self, mut publications: Option<&mut Publications>) -> Vec<VersionInfo> {
         // dist-tags から公式の "latest" バージョンを取得
         // npm が安定版とみなすバージョン
         let latest_version = self.dist_tags.get("latest").map(|s| s.as_str());
@@ -96,6 +114,15 @@ impl NpmPackageResponse {
         let mut versions = Vec::new();
 
         for (version, metadata) in self.versions {
+            // lock は deprecated や latest 超も含む。日時を欠く版も --no-age の候補には残す。
+            let released_at = self
+                .time
+                .get(&version)
+                .and_then(Value::as_str)
+                .and_then(|time| time.parse().ok());
+            if let (Some(cache), Some(date)) = (&mut publications, released_at) {
+                cache.dates.insert(version.clone(), date);
+            }
             if metadata.is_deprecated() {
                 continue;
             }
@@ -107,11 +134,6 @@ impl NpmPackageResponse {
                 continue;
             }
 
-            let released_at = self
-                .time
-                .get(&version)
-                .and_then(Value::as_str)
-                .and_then(|time| time.parse().ok());
             versions.push(VersionInfo::with_released_at(version, released_at));
         }
 
@@ -128,7 +150,22 @@ impl NpmAdapter {
         Self {
             client,
             owners: None,
+            publications: None,
+            #[cfg(test)]
+            registry_url: NPM_REGISTRY_URL.into(),
         }
+    }
+
+    pub(crate) fn sharing_publications(mut self) -> Self {
+        self.publications = Some(Default::default());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_registry(url: String) -> Self {
+        let mut adapter = Self::new(HttpClient::new().unwrap()).sharing_publications();
+        adapter.registry_url = url;
+        adapter
     }
 
     pub(crate) fn with_owners(mut self, rules: &crate::update::AgeExemptions) -> Self {
@@ -160,14 +197,60 @@ impl NpmAdapter {
         Ok((data, original))
     }
 
-    fn record_owners(&self, package: &str, name: &Value, maintainers: &Value) {
+    fn record_owners(&self, package: &str, owners: &Option<Vec<String>>) {
         if let Some(cache) = &self.owners {
-            cache.record(
-                crate::update::Source::Npm,
-                package,
-                super::owners::npm(package, name, maintainers),
-            );
+            cache.record(crate::update::Source::Npm, package, owners.clone());
         }
+    }
+
+    /// リダイレクト先の応答は所有者の確認にも次の監査にも使わない。
+    fn publications_for_response(
+        &self,
+        package: &str,
+        original: bool,
+        name: &Value,
+        maintainers: &Value,
+    ) -> Option<Publications> {
+        if !original || (self.owners.is_none() && self.publications.is_none()) {
+            return None;
+        }
+        let owners = super::owners::npm(package, name, maintainers);
+        self.record_owners(package, &owners);
+        self.publications.as_ref()?;
+        (name == package).then_some(Publications {
+            owners,
+            ..Default::default()
+        })
+    }
+
+    fn store_publications(&self, package: &str, publications: Option<Publications>) {
+        if let (Some(cache), Some(entry)) = (&self.publications, publications) {
+            cache.lock().unwrap().insert(package.into(), entry);
+        }
+    }
+
+    /// 同名の全解決版をひとまとめに調べ、版か公開日時が欠ければ一度だけ取り直す。
+    pub(crate) async fn lock_publication_dates(
+        &self,
+        package: &str,
+        versions: &[String],
+    ) -> Result<PublicationDates, RegistryError> {
+        if let Some(cache) = &self.publications {
+            let mut cache = cache.lock().unwrap();
+            if let Some(entry) = cache.get(package) {
+                if let Some(dates) = versions
+                    .iter()
+                    .map(|v| Some((v.clone(), *entry.dates.get(v)?)))
+                    .collect::<Option<PublicationDates>>()
+                {
+                    self.record_owners(package, &entry.owners);
+                    return Ok(dates);
+                }
+                // 取り直しが失敗した場合も、古い所有者や日時と混ぜない。
+                cache.remove(package);
+            }
+        }
+        self.fetch_publication_dates(package).await
     }
 
     /// 更新候補の除外規則を通さず、インストール済みの版を照合する公開日を取得する。
@@ -175,16 +258,32 @@ impl NpmAdapter {
         &self,
         package: &str,
     ) -> Result<HashMap<String, DateTime<Utc>>, RegistryError> {
-        let (response, original) = self.metadata::<NpmPublicationResponse>(package).await?;
-        if original {
-            self.record_owners(package, &response.name, &response.maintainers);
+        let (mut response, original) = self.metadata::<NpmPublicationResponse>(package).await?;
+        let mut publications = self.publications_for_response(
+            package,
+            original,
+            &response.name,
+            &response.maintainers,
+        );
+        let versions = std::mem::take(&mut response.versions);
+        let dates = response.into_publication_dates();
+        if let Some(entry) = &mut publications {
+            entry.dates = versions
+                .into_keys()
+                .filter_map(|v| dates.get(&v).map(|&date| (v, date)))
+                .collect();
         }
-        Ok(response.into_publication_dates())
+        self.store_publications(package, publications);
+        Ok(dates)
     }
 
     /// パッケージ用の URL を構築
     fn build_url(&self, package: &str) -> String {
-        format!("{}/{}", NPM_REGISTRY_URL, package)
+        #[cfg(test)]
+        let registry = &self.registry_url;
+        #[cfg(not(test))]
+        let registry = NPM_REGISTRY_URL;
+        format!("{registry}/{package}")
     }
 
     /// パッケージ名が npm の命名規則に収まっていることを検証する。
@@ -261,10 +360,15 @@ impl RegistryAdapter for NpmAdapter {
 
     async fn fetch_versions(&self, package: &str) -> Result<Vec<VersionInfo>, RegistryError> {
         let (response, original) = self.metadata::<NpmPackageResponse>(package).await?;
-        if original {
-            self.record_owners(package, &response.name, &response.maintainers);
-        }
-        Ok(response.into_versions())
+        let mut publications = self.publications_for_response(
+            package,
+            original,
+            &response.name,
+            &response.maintainers,
+        );
+        let versions = response.into_versions(publications.as_mut());
+        self.store_publications(package, publications);
+        Ok(versions)
     }
 }
 
@@ -514,7 +618,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let versions = response.into_versions();
+        let versions = response.into_versions(None);
         let deps = PackageJsonParser
             .parse(r#"{"dependencies":{"@testing-library/jest-dom":"^6.4.6"}}"#)
             .unwrap();
@@ -542,7 +646,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let versions = response.into_versions();
+        let versions = response.into_versions(None);
         assert!(versions.is_empty());
         let deps = PackageJsonParser
             .parse(r#"{"dependencies":{"pkg":"^1.0.0"}}"#)
@@ -578,7 +682,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let versions = response.into_versions();
+        let versions = response.into_versions(None);
         assert_eq!(
             versions
                 .iter()
@@ -618,7 +722,7 @@ mod tests {
             metadata["dist-tags"] = json!({"latest": "1.1.0"});
             metadata["versions"] = json!({"1.0.0": {}, "1.1.0": {}});
             let response: NpmPackageResponse = serde_json::from_value(metadata).unwrap();
-            let versions = response.into_versions();
+            let versions = response.into_versions(None);
             assert!(matches!(
                 no_age.judge(&deps[0], &versions),
                 UpdateResult::Update { new_version, released_at: None, .. }
@@ -652,7 +756,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             response
-                .into_versions()
+                .into_versions(None)
                 .iter()
                 .map(|v| v.version.as_str())
                 .collect::<Vec<_>>(),
@@ -692,7 +796,7 @@ mod tests {
         let response: NpmPackageResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(
             response
-                .into_versions()
+                .into_versions(None)
                 .iter()
                 .map(|v| v.version.as_str())
                 .collect::<Vec<_>>(),

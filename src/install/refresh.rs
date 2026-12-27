@@ -236,12 +236,13 @@ impl Verification for SystemVerification<'_> {
         pnpm: &Path,
         progress: &Progress,
     ) -> NodeLockAuditResult {
-        crate::node_lock::audit_node_lock(
+        crate::node_lock::audit_node_lock_with_npm(
             &job.directory,
             "pnpm",
             pnpm,
             job.policy.as_ref().expect("prepared policy"),
             progress.bar().as_ref(),
+            Some(&self.0.npm),
         )
         .await
     }

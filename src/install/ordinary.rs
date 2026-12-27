@@ -154,7 +154,15 @@ impl Checks for SystemChecks<'_> {
         policy: &AgePolicy,
         bar: Option<&ProgressBar>,
     ) -> NodeLockAuditResult {
-        crate::node_lock::audit_node_lock(directory, manager, program, policy, bar).await
+        crate::node_lock::audit_node_lock_with_npm(
+            directory,
+            manager,
+            program,
+            policy,
+            bar,
+            Some(&self.0.npm),
+        )
+        .await
     }
     async fn pnpm_targets(
         &self,

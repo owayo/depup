@@ -10,7 +10,7 @@ struct FakeDates {
 
 #[async_trait]
 impl PublicationProvider for FakeDates {
-    async fn fetch_dates(&self, package: &str) -> Result<PublicationDates, String> {
+    async fn fetch_dates(&self, package: &str, _: &[String]) -> Result<PublicationDates, String> {
         self.requests.lock().unwrap().push(package.into());
         self.dates
             .get(package)
@@ -53,6 +53,174 @@ async fn check(snapshot: LockSnapshot, provider: &impl PublicationProvider) -> N
         None,
     )
     .await
+}
+
+/// #385: 実際の候補取得 → pnpm の既存 lock → 最終 lock と同じ順に照合する。
+/// 応答を使い切るとサーバーが終了するので、余分な GET もテストを失敗させる。
+#[tokio::test]
+async fn npm_lock_publication_requests() {
+    use crate::registry::RegistryAdapter;
+    use crate::test_support::http::serve_responses;
+
+    const OLD: &str = r#"{"name":"pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{}},"time":{"1.0.0":"2026-09-01T00:00:00Z"}}"#;
+    const HISTORY: &str = r#"{"name":"pkg","dist-tags":{},"versions":{"1.0.0":{}},"time":{"1.0.0":"2026-09-01T00:00:00Z","1.1.0":"2026-09-02T00:00:00Z"}}"#;
+    const BOTH: &str = r#"{"name":"pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{},"1.1.0":{"deprecated":"old"}},"time":{"1.0.0":"2026-09-01T00:00:00Z","1.1.0":"2026-10-01T00:00:00Z"}}"#;
+    const UNDATED: &str = r#"{"name":"pkg","dist-tags":{},"versions":{"1.0.0":{},"1.1.0":{}},"time":{"1.0.0":"2026-09-01T00:00:00Z","1.1.0":"invalid"}}"#;
+    let snapshot = |version| {
+        parse_pnpm_snapshot(&json!([{"dependencies": {"pkg": package("pkg", version)}}])).unwrap()
+    };
+    for (case, direct, after, bodies) in [
+        ("unchanged", true, "1.0.0", vec![BOTH]),
+        ("changed", true, "1.1.0", vec![BOTH]),
+        ("transitive", false, "1.1.0", vec![BOTH]),
+        ("missing-version", true, "1.1.0", vec![OLD, BOTH]),
+        ("time-only", true, "1.1.0", vec![HISTORY, BOTH]),
+        ("missing-date", true, "1.1.0", vec![UNDATED, BOTH]),
+        ("still-undated", true, "1.1.0", vec![UNDATED, UNDATED]),
+    ] {
+        let (url, server) = serve_responses(
+            bodies
+                .iter()
+                .map(|&body| ("GET /pkg ", "200 OK\r\n", body))
+                .collect(),
+        );
+        let adapter = NpmAdapter::for_test_registry(url);
+        let started = std::time::Instant::now();
+        if direct {
+            let versions = adapter.clone().fetch_versions("pkg").await.unwrap();
+            if bodies[0] == UNDATED {
+                assert_eq!(versions.len(), 2);
+                assert_eq!(versions[1].released_at, None);
+            } else {
+                assert_eq!(versions.len(), 1);
+            }
+        }
+        let before = check(snapshot("1.0.0"), &adapter.clone()).await;
+        assert!(!before.has_failures(), "{case}: {before:?}");
+        let result = check(snapshot(after), &adapter).await;
+        let elapsed = started.elapsed();
+        if case == "still-undated" {
+            assert_eq!(result.checked, 0);
+            assert_eq!(result.unverified[0].reason, "release date unavailable");
+        } else {
+            assert_eq!(result.checked, 1, "{case}: {result:?}");
+            assert_eq!(result.violations.len(), usize::from(after == "1.1.0"));
+        }
+        server.join().unwrap();
+        let bytes = bodies.iter().map(|body| body.len()).sum::<usize>();
+        eprintln!(
+            "{case}: {} GET, {bytes} body bytes, {elapsed:?}",
+            bodies.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn npm_lock_publication_owners_are_checked_for_each_audit() {
+    use crate::registry::RegistryAdapter;
+    use crate::test_support::http::serve_responses;
+
+    const FIRST: &str = r#"{"name":"pkg","maintainers":[{"name":"alice"}],"dist-tags":{},"versions":{"1.0.0":{}},"time":{"1.0.0":"2026-10-01T00:00:00Z"}}"#;
+    const REDIRECTED: &str = r#"{"name":"pkg","maintainers":[{"name":"alice"}],"versions":{"1.1.0":{}},"time":{"1.1.0":"2026-10-01T00:00:00Z"}}"#;
+    const SECOND: &str = r#"{"name":"pkg","maintainers":[{"name":"bob"}],"versions":{"1.1.0":{}},"time":{"1.1.0":"2026-10-01T00:00:00Z"}}"#;
+    let (url, server) = serve_responses(vec![
+        ("GET /pkg ", "200 OK\r\n", FIRST),
+        ("GET /pkg ", "302 Found\r\nLocation: /other\r\n", ""),
+        ("GET /other ", "200 OK\r\n", REDIRECTED),
+        ("GET /pkg ", "200 OK\r\n", SECOND),
+    ]);
+    let adapter = NpmAdapter::for_test_registry(url);
+    let config: crate::global_config::GlobalConfig =
+        toml::from_str("[age_exempt.npm]\nowners=['alice']").unwrap();
+    adapter
+        .clone()
+        .with_owners(&config.age_exempt)
+        .fetch_versions("pkg")
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    for (version, allowed, exempt) in [
+        ("1.0.0", "alice", true),
+        ("1.0.0", "bob", false),
+        // 新しい版を取得し直す。リダイレクト先の alice を信用・保存しない。
+        ("1.1.0", "alice", false),
+        ("1.1.0", "alice", false),
+        ("1.1.0", "bob", true),
+    ] {
+        let mut policy = policy();
+        policy.exemptions = config.age_exempt.clone();
+        policy.exemptions.owners.insert(
+            crate::update::Source::Npm,
+            BTreeSet::from([allowed.to_owned()]),
+        );
+        let lock = json!({"lockfileVersion": 3, "packages": {
+            "": {}, "node_modules/pkg": package("pkg", version)
+        }});
+        std::fs::write(root.join("package-lock.json"), lock.to_string()).unwrap();
+        let result = audit_node_lock_with_npm(
+            root,
+            "npm",
+            Path::new("pnpm"),
+            &policy,
+            None,
+            Some(&adapter),
+        )
+        .await;
+        assert_eq!(result.checked, 1, "{result:?}");
+        assert_eq!(result.exemptions.len(), usize::from(exempt), "{result:?}");
+        assert_eq!(result.violations.len(), usize::from(!exempt), "{result:?}");
+    }
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn npm_lock_publication_refresh_rechecks_lock_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let lock = root.join("package-lock.json");
+    let contents = json!({"lockfileVersion": 3, "packages": {
+        "": {}, "node_modules/pkg": package("pkg", "1.0.0")
+    }});
+    std::fs::write(&lock, contents.to_string()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adapter =
+        NpmAdapter::for_test_registry(format!("http://{}", listener.local_addr().unwrap()));
+    let policy = policy();
+    let audit = audit_node_lock_with_npm(
+        root,
+        "npm",
+        Path::new("pnpm"),
+        &policy,
+        None,
+        Some(&adapter),
+    );
+    // 要求の到着を待ってから lock を変更し、応答待ちの間に起きた変更を再現する。
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let size = stream.read(&mut request).await.unwrap();
+        assert!(request[..size].starts_with(b"GET /pkg "));
+        std::fs::write(&lock, "{}").unwrap();
+        let body =
+            r#"{"name":"pkg","versions":{"1.0.0":{}},"time":{"1.0.0":"2026-09-01T00:00:00Z"}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(audit, async {
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap();
+    });
+    assert_eq!(result.checked, 1, "{result:?}");
+    assert!(result.errors[0].contains("changed while --age was being checked"));
 }
 
 #[test]
@@ -690,7 +858,7 @@ async fn metadata_wait_is_bounded_by_the_remaining_audit_budget() {
     struct SlowDates;
     #[async_trait]
     impl PublicationProvider for SlowDates {
-        async fn fetch_dates(&self, _: &str) -> Result<PublicationDates, String> {
+        async fn fetch_dates(&self, _: &str, _: &[String]) -> Result<PublicationDates, String> {
             tokio::time::sleep(Duration::from_secs(1)).await;
             unreachable!("the audit budget must cancel this request");
         }

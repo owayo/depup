@@ -204,6 +204,8 @@ pub struct Orchestrator {
     evaluated_at: chrono::DateTime<chrono::Utc>,
     /// レジストリリクエスト用HTTPクライアント
     client: HttpClient,
+    /// 直接依存の候補取得・既存 lock・install 後の lock で同じ npm の応答を使う。
+    pub(crate) npm: NpmAdapter,
     node_baselines: crate::node_lock::BaselineCache,
     pypi_releases: tokio::sync::Mutex<BTreeMap<(String, bool), Arc<crate::registry::PypiReleases>>>,
     /// crates.io の 1 リクエスト/秒 間隔を実行全体で共有する状態。
@@ -432,6 +434,10 @@ impl Orchestrator {
     pub fn new(args: CliArgs) -> Result<Self, OrchestratorError> {
         let client =
             HttpClient::new().map_err(|e| OrchestratorError::HttpClientError(e.to_string()))?;
+        let mut npm = NpmAdapter::new(client.clone());
+        if args.install && !args.dry_run && !args.no_age {
+            npm = npm.sharing_publications();
+        }
 
         let osv_checker = if args.osv || args.audit_lock {
             Some(OsvChecker::new().map_err(OrchestratorError::HttpClientError)?)
@@ -443,6 +449,7 @@ impl Orchestrator {
             args,
             evaluated_at: chrono::Utc::now(),
             client,
+            npm,
             node_baselines: Default::default(),
             pypi_releases: Default::default(),
             crates_io_rate_limit: Arc::new(CratesIoRateLimit::new()),
@@ -870,7 +877,7 @@ impl Orchestrator {
             manifests,
             progress,
             workspaces,
-            &node_preflight::PnpmLockAuditor,
+            &node_preflight::PnpmLockAuditor(&self.npm),
             &crate::cargo_scope::SystemCargoScopeResolver,
         )
         .await
@@ -1892,7 +1899,7 @@ impl Orchestrator {
     fn get_adapter(&self, language: Language) -> Box<dyn RegistryAdapter + Send + Sync> {
         match language {
             Language::Node => {
-                let mut adapter = NpmAdapter::new(self.client.clone());
+                let mut adapter = self.npm.clone();
                 if let Some(config) = &self.global_config {
                     adapter = adapter.with_owners(&config.age_exempt);
                 }
