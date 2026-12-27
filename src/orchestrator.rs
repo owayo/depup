@@ -28,9 +28,9 @@ mod node_preflight;
 mod osv_policy;
 pub(crate) mod osv_report;
 use crate::manifest::{
-    GradleFile, ManifestInfo, ManifestParser, ManifestWriter, MiseSettings, PyprojectTomlParser,
+    GradleFile, ManifestInfo, ManifestParser, ManifestWriter, PyprojectTomlParser,
     RegistryLockEntries, WriteResult, find_cargo_lock_upward, has_gradle_wrapper_checksum,
-    has_mise_config, parser_for, read_git_entries,
+    parser_for, read_git_entries,
 };
 use crate::node_scope::NodeWorkspaces;
 use crate::osv::{OsvCheck, OsvChecker};
@@ -776,27 +776,21 @@ impl Orchestrator {
     /// プログレス表示オプション付きで更新ワークフローを実行する
     pub async fn run_with_progress(&self, show_progress: bool) -> OrchestratorResult {
         if self.args.submodules || self.args.github_actions {
-            let scope = age::project_scope_root(&self.args.path);
-            let dir = self
-                .args
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| self.args.path.clone());
-            for parent in dir.ancestors().take_while(|p| p.starts_with(&scope)) {
-                if let Err(message) = age::validate_scope(parent) {
-                    return OrchestratorResult {
-                        summary: UpdateSummary::new(self.args.dry_run),
-                        errors: vec![OrchestratorError::ManifestParseError {
-                            path: parent.display().to_string(),
-                            message,
-                        }],
-                        write_results: Vec::new(),
-                    };
-                }
+            let mut ages = self.age_resolver();
+            let resolved = ages.resolve(&self.args.path);
+            if let Some((parent, message)) = resolved.invalid {
+                return OrchestratorResult {
+                    summary: UpdateSummary::new(self.args.dry_run),
+                    errors: vec![OrchestratorError::ManifestParseError {
+                        path: parent.display().to_string(),
+                        message,
+                    }],
+                    write_results: Vec::new(),
+                };
             }
-            let (filter, notices) = self.build_filter_for(&self.args.path);
+            let filter = self.filter_for_policy(&resolved.policy);
             if !self.args.quiet {
-                for notice in notices {
+                for notice in ages.notices(&resolved) {
                     eprintln!("{notice}");
                 }
             }
@@ -1140,8 +1134,7 @@ impl Orchestrator {
         progress.start(total_deps as u64, "Checking dependencies");
         let progress_bar = progress.bar();
 
-        // 出した通知。同じ通知をマニフェストごとに繰り返さない (#108)
-        let mut shown_notices = HashSet::new();
+        let mut ages = self.age_resolver();
         // 別のマニフェストの範囲指定が先に同じ crate の版一覧を取る場合もある。
         // すべての完全一致の宣言を先に集め、同じアダプタで候補を取る (#396)。
         let exact = parsed
@@ -1164,7 +1157,7 @@ impl Orchestrator {
                     manifest,
                     progress,
                     &mut node,
-                    &mut shown_notices,
+                    &mut ages,
                     &crates_io,
                 )
                 .await,
@@ -1320,7 +1313,7 @@ impl Orchestrator {
         manifest: ParsedManifest<'a>,
         progress: &mut Progress,
         node: &mut NodeChecks<'_, impl node_preflight::ExistingLockAuditor>,
-        shown_notices: &mut HashSet<String>,
+        ages: &mut age::Resolver<'_>,
         crates_io: &Arc<CratesIoAdapter>,
     ) -> Result<PreparedManifest<'a>, OrchestratorError> {
         let ParsedManifest {
@@ -1334,7 +1327,7 @@ impl Orchestrator {
             .await;
         let dir = info.path.parent().unwrap_or(&self.args.path);
         let (mut filter, policy, notices, age_source) = self
-            .manifest_filter_with_source(dir, info.language)
+            .manifest_filter_with_source(ages, dir, info.language)
             .map_err(|message| OrchestratorError::ManifestParseError {
                 path: info.path.display().to_string(),
                 message,
@@ -1355,7 +1348,7 @@ impl Orchestrator {
         }
         // 設定を確かめてから通知する。止めたマニフェストについて、採らなかった設定を
         // 使うような通知を出さない (#167)
-        for notice in unseen_notices(shown_notices, notices) {
+        for notice in ages.unseen_notices(notices) {
             // 進捗バーの表示中は、バーと混ざらないように出す
             progress.suspend(|| eprintln!("{notice}"));
         }
@@ -1566,17 +1559,21 @@ impl Orchestrator {
         self.build_filter_for(&self.args.path).0
     }
 
-    /// `dir` のマニフェストに使う `UpdateFilter` と、利用者に知らせる通知 (age の設定の優先
-    /// 順位と、mise の excludes を depup が解釈しないこと)。check の段階はマニフェストごとに
-    /// 呼ぶので、通知はここで出さずに返し、呼び出し側が同じ通知を 1 回だけ、進捗バーを避けて
-    /// 出す。以前はここで出していたので、マニフェストの数だけ繰り返し、進捗バーと混ざって
-    /// いた (#108)。
-    fn build_filter_for(&self, dir: &Path) -> (UpdateFilter, Vec<String>) {
-        let (filter, notices, _) = self.filter_with_source(dir);
-        (filter, notices)
+    fn age_resolver(&self) -> age::Resolver<'_> {
+        age::Resolver::new(&self.args, self.global_config.as_ref(), self.evaluated_at)
     }
 
-    fn filter_with_source(&self, dir: &Path) -> (UpdateFilter, Vec<String>, String) {
+    #[cfg(test)]
+    fn build_filter_for(&self, dir: &Path) -> (UpdateFilter, Vec<String>) {
+        let mut ages = self.age_resolver();
+        let resolved = ages.resolve(dir);
+        (
+            self.filter_for_policy(&resolved.policy),
+            ages.notices(&resolved),
+        )
+    }
+
+    fn filter_for_policy(&self, policy: &AgePolicy) -> UpdateFilter {
         let mut filter = UpdateFilter::new();
 
         // 言語フィルタ
@@ -1598,79 +1595,71 @@ impl Orchestrator {
             filter = filter.with_include_pinned(true);
         }
 
-        let resolved = age::resolve(
-            &self.args,
-            self.global_config.as_ref(),
-            dir,
-            self.evaluated_at,
-        );
-        let mut notices = resolved.notices();
-        filter.min_age = resolved.policy.min_age;
-        filter.age_exempt = resolved.policy.exemptions;
-        // mise の除外設定は depup 側で解釈しないため、食い違いを通知する
-        notices.extend(self.mise_age_excludes_warning());
+        filter.min_age = policy.min_age;
+        filter.age_exempt = policy.exemptions.clone();
 
         // 変更レベル上限
         if let Some(level) = self.resolved_max_change() {
             filter = filter.with_max_change(level);
         }
 
-        (filter, notices, resolved.source)
+        filter
     }
 
-    /// `dir` の `language` のマニフェストを判定するフィルタ (age の設定を反映したもの)、
-    /// その age の設定、利用者に知らせる通知。age の設定を解釈できなければ、その理由。
-    /// check の段と、Cargo の要求に合わせて更新先を選び直すときで、同じ条件で判定する
+    /// check と、Cargo の要求に合わせて更新先を選び直すときとで同じ条件で判定する。
     fn manifest_filter(
         &self,
         dir: &Path,
         language: Language,
     ) -> Result<(UpdateFilter, AgePolicy, Vec<String>), String> {
-        self.manifest_filter_with_source(dir, language)
+        self.manifest_filter_with_source(&mut self.age_resolver(), dir, language)
             .map(|(filter, policy, notices, _)| (filter, policy, notices))
     }
 
     fn manifest_filter_with_source(
         &self,
+        ages: &mut age::Resolver<'_>,
         dir: &Path,
         language: Language,
     ) -> Result<(UpdateFilter, AgePolicy, Vec<String>, String), String> {
-        let (mut filter, notices, mut source) = self.filter_with_source(dir);
-        let policy = self.resolved_age_policy_for_language(dir, language)?;
-        if policy.min_age > filter.min_age {
-            source = format!("{} package manager", language.display_name());
-        }
-        filter.min_age = policy.min_age;
-        filter.age_exempt = policy.exemptions.clone();
-        Ok((filter, policy, notices, source))
+        let mut resolved = ages.resolve(dir);
+        // 通知はプロジェクト設定と利用者設定の優先順位、JSON は言語別の最終的な出典を示す。
+        let notices = ages.notices(&resolved);
+        self.apply_native_age(&mut resolved, &ages.root, dir, language)?;
+        let filter = self.filter_for_policy(&resolved.policy);
+        Ok((filter, resolved.policy, notices, resolved.source))
     }
 
     /// ディレクトリの明示設定と実行ルート内の祖先設定から age を解決する。
     pub fn resolved_age_policy_for(&self, dir: &Path) -> AgePolicy {
-        age::resolve(
-            &self.args,
-            self.global_config.as_ref(),
-            dir,
-            self.evaluated_at,
-        )
-        .policy
+        self.age_resolver().resolve(dir).policy
     }
 
-    /// PM 自身の明示設定を含め、より厳しい値を維持する。
+    /// install などから呼ぶときは、書き込み後の状態を改めて検証する。
     pub fn resolved_age_policy_for_language(
         &self,
         dir: &Path,
         language: Language,
     ) -> Result<AgePolicy, String> {
-        let mut policy = self.resolved_age_policy_for(dir);
-        let root = age::project_scope_root(&self.args.path);
-        let scope_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        for scope in scope_dir
-            .ancestors()
-            .take_while(|scope| scope.starts_with(&root))
-        {
-            age::validate_scope(scope)?;
+        let mut ages = self.age_resolver();
+        let mut resolved = ages.resolve(dir);
+        self.apply_native_age(&mut resolved, &ages.root, dir, language)?;
+        Ok(resolved.policy)
+    }
+
+    /// PM の設定・環境・配布元による例外の制限はマニフェストごとに判定する。
+    fn apply_native_age(
+        &self,
+        resolved: &mut age::ResolvedAge,
+        root: &Path,
+        dir: &Path,
+        language: Language,
+    ) -> Result<(), String> {
+        if let Some((_, message)) = resolved.invalid.take() {
+            return Err(message);
         }
+        let policy = &mut resolved.policy;
+        let base_age = policy.min_age;
         // mise の利用者設定は --no-age で上書きする。プロジェクトの明示制約は残す。
         let include_user_settings = language != Language::Mise || !self.args.no_age;
         if let Some(age) = crate::manifest::native_age::native_min_age(
@@ -1683,7 +1672,7 @@ impl Orchestrator {
             policy.exemptions = crate::update::AgeExemptions::default();
         }
         if matches!(language, Language::Python | Language::Mise) && policy.min_age.is_some() {
-            crate::manifest::native_age::restrict_pypi(&scope_dir, &mut policy.exemptions);
+            crate::manifest::native_age::restrict_pypi(&resolved.scope_dir, &mut policy.exemptions);
         }
         if matches!(language, Language::Node | Language::Mise)
             && (policy
@@ -1696,7 +1685,7 @@ impl Orchestrator {
                     .iter()
                     .any(|p| p.source == crate::update::Source::Npm))
         {
-            let sources = crate::registry_sources::NodeSources::for_exemptions(dir, &root);
+            let sources = crate::registry_sources::NodeSources::for_exemptions(dir, root);
             policy.exemptions.packages.retain(|p| {
                 p.source != crate::update::Source::Npm
                     || sources.verdict(&p.package) == crate::registry_sources::Verdict::Public
@@ -1709,7 +1698,10 @@ impl Orchestrator {
                 policy.exemptions.npm_sources.push(Arc::new(sources));
             }
         }
-        Ok(policy)
+        if policy.min_age > base_age {
+            resolved.source = format!("{} package manager", language.display_name());
+        }
+        Ok(())
     }
 
     /// 直接依存の判定と、共有ライブラリの依存も含む uv の解決で同じ証拠を使う。
@@ -1831,26 +1823,6 @@ impl Orchestrator {
             .filter(|m| m.language != Language::Mise)
             .cloned()
             .collect()
-    }
-
-    /// mise の `minimum_release_age_excludes` は depup の許可設定に取り込まない。
-    /// 設定されている場合に一度だけ注意を促す。
-    ///
-    /// age の例外は depup の利用者設定にあるものだけを適用する。
-    fn mise_age_excludes_warning(&self) -> Option<String> {
-        use colored::Colorize as _;
-        if !has_mise_config(&self.args.path) {
-            return None;
-        }
-        let mise = MiseSettings::from_dir(&self.args.path);
-        if mise.minimum_release_age_excludes.is_empty() {
-            return None;
-        }
-        let msg = format!(
-            "⚠ mise's minimum_release_age_excludes ({}) is not applied by depup: configure age_exempt.mise separately",
-            mise.minimum_release_age_excludes.join(", ")
-        );
-        Some(msg.yellow().to_string())
     }
 
     /// CLI引数に基づいて言語を処理すべきかチェックする

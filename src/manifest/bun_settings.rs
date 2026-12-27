@@ -36,7 +36,10 @@ impl BunSettings {
             Ok(v) => v,
             Err(_) => return Self::default(),
         };
+        Self::from_document(&parsed)
+    }
 
+    pub(crate) fn from_document(parsed: &toml::Value) -> Self {
         let minimum_release_age = parsed
             .get("install")
             .and_then(|t| t.get("minimumReleaseAge"))
