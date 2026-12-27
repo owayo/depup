@@ -235,19 +235,54 @@ impl RegistryAdapter for MiseAdapter {
                     .iter()
                     .any(|p| p.source == crate::update::Source::Mise && p.package == package))
         {
-            for version in self.list(package, None).await? {
-                if self
-                    .exemptions
-                    .exemption(Language::Mise, package, &version)
+            let mut candidates = self.list(package, None).await?;
+            candidates.retain(|version| {
+                self.exemptions
+                    .exemption(Language::Mise, package, version)
                     .is_some()
-                    && !versions.contains(&version)
-                {
-                    versions.push(version);
-                }
-            }
+            });
+            append_missing_versions(&mut versions, candidates, VersionInfo::cmp);
         }
         Ok(versions)
     }
+}
+
+/// 同順位の版は通常一覧を優先し、例外内では先に現れた表記と公開日を残す。
+fn append_missing_versions(
+    versions: &mut Vec<VersionInfo>,
+    candidates: Vec<VersionInfo>,
+    mut compare: impl FnMut(&VersionInfo, &VersionInfo) -> std::cmp::Ordering,
+) {
+    // 明示した 1 版だけなら、索引を作らず見つかったところで止める。
+    if candidates.len() <= 1 {
+        if let Some(only) = candidates.into_iter().next()
+            && !versions.iter().any(|v| compare(v, &only).is_eq())
+        {
+            versions.push(only);
+        }
+        return;
+    }
+
+    // 例外の位置だけを版順に並べる。同順位なら元の位置が小さい方を先に置く。
+    let mut index: Vec<_> = (0..candidates.len()).collect();
+    index.sort_unstable_by(|&a, &b| compare(&candidates[a], &candidates[b]).then(a.cmp(&b)));
+    index.dedup_by(|a, b| compare(&candidates[*a], &candidates[*b]).is_eq());
+
+    let mut missing = vec![false; candidates.len()];
+    for &i in &index {
+        missing[i] = true;
+    }
+    for version in versions.iter() {
+        if let Ok(pos) = index.binary_search_by(|&i| compare(&candidates[i], version)) {
+            missing[index[pos]] = false;
+        }
+    }
+    versions.extend(
+        candidates
+            .into_iter()
+            .zip(missing)
+            .filter_map(|(version, add)| add.then_some(version)),
+    );
 }
 
 impl MiseAdapter {
@@ -456,29 +491,51 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exempt_mise_listing_adds_only_the_selected_version_even_without_dates() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("mise-test");
-        crate::test_support::exec::write_script(
-            &script,
+    fn fake_mise(dir: &std::path::Path, limited: &str, all: &str) -> MiseAdapter {
+        std::fs::write(dir.join("limited.json"), limited).unwrap();
+        std::fs::write(dir.join("all.json"), all).unwrap();
+        #[cfg(windows)]
+        let (script, contents) = (
+            dir.join("mise-test.cmd"),
+            "@echo off\r\n>>invocations echo %~6 %MISE_MINIMUM_RELEASE_AGE%\r\nif \"%MISE_MINIMUM_RELEASE_AGE%\"==\"0\" (type all.json) else (type limited.json)\r\n",
+        );
+        #[cfg(unix)]
+        let (script, contents) = (
+            dir.join("mise-test"),
             r#"#!/bin/sh
+printf '%s %s\n' "$6" "$MISE_MINIMUM_RELEASE_AGE" >> invocations
 if [ "$MISE_MINIMUM_RELEASE_AGE" = 0 ]; then
-    printf '[{"version":"1.0.1"},{"version":"1.0.2"}]'
+    cat all.json
 else
-    printf '[{"version":"1.0.0"}]'
+    cat limited.json
 fi
 "#,
-            0o700,
         );
-        let config: crate::global_config::GlobalConfig =
-            toml::from_str("[age_exempt.mise]\npackages=[{name='npm:tool',version='1.0.1'}]")
-                .unwrap();
-        let adapter = MiseAdapter {
+        crate::test_support::exec::write_script(&script, contents, 0o700);
+        MiseAdapter {
             program: script.to_string_lossy().into(),
-            ..MiseAdapter::for_project(dir.path(), Some(Utc::now()))
+            ..MiseAdapter::for_project(dir, Some("2026-09-17T00:00:00Z".parse().unwrap()))
         }
+    }
+
+    #[tokio::test]
+    async fn exempt_mise_listing_checks_evidence_before_deduplicating() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::global_config::GlobalConfig = toml::from_str(
+            "[age_exempt.mise]\npackages=[{name='npm:tool',version='1.0.1'}]\n[age_exempt.npm]\nowners=['alice']",
+        )
+        .unwrap();
+        config.age_exempt.verified.record(
+            crate::update::Source::Npm,
+            "owned",
+            Some(vec!["alice".into()]),
+        );
+        let cutoff = "2026-09-17T00:00:00Z";
+        let adapter = fake_mise(
+            dir.path(),
+            r#"[{"version":"1.0.0"}]"#,
+            r#"[{"version":"v1.0.1+build"},{"version":"1.0.1"},{"version":"1.0.2"}]"#,
+        )
         .with_exemptions(config.age_exempt);
         let versions = adapter.fetch_versions("npm:tool").await.unwrap();
         assert_eq!(
@@ -488,7 +545,119 @@ fi
                 .collect::<Vec<_>>(),
             ["1.0.0", "1.0.1"]
         );
-        assert_eq!(adapter.fetch_versions("tool").await.unwrap().len(), 1);
+        let owned = adapter.fetch_versions("npm:owned").await.unwrap();
+        assert_eq!(
+            owned.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(),
+            ["1.0.0", "v1.0.1+build", "1.0.2"]
+        );
+        assert_eq!(
+            adapter.fetch_versions("npm:unknown").await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("invocations"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            format!(
+                "npm:tool {cutoff}\nnpm:tool 0\nnpm:owned {cutoff}\nnpm:owned 0\nnpm:unknown {cutoff}\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn listings_stay_local_to_the_project_and_cutoff() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let first = fake_mise(a.path(), r#"[{"version":"1"}]"#, r#"[{"version":"2"}]"#);
+        let mut second = fake_mise(b.path(), r#"[{"version":"3"}]"#, r#"[{"version":"4"}]"#);
+        let fetcher = crate::registry::versions::VersionFetcher::new(2, 2);
+        assert_eq!(fetcher.fetch(&first, "tool").await.unwrap()[0].version, "1");
+        assert_eq!(
+            fetcher.fetch(&second, "tool").await.unwrap()[0].version,
+            "3"
+        );
+        second.cutoff = None;
+        assert_eq!(
+            fetcher.fetch(&second, "tool").await.unwrap()[0].version,
+            "4"
+        );
+        for (dir, count) in [(a, 1), (b, 2)] {
+            let calls = std::fs::read_to_string(dir.path().join("invocations")).unwrap();
+            assert_eq!(calls.lines().count(), count);
+        }
+    }
+
+    #[tokio::test]
+    async fn exempt_version_comparisons_by_overlap() {
+        const COUNT: usize = 1000;
+        let listing = |start| {
+            let rows: Vec<_> = (start..start + COUNT)
+                .map(|i| serde_json::json!({"version": format!("1.0.{i}")}))
+                .collect();
+            serde_json::to_string(&rows).unwrap()
+        };
+        let limited = listing(0);
+        for overlap in [0, COUNT / 2, COUNT] {
+            let start = COUNT - overlap;
+            let all = listing(start);
+            let mut versions = parse_ls_remote_json("tool", &limited).unwrap();
+            let candidates = parse_ls_remote_json("tool", &all).unwrap();
+            // 旧手順は既存なら先頭からその位置まで、新規なら追加前の全件と比較する。
+            let linear: usize = (start..start + COUNT)
+                .map(|i| if i < COUNT { i + 1 } else { i })
+                .sum();
+            let mut comparisons = 0;
+            append_missing_versions(&mut versions, candidates, |a, b| {
+                comparisons += 1;
+                a.cmp(b)
+            });
+            // 位置の配列と追加フラグの要素分。比較中の一時確保、入出力の一覧は含めない。
+            let index_bytes = COUNT * (size_of::<usize>() + size_of::<bool>());
+            eprintln!(
+                "overlap={overlap}/{COUNT} linear={linear} indexed={comparisons} index_bytes={index_bytes}"
+            );
+            assert!(comparisons < linear / 10);
+            assert_eq!(versions.len(), COUNT + start);
+            for (i, version) in versions.iter().enumerate() {
+                assert_eq!(version.version, format!("1.0.{i}"));
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let config: crate::global_config::GlobalConfig =
+                toml::from_str("[age_exempt.mise]\npackages=['tool']").unwrap();
+            let adapter = fake_mise(dir.path(), &limited, &all).with_exemptions(config.age_exempt);
+            assert_eq!(adapter.fetch_versions("tool").await.unwrap(), versions);
+        }
+    }
+
+    #[test]
+    fn exempt_versions_preserve_spelling_order_and_dates() {
+        let mut versions = parse_ls_remote_json(
+            "tool",
+            r#"[{"version":"1.2+old","created_at":"2021-01-01"},{"version":"v1.2.0"}]"#,
+        )
+        .unwrap();
+        let candidates = parse_ls_remote_json(
+            "tool",
+            r#"[{"version":"V1.2.0+new","created_at":"2026-01-01"},
+                {"version":"v3.0+first"},{"version":"2.0.0-rc.1","created_at":"2025-01-01"},
+                {"version":"3","created_at":"2026-01-01"},{"version":"2.0.0"}]"#,
+        )
+        .unwrap();
+        append_missing_versions(&mut versions, candidates, VersionInfo::cmp);
+        assert_eq!(
+            versions
+                .iter()
+                .map(|v| (v.version.as_str(), v.released_at))
+                .collect::<Vec<_>>(),
+            [
+                ("1.2+old", parse_created_at(Some("2021-01-01"))),
+                ("v1.2.0", None),
+                ("v3.0+first", None),
+                ("2.0.0-rc.1", parse_created_at(Some("2025-01-01"))),
+                ("2.0.0", None),
+            ]
+        );
     }
 
     #[cfg(unix)]

@@ -27,6 +27,12 @@ pub(crate) fn write_script(path: &Path, content: &str, mode: u32) {
     sent.unwrap();
 }
 
+#[cfg(windows)]
+pub(crate) fn write_script(path: &Path, content: &str, _mode: u32) {
+    // Windows では実行ビットの設定も fork をまたぐ書き込み fd の回避も不要。
+    std::fs::write(path, content).unwrap();
+}
+
 /// `bin` に、このプラットフォームで `which` が実行ファイルと認める `name` を置いて、そのパスを返す。
 /// Unix は実行権限を付けた `name`、Windows は `name.cmd`。起動はしない (探す側のテスト用)
 pub(crate) fn launchable(bin: &Path, name: &str) -> PathBuf {
