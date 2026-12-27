@@ -17,35 +17,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(crate) fn read_audit_lock(path: &Path) -> Result<(String, RegistryLockEntries), String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read Cargo.lock for age audit: {error}"))?;
-    let document: toml::Value = toml::from_str(&content)
-        .map_err(|error| format!("cannot parse Cargo.lock for age audit: {error}"))?;
-    if let Some(packages) = document.get("package") {
-        let packages = packages
-            .as_array()
-            .ok_or("invalid Cargo.lock package list")?;
-        if packages.iter().any(|package| {
-            package.get("name").and_then(toml::Value::as_str).is_none()
-                || package
-                    .get("version")
-                    .and_then(toml::Value::as_str)
-                    .is_none()
-                || package
-                    .get("source")
-                    .is_some_and(|source| source.as_str().is_none())
-        }) {
-            return Err("invalid Cargo.lock package entry".into());
-        }
-    } else if document
-        .get("version")
-        .and_then(toml::Value::as_integer)
-        .is_none()
-    {
-        return Err("invalid Cargo.lock: missing version and package list".into());
-    }
-    let entries = parse_registry_entries(&content);
-    Ok((content, entries))
+    let (content, document) = crate::manifest::cargo_lock::CargoLockDocument::read(path)?;
+    Ok((content, document.registry_entries()))
 }
 
 /// `enforce_lock_age_rust` の最大反復回数。

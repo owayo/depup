@@ -18,7 +18,133 @@
 use crate::domain::GitReference;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use toml::Value;
+
+#[cfg(test)]
+thread_local! {
+    static PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn parse_count() -> usize {
+    PARSE_COUNT.get()
+}
+
+/// 文字列を受ける既存の公開 API は、読めた項目だけを返す。
+/// Git 補完・OSV・監査は文書全体を検証してから同じ抽出処理を使う。
+fn parse_document(content: &str) -> Result<Value, toml::de::Error> {
+    #[cfg(test)]
+    PARSE_COUNT.set(parse_count() + 1);
+    toml::from_str(content)
+}
+
+/// 検証済みの Cargo.lock。依存グラフ用の参照は監査で必要になったときだけ展開する。
+pub(crate) struct CargoLockDocument(Vec<Value>);
+
+impl CargoLockDocument {
+    pub(crate) fn read(path: &Path) -> Result<(String, Self), String> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read Cargo.lock for age audit: {error}"))?;
+        let document = Self::parse(&content)?;
+        Ok((content, document))
+    }
+
+    fn parse(content: &str) -> Result<Self, String> {
+        let mut document = parse_document(content)
+            .map_err(|error| format!("cannot parse Cargo.lock for age audit: {error}"))?;
+        let Some(packages) = document.get_mut("package") else {
+            return if document
+                .get("version")
+                .and_then(Value::as_integer)
+                .is_some()
+            {
+                Ok(Self(Vec::new()))
+            } else {
+                Err("invalid Cargo.lock: missing version and package list".into())
+            };
+        };
+        let packages = packages
+            .as_array_mut()
+            .ok_or("invalid Cargo.lock package list")?;
+        if packages.iter().any(|package| {
+            package.get("name").and_then(Value::as_str).is_none()
+                || package.get("version").and_then(Value::as_str).is_none()
+                || package
+                    .get("source")
+                    .is_some_and(|source| source.as_str().is_none())
+        }) {
+            return Err("invalid Cargo.lock package entry".into());
+        }
+        Ok(Self(std::mem::take(packages)))
+    }
+
+    pub(crate) fn registry_entries(&self) -> RegistryLockEntries {
+        registry_entries(&self.0)
+    }
+
+    pub(crate) fn lock_packages(&self) -> Vec<LockPackage> {
+        lock_packages(&self.0)
+    }
+}
+
+/// 書き込み前の確認で共有する。同名・同じ長さの lock でも外部から変更され得るため、
+/// ファイルを読み直して本文が完全に一致するときだけ、解析結果 (失敗も含む) を再利用する。
+#[derive(Default)]
+pub(crate) struct CargoLockCache(Mutex<HashMap<PathBuf, Snapshot>>);
+
+struct Snapshot {
+    content: String,
+    parsed: Option<Arc<CachedCargoLock>>,
+}
+
+pub(crate) struct CachedCargoLock {
+    document: CargoLockDocument,
+    git: OnceLock<HashMap<String, Vec<GitLockEntry>>>,
+    registry: OnceLock<RegistryLockEntries>,
+}
+
+impl CargoLockCache {
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    pub(crate) fn read(&self, path: &Path) -> Option<Arc<CachedCargoLock>> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let mut cache = self.0.lock().unwrap();
+        if let Some(snapshot) = cache.get(path)
+            && snapshot.content == content
+        {
+            return snapshot.parsed.clone();
+        }
+        let parsed = CargoLockDocument::parse(&content).ok().map(|document| {
+            Arc::new(CachedCargoLock {
+                document,
+                git: OnceLock::new(),
+                registry: OnceLock::new(),
+            })
+        });
+        cache.insert(
+            path.to_owned(),
+            Snapshot {
+                content,
+                parsed: parsed.clone(),
+            },
+        );
+        parsed
+    }
+}
+
+impl CachedCargoLock {
+    pub(crate) fn git_entries(&self) -> &HashMap<String, Vec<GitLockEntry>> {
+        self.git.get_or_init(|| git_entries(&self.document.0))
+    }
+
+    pub(crate) fn registry_entries(&self) -> &RegistryLockEntries {
+        self.registry
+            .get_or_init(|| self.document.registry_entries())
+    }
+}
 
 /// git 依存のロック情報
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,15 +231,22 @@ pub fn read_registry_entries(path: &Path) -> RegistryLockEntries {
 /// 公開日で判定するため、私設 registry の同名 crate まで含めると別物の crate の公開日で
 /// 違反を誤判定する。
 pub fn parse_registry_entries(content: &str) -> RegistryLockEntries {
+    with_packages(content, registry_entries)
+}
+
+fn with_packages<T: Default>(content: &str, extract: impl FnOnce(&[Value]) -> T) -> T {
+    let Ok(document) = parse_document(content) else {
+        return T::default();
+    };
+    document
+        .get("package")
+        .and_then(Value::as_array)
+        .map(|packages| extract(packages))
+        .unwrap_or_default()
+}
+
+fn registry_entries(packages: &[Value]) -> RegistryLockEntries {
     let mut result: RegistryLockEntries = HashMap::new();
-    let Ok(toml) = toml::from_str::<Value>(content) else {
-        return result;
-    };
-
-    let Some(packages) = toml.get("package").and_then(|v| v.as_array()) else {
-        return result;
-    };
-
     for pkg in packages {
         let Some(name) = pkg.get("name").and_then(|v| v.as_str()) else {
             continue;
@@ -143,15 +276,11 @@ pub fn parse_registry_entries(content: &str) -> RegistryLockEntries {
 /// 同一名の複数バリアント (別 URL / 別 ref) はすべて保持し、
 /// 呼び出し側が URL で対応付けられるようにする。
 pub fn parse_git_entries(content: &str) -> HashMap<String, Vec<GitLockEntry>> {
+    with_packages(content, git_entries)
+}
+
+fn git_entries(packages: &[Value]) -> HashMap<String, Vec<GitLockEntry>> {
     let mut result: HashMap<String, Vec<GitLockEntry>> = HashMap::new();
-    let Ok(toml) = toml::from_str::<Value>(content) else {
-        return result;
-    };
-
-    let Some(packages) = toml.get("package").and_then(|v| v.as_array()) else {
-        return result;
-    };
-
     for pkg in packages {
         let Some(name) = pkg.get("name").and_then(|v| v.as_str()) else {
             continue;
@@ -255,13 +384,10 @@ pub fn read_lock_packages(path: &Path) -> Vec<LockPackage> {
 /// `name` か `version` が欠けたエントリは飛ばす。
 /// ファイル順に返す。TOML として読めなければ空
 pub fn parse_lock_packages(content: &str) -> Vec<LockPackage> {
-    let Ok(toml) = toml::from_str::<Value>(content) else {
-        return Vec::new();
-    };
-    let Some(packages) = toml.get("package").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
+    with_packages(content, lock_packages)
+}
 
+fn lock_packages(packages: &[Value]) -> Vec<LockPackage> {
     packages
         .iter()
         .filter_map(|pkg| {
@@ -320,6 +446,63 @@ pub(crate) fn parse_dependency_ref(raw: &str) -> Option<LockDependencyRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_lock_cache_tracks_contents_per_path_and_keeps_audit_reads_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Cargo.lock");
+        let other = temp.path().join("member/Cargo.lock");
+        std::fs::create_dir(other.parent().unwrap()).unwrap();
+        let lock = |version: &str| {
+            format!(
+                "[[package]]\nname='dep'\nversion='{version}'\nsource='{CRATES_IO_LOCK_SOURCE}'\n"
+            )
+        };
+        std::fs::write(&path, lock("1.0.0")).unwrap();
+        std::fs::write(&other, lock("2.0.0")).unwrap();
+        let cache = CargoLockCache::default();
+        let before = parse_count();
+        let first = cache.read(&path).unwrap();
+        assert_eq!(first.registry_entries()["dep"], ["1.0.0"]);
+        assert!(first.git.get().is_none());
+        assert_eq!(
+            cache.read(&other).unwrap().registry_entries()["dep"],
+            ["2.0.0"]
+        );
+        assert!(Arc::ptr_eq(&first, &cache.read(&path).unwrap()));
+        assert_eq!(parse_count() - before, 2);
+        // 同じ長さの書き換えでも、最初の読み取りで得た基準版を使わない。
+        std::fs::write(&path, lock("1.1.0")).unwrap();
+        assert_eq!(
+            cache.read(&path).unwrap().registry_entries()["dep"],
+            ["1.1.0"]
+        );
+        assert_eq!(parse_count() - before, 3);
+        let (content, entries) = crate::cargo_rollback::audit::read_audit_lock(&path).unwrap();
+        assert_eq!(content, lock("1.1.0"));
+        assert_eq!(entries["dep"], ["1.1.0"]);
+        assert_eq!(parse_count() - before, 4);
+        for broken in [
+            "[[",
+            "package=42",
+            "[[package]]\nname='missing-version'",
+            "",
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            let before = parse_count();
+            assert!(cache.read(&path).is_none());
+            assert!(cache.read(&path).is_none());
+            assert_eq!(parse_count() - before, 1);
+            assert!(crate::cargo_rollback::audit::read_audit_lock(&path).is_err());
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(cache.read(&path).is_none());
+        std::fs::write(&path, lock("1.2.0")).unwrap();
+        assert_eq!(
+            cache.read(&path).unwrap().registry_entries()["dep"],
+            ["1.2.0"]
+        );
+    }
 
     #[test]
     fn test_parse_git_source_branch() {

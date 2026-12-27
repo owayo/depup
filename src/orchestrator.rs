@@ -31,7 +31,7 @@ mod preparation;
 use crate::manifest::{
     GradleFile, ManifestInfo, ManifestParser, ManifestWriter, PyprojectTomlParser,
     RegistryLockEntries, WriteResult, find_cargo_lock_upward, has_gradle_wrapper_checksum,
-    parser_for, read_git_entries,
+    parser_for,
 };
 use crate::node_scope::NodeWorkspaces;
 use crate::osv::{OsvCheck, OsvChecker};
@@ -202,6 +202,7 @@ pub struct Orchestrator {
     /// 直接依存の候補取得・既存 lock・install 後の lock で同じ npm の応答を使う。
     pub(crate) npm: NpmAdapter,
     node_baselines: crate::node_lock::BaselineCache,
+    cargo_locks: crate::manifest::cargo_lock::CargoLockCache,
     preparation: Preparation,
     /// crates.io の 1 リクエスト/秒 間隔を実行全体で共有する状態。
     /// アダプタごとに持たせるとマニフェスト境界やフェーズ境界で間隔がリセットされる
@@ -446,6 +447,7 @@ impl Orchestrator {
             client,
             npm,
             node_baselines: Default::default(),
+            cargo_locks: Default::default(),
             preparation: Preparation::new(),
             crates_io_rate_limit: Arc::new(CratesIoRateLimit::new()),
             versions: crate::registry::versions::VersionFetcher::new(
@@ -974,6 +976,8 @@ impl Orchestrator {
             &mut errors,
         )
         .await;
+        // ここから先の書き込み、install、差し戻しでは必ずその時点の lock を読み直す。
+        self.cargo_locks.clear();
         let skip = if self.args.install && !self.args.dry_run {
             let mut scopes = node_preflight::ScopeContext {
                 manifests,
@@ -1042,6 +1046,8 @@ impl Orchestrator {
         errors: &mut Vec<OrchestratorError>,
     ) -> Vec<ParsedManifest<'a>> {
         progress.spinner("Parsing manifests...");
+        self.cargo_locks.clear();
+        let packages = self.cargo_package_filter();
         let mut parsed = Vec::new();
         for info in manifests {
             if !self.should_process_language(info.language) {
@@ -1068,8 +1074,14 @@ impl Orchestrator {
                     continue;
                 }
             };
-            if info.language == Language::Rust {
-                enrich_with_cargo_lock(&info.path, &self.rust_lock_boundary(), &mut dependencies);
+            if info.language == Language::Rust
+                && !self.args.audit_lock
+                && dependencies
+                    .iter()
+                    .any(|dep| dep.is_git() && packages.package_filter_skip_reason(dep).is_none())
+                && let Some(lock) = self.cargo_lock_for_manifest(info)
+            {
+                enrich_with_cargo_lock(lock.git_entries(), &mut dependencies);
             }
             let skip_reason = (info.language == Language::Java
                 && GradleFile::of(&info.path) == GradleFile::Wrapper
@@ -1709,6 +1721,21 @@ impl Orchestrator {
     /// member 内で起動した場合も、cargo が実際に更新する workspace lock を監査する。
     pub fn rust_lock_boundary(&self) -> PathBuf {
         age::cargo_workspace_root(&self.args.path)
+    }
+
+    fn cargo_package_filter(&self) -> UpdateFilter {
+        UpdateFilter::new()
+            .with_only(self.args.only.clone())
+            .with_exclude(self.args.exclude.clone())
+    }
+
+    /// workspace メンバーから実行ルートまで上方向に探索し、Git 補完と OSV で解析結果を共有する。
+    fn cargo_lock_for_manifest(
+        &self,
+        info: &ManifestInfo,
+    ) -> Option<Arc<crate::manifest::cargo_lock::CachedCargoLock>> {
+        let path = find_cargo_lock_upward(info.path.parent()?, &self.rust_lock_boundary())?;
+        self.cargo_locks.read(&path)
     }
 
     /// 実行ルートの age (既存のライブラリ API)。
@@ -2863,22 +2890,11 @@ impl Default for OrchestratorConfig {
     }
 }
 
-/// Cargo.toml に対応する Cargo.lock を読み込み、git 依存の `current_commit` をセットする。
-///
-/// workspace メンバーの lock はワークスペースルートにのみ存在するため、
-/// マニフェストのディレクトリから `boundary` まで上方向に探す。
+/// Cargo.toml に対応する Cargo.lock から git 依存の `current_commit` をセットする。
 fn enrich_with_cargo_lock(
-    cargo_toml_path: &Path,
-    boundary: &Path,
+    git_entries: &std::collections::HashMap<String, Vec<crate::manifest::GitLockEntry>>,
     dependencies: &mut [Dependency],
 ) {
-    let Some(dir) = cargo_toml_path.parent() else {
-        return;
-    };
-    let Some(lock_path) = find_cargo_lock_upward(dir, boundary) else {
-        return;
-    };
-    let git_entries = read_git_entries(&lock_path);
     if git_entries.is_empty() {
         return;
     }
