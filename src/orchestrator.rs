@@ -628,7 +628,7 @@ impl Orchestrator {
                 .release_date_candidates(&dep, &versions)
                 .within
                 .iter()
-                .any(|v| !judge.admits_age(&dep, v))
+                .any(|&index| !judge.admits_age(&dep, &versions[index]))
         {
             crate::registry::owners::prepare(
                 judge.age_exemptions(),
@@ -1901,26 +1901,24 @@ impl Orchestrator {
             return Ok(versions);
         }
         let candidates = judge.release_date_candidates(dep, &versions);
-        let names = |list: Vec<&VersionInfo>| -> Vec<String> {
-            list.into_iter().map(|info| info.version.clone()).collect()
-        };
-        let (within, beyond) = (names(candidates.within), names(candidates.beyond));
         let mut lookups = 0;
-        for version in within {
+        for index in candidates.within {
             match self
-                .check_tag_date(dep, adapter, judge, &mut versions, &version, &mut lookups)
+                .check_tag_date(dep, adapter, judge, &mut versions[index], &mut lookups)
                 .await?
             {
                 TagCheck::Admitted => return Ok(versions),
                 TagCheck::Rejected => {}
-                TagCheck::OutOfLookups => return Err(TagDateError::Unchecked(version)),
+                TagCheck::OutOfLookups => {
+                    return Err(TagDateError::Unchecked(versions[index].version.clone()));
+                }
             }
         }
         // `--max-change` の内側に期間を満たす版が無い。外側に期間を満たす版があれば、judge は
         // ほかの言語と同じく `--max-change` で止まったと報告する (どちらでも更新はしない)
-        for version in beyond {
+        for index in candidates.beyond {
             match self
-                .check_tag_date(dep, adapter, judge, &mut versions, &version, &mut lookups)
+                .check_tag_date(dep, adapter, judge, &mut versions[index], &mut lookups)
                 .await?
             {
                 TagCheck::Admitted | TagCheck::OutOfLookups => return Ok(versions),
@@ -1941,8 +1939,10 @@ impl Orchestrator {
                 }
             )
         {
-            let version = current.version.clone();
-            self.check_tag_date(dep, adapter, judge, &mut versions, &version, &mut lookups)
+            let index = versions
+                .element_offset(current)
+                .expect("current version borrowed from versions");
+            self.check_tag_date(dep, adapter, judge, &mut versions[index], &mut lookups)
                 .await?;
         }
         Ok(versions)
@@ -1954,13 +1954,10 @@ impl Orchestrator {
         dep: &Dependency,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         judge: &UpdateJudge,
-        versions: &mut [VersionInfo],
-        version: &str,
+        info: &mut VersionInfo,
         lookups: &mut usize,
     ) -> Result<TagCheck, TagDateError> {
-        let Some(info) = versions.iter_mut().find(|info| info.version == version) else {
-            return Ok(TagCheck::Rejected);
-        };
+        let version = &info.version;
         // 公開者の例外なら、公開日を取らずに judge がこの版を選ぶ
         if judge.admits_age(dep, info) {
             return Ok(TagCheck::Admitted);
