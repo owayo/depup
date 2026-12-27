@@ -130,29 +130,50 @@ impl NuGetAdapter {
         Self { client }
     }
 
-    /// 明示されたファイルだけをメモリ上で検証する。展開も MSBuild の実行もしない。
-    pub(crate) async fn checksums(
-        &self,
-        name: &str,
-        version: &str,
-        paths: &[String],
-    ) -> Result<BTreeMap<String, String>, RegistryError> {
+    /// 正規化した配布 URL を同じパッケージ・版の取得と照合に使う。
+    pub(crate) fn package_url(name: &str, version: &str) -> Result<String, RegistryError> {
         let id = public_id(name)?;
         let v = normalized(version).ok_or_else(|| invalid(name, "invalid NuGet version"))?;
-        let url = format!("https://api.nuget.org/v3-flatcontainer/{id}/{v}/{id}.{v}.nupkg");
+        Ok(format!(
+            "https://api.nuget.org/v3-flatcontainer/{id}/{v}/{id}.{v}.nupkg"
+        ))
+    }
+
+    pub(crate) async fn download_package(
+        &self,
+        name: &str,
+        url: &str,
+    ) -> Result<Vec<u8>, RegistryError> {
         let mut response = self
             .client
-            .get_with_context(&url, name, self.registry_name())
+            .get_with_context(url, name, self.registry_name())
             .await?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| invalid(name, e))? {
-            if bytes.len() + chunk.len() > MAX_BYTES {
-                return Err(invalid(name, "package exceeds 64 MiB"));
-            }
+            check_package_size(name, bytes.len(), chunk.len())?;
             bytes.extend_from_slice(&chunk);
         }
-        hash_entries(&bytes, paths).map_err(|e| invalid(name, e))
+        Ok(bytes)
     }
+
+    pub(crate) fn package_hashes(
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<PackageHashes, RegistryError> {
+        let digest = hex(&Sha256::digest(&bytes));
+        let zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| invalid(name, err))?;
+        Ok(PackageHashes {
+            zip,
+            members: BTreeMap::from([(".".to_owned(), (0, digest))]),
+        })
+    }
+}
+
+fn check_package_size(name: &str, received: usize, incoming: usize) -> Result<(), RegistryError> {
+    if received.saturating_add(incoming) > MAX_BYTES {
+        return Err(invalid(name, "package exceeds 64 MiB"));
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -164,39 +185,70 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
-fn hash_entries(bytes: &[u8], paths: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let mut hashes = BTreeMap::new();
-    let mut remaining = MAX_BYTES as u64;
-    for path in paths {
-        let digest = if path == "." {
-            Sha256::digest(bytes)
-        } else {
-            let entry = zip.by_name(path)?;
-            anyhow::ensure!(
-                entry.is_file() && entry.name()? == path.as_str() && entry.size() <= remaining,
-                "invalid or oversized member {path}"
-            );
-            let size = entry.size();
-            let mut reader = entry.take(remaining + 1);
-            let mut hasher = Sha256::new();
-            let mut buf = [0; 16384];
-            let mut total = 0;
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total += n as u64;
-                hasher.update(&buf[..n]);
-            }
-            anyhow::ensure!(total == size, "size mismatch for {path}");
-            remaining -= total;
-            hasher.finalize()
-        };
-        hashes.insert(path.clone(), hex(&digest));
+/// アーカイブの生データは、この版に対する全要求を処理し終えたら手放す。
+pub(crate) struct PackageHashes {
+    zip: zip::ZipArchive<Cursor<Vec<u8>>>,
+    members: BTreeMap<String, (u64, String)>,
+}
+
+impl PackageHashes {
+    /// 読み取ったメンバーのサイズとハッシュだけを共有する。展開量は宣言ごとに数え直す。
+    pub(crate) fn checksums(
+        &mut self,
+        name: &str,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, String>, RegistryError> {
+        self.hash_entries(paths, MAX_BYTES as u64)
+            .map_err(|err| invalid(name, err))
     }
-    Ok(hashes)
+
+    fn hash_entries(
+        &mut self,
+        paths: &[String],
+        mut remaining: u64,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        let mut hashes = BTreeMap::new();
+        for path in paths {
+            let (size, digest) = match self.members.entry(path.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let value = hash_member(&mut self.zip, path, remaining)?;
+                    entry.insert(value)
+                }
+            };
+            anyhow::ensure!(*size <= remaining, "invalid or oversized member {path}");
+            remaining -= *size;
+            hashes.insert(path.clone(), digest.clone());
+        }
+        Ok(hashes)
+    }
+}
+
+fn hash_member(
+    zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    path: &str,
+    remaining: u64,
+) -> anyhow::Result<(u64, String)> {
+    let entry = zip.by_name(path)?;
+    anyhow::ensure!(
+        entry.is_file() && entry.name()? == path && entry.size() <= remaining,
+        "invalid or oversized member {path}"
+    );
+    let size = entry.size();
+    let mut reader = entry.take(remaining + 1);
+    let mut hasher = Sha256::new();
+    let mut buf = [0; 16384];
+    let mut total = 0;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    anyhow::ensure!(total == size, "size mismatch for {path}");
+    Ok((size, hex(&hasher.finalize())))
 }
 
 #[cfg(test)]
@@ -264,13 +316,32 @@ mod tests {
         zip.start_file("lib/a.dll", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(b"abc").unwrap();
+        zip.start_file("lib/b.dll", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"def").unwrap();
         let bytes = zip.finish().unwrap().into_inner();
-        let hashes = hash_entries(&bytes, &[".".into(), "lib/a.dll".into()]).unwrap();
-        assert_eq!(hashes["."], hex(&Sha256::digest(&bytes)));
+        let digest = hex(&Sha256::digest(&bytes));
+        let mut package = NuGetAdapter::package_hashes("Foo", bytes).unwrap();
+        let hashes = package
+            .checksums("Foo", &[".".into(), "lib/a.dll".into()])
+            .unwrap();
+        assert_eq!(hashes["."], digest);
         assert_eq!(
             hashes["lib/a.dll"],
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert!(hash_entries(&bytes, &["missing".into()]).is_err());
+        assert!(package.checksums("Foo", &["missing".into()]).is_err());
+        let both = ["lib/a.dll".into(), "lib/b.dll".into()];
+        // 共有前後とも、合計が上限を超えた要求だけが失敗する。
+        assert!(package.hash_entries(&both, 5).is_err());
+        assert_eq!(package.members.len(), 2);
+        assert!(package.hash_entries(&both[1..], 3).is_ok());
+        assert_eq!(package.members.len(), 3);
+        assert!(package.hash_entries(&both, 5).is_err());
+        assert!(package.hash_entries(&both, 6).is_ok());
+        let limit = 64 * 1024 * 1024;
+        assert!(check_package_size("Foo", limit - 1, 1).is_ok());
+        assert!(check_package_size("Foo", limit, 1).is_err());
+        assert!(NuGetAdapter::package_hashes("Foo", b"invalid".to_vec()).is_err());
     }
 }
