@@ -86,6 +86,7 @@ For example, if `v4.4.0` is the newest eligible release of `actions/checkout@v4`
 Run the same command again to refresh the SHA and comment. depup checks existing pins against numbered tags. If a tag has moved, the version comment can identify the series. It skips unknown pins without a version, conflicting majors, local actions, `uses: docker://...`, branches and expressions.
 
 - The default stays within the current major. Use `depup --github-actions --max-change major` to allow a new major for this run. A global `max_change = "major"` alone does not enable it. Use `--max-change patch` to stay within the current minor.
+- If tags from several minor series point to a pinned SHA, a matching full version comment such as `# v4.1.0` identifies the current series. With a patch limit, depup skips the pin if it cannot identify the minor series.
 - With `--max-change patch` or a global `max_change = "patch"`, depup looks for a full version tag on the commit that a floating tag such as `v4` or `v4.3` points to. If that version is `v4.3.1`, depup considers only `v4.3.1` and later patches in `4.3`. If it cannot identify a single matching version, it skips the reference and reports why.
 - Use `--only actions/checkout` or `--exclude actions/checkout` to select by repository, including actions in subdirectories.
 - depup searches `.github/actions/` recursively. It does not enter `node_modules`, `vendor` or nested Git work trees such as submodules. Pass `--verbose` to list each file it checks as `Checking: <path>`.
@@ -312,7 +313,7 @@ Versions listed in Go `exclude` directives are removed from the candidates; the 
 
 When the age filter is active, depup checks release dates in candidate order. If it finds no update, it also checks the current version when needed to tell whether it is up to date or too recent. It uses the later of the commit time (`Time` in `.info`) and the Go proxy’s `Last-Modified` header for `.mod`. This keeps a new tag on an old commit from qualifying too early. If either date is missing or invalid, or the date lookup returns 404, depup skips that version. Other request failures stop the check for that dependency. With the age filter off, depup skips date lookups and still reads `go.mod` for retractions and `+incompatible` filtering.
 
-Go versions tagged `+incompatible` are handled with the same rule the `go` command applies: once a `+incompatible` version is reached in semver order, it and everything above it are removed from the candidates if the preceding compatible version has a real `go.mod` (not one synthesized by the Go proxy). Without this, a module like `github.com/libp2p/go-libp2p` would be "updated" from `v0.49.0` to a 2018-era `v6.0.23+incompatible`, and because that version still builds, the mistake would go unnoticed.
+If the current Go requirement ends in `+incompatible`, depup keeps newer `+incompatible` tags as candidates and still checks retractions. For other requirements, once a `+incompatible` version is reached in semver order, it and everything above it are removed from the candidates if the preceding compatible version has a real `go.mod` (not one synthesized by the Go proxy). Without this, a module like `github.com/libp2p/go-libp2p` would be "updated" from `v0.49.0` to a 2018-era `v6.0.23+incompatible`, and because that version still builds, the mistake would go unnoticed.
 
 Modules replaced by a `replace` directive are not processed, because updating the `require` alone would stop the `replace` from matching and silently drop the local patch. A `replace` without a version covers every `require` of that module, and a versioned `replace` covers only the `require` with the same version.
 
@@ -373,7 +374,7 @@ Gradle declaration wrappers are supported: `platform(...)`, `enforcedPlatform(..
 
 Gradle variables declared with `ext.<name> = '...'` / `project.ext.<name> = "..."` are resolved alongside `ext { ... }` blocks, and qualified references such as `${Versions.retrofit}` resolve by their final segment. A short name defined more than once with different values is not resolved, so dependencies that reference it are not processed; this avoids picking up the wrong object's value.
 
-Gradle version catalogs under `gradle/*.versions.toml` are detected as Java manifests. depup parses `[libraries]` entries written as `alias = "group:name:version"`, `module = "group:name"`, `group` / `name` / `version`, and `version.ref`; referenced `[versions]` entries are updated in place. Rich version tables with `strictly`, `require`, `prefer`, `reject`, and `rejectAll` follow the same candidate rules as Gradle build files. `[plugins]` entries resolve through their plugin marker artifacts (`<id>:<id>.gradle.plugin`) and preserve inline versions or `version.ref` when updated.
+Gradle version catalogs under `gradle/*.versions.toml` are detected as Java manifests. depup parses `[libraries]` entries written as `alias = "group:name:version"`, `module = "group:name"`, `group` / `name` / `version`, and `version.ref`; referenced `[versions]` entries are updated in place. Rich version tables with `strictly`, `require`, `prefer`, `reject`, and `rejectAll` follow the same candidate rules as Gradle build files. In a `[versions.foo]` table, depup updates the selected key and leaves assignments in comments untouched. `[plugins]` entries resolve through their plugin marker artifacts (`<id>:<id>.gradle.plugin`) and preserve inline versions or `version.ref` when updated.
 
 depup accepts whitespace inside TOML headers such as `[ libraries ]` and `[ libraries . junit ]`. Updates preserve the header and any trailing comment.
 
@@ -420,6 +421,7 @@ Only dependencies on GitHub URLs with a version requirement are processed. Non-G
 
 - URLs: HTTPS, scp-style SSH (`git@github.com:owner/repo.git`), standard SSH (`ssh://git@github.com/owner/repo.git`), and GitHub's SSH over port 443 (`ssh://git@ssh.github.com:443/owner/repo.git`) are accepted.
 - Tags: both `v1.2.3` and `V1.2.3` are recognized. `Package.swift` version requirement strings are validated as strict SemVer (`X.Y.Z`, no leading zeroes).
+- depup ignores `.package(...)` examples in comments and Swift strings, including raw and multiline strings.
 - depup reads up to 50 pages of 100 GitHub tags per Swift package. This lets it find releases even after thousands of snapshot tags. If GitHub still lists a next page, depup reports `GitHub tag list truncated` and leaves the dependency unchanged.
 - The tag list has no dates, so the age filter looks up the `published_at` of the tag's GitHub Release. Without a published Release, even an annotated tag has an unknown date. When several tags name the same version (`1.2`, `v1.2.0`, `1.2.0`), depup uses the tag SwiftPM would pick. It prefers more dot-separated parts, then the tag without a `v` prefix. If two tags still rank equally (`1.2.0` and `V1.2.0`), the version has no date. See [Age Filter](usage.md#age-filter).
 - Because SwiftPM follows Semantic Versioning 2.0.0, depup parses and updates versions with prerelease identifiers (`1.0.0-beta.1`), build metadata (`1.0.0+build.123`), or both (`1.0.0-rc.1+sha.abc`).
@@ -460,7 +462,7 @@ When the project's `pyproject.toml` declares `[project].requires-python`, depup 
 
 In a `.depup` monorepo, the selected Python release must satisfy `requires-python` in every listed subproject that inherits it. A Python declaration in the subproject or an intermediate mise configuration (including `.tool-versions`) gives that subtree its own interpreter.
 
-Only the `[tools]` section is rewritten; identically named keys under `[settings]`, `[env]`, `[tasks]`, or `[alias]` are untouched. Quote style (`"` / `'`), trailing comments, CRLF line endings, and the column alignment of `.tool-versions` are all preserved.
+Only the `[tools]` section is rewritten; identically named keys under `[settings]`, `[env]`, `[tasks]`, or `[alias]` are untouched. Quote style (`"` / `'`), trailing comments, CRLF line endings, and the column alignment of `.tool-versions` are all preserved. A tool version in a single-line inline table also keeps its triple quotes, as in `node = { version = """26.7.0""" }`.
 
 Tool declarations inside multiline task strings are ignored. Triple-quote markers inside ordinary strings or comments do not hide subsequent `[tools]` declarations.
 

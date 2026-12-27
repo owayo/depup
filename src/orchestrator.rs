@@ -608,7 +608,7 @@ impl Orchestrator {
             };
 
         // registry 経由のフェッチ
-        let versions = match self.fetch_versions(adapter, &dep.name).await {
+        let versions = match self.versions.fetch_for_dependency(adapter, &dep).await {
             Ok(versions) => versions,
             Err(error) => {
                 let mut result = OnePassResult::fetch_failed(dep, error.to_string());
@@ -4416,6 +4416,60 @@ mod tests {
             )
             .await
             .outcome
+    }
+
+    #[tokio::test]
+    async fn go_proxy_separates_incompatible_candidates_by_current_requirement() {
+        let base = crate::test_support::http::serve_routes(vec![
+            (
+                "/example.com/mod/@v/list",
+                "200 OK\r\n",
+                "v1.0.0\nv1.1.0\nv2.0.0+incompatible\nv2.1.0+incompatible\n",
+            ),
+            (
+                "/example.com/mod/@v/v1.1.0.mod",
+                "200 OK\r\n",
+                "module example.com/mod\ngo 1.23\n",
+            ),
+            (
+                "/example.com/mod/@v/v2.1.0+incompatible.mod",
+                "200 OK\r\n",
+                "module example.com/mod\n",
+            ),
+        ]);
+        let dir = TempDir::new().unwrap();
+        let orchestrator =
+            Orchestrator::new(make_args_with_path(dir.path(), &["--go", "--no-osv"])).unwrap();
+        let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+        let judge = UpdateJudge::new(UpdateFilter::new());
+        for (current, expected) in [
+            ("v1.0.0", "v1.1.0"),
+            ("v2.0.0+incompatible", "v2.1.0+incompatible"),
+            ("v1.0.0", "v1.1.0"),
+        ] {
+            let dep = Dependency::production(
+                "example.com/mod",
+                crate::parser::get_parser(Language::Go)
+                    .parse(current)
+                    .unwrap(),
+                Language::Go,
+            );
+            let result = orchestrator
+                .process_one_dependency(
+                    dep,
+                    &dir.path().join("go.mod"),
+                    &adapter,
+                    &judge,
+                    None,
+                    None,
+                )
+                .await
+                .outcome;
+            assert!(
+                matches!(&result, UpdateResult::Update { new_version, .. } if new_version == expected),
+                "{current}: {result:?}"
+            );
+        }
     }
 
     /// 現在版しかなくても公開日を確かめ、最新と公開直後を区別する。

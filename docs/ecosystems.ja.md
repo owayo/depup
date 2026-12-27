@@ -86,6 +86,7 @@ depup --github-actions
 次回も同じコマンドで SHA と版コメントを更新できます。固定済みの SHA は番号付きタグと照合し、タグが移動した場合は版コメントから系列を判断します。版が分からない SHA、メジャーが食い違う参照、ローカルアクション、`uses: docker://...`、ブランチ、式はそのまま残します。
 
 - 既定では同じメジャー内で更新します。`depup --github-actions --max-change major` を実行したときだけ、新しいメジャーも候補にします。グローバル設定の `max_change = "major"` だけではメジャーを更新しません。`--max-change patch` で同じマイナー内に絞れます。
+- 固定済みの SHA に複数のマイナー系列のタグがあるときは、`# v4.1.0` のようにタグと一致する版コメントで現在の系列を決めます。更新幅が `patch` で系列を特定できない場合は、その参照をスキップします。
 - `--max-change patch` またはグローバル設定の `max_change = "patch"` を使うと、`v4` や `v4.3` などの浮動タグと同じコミットを指す 3 桁のタグで現在版を確かめます。たとえば現在版が `v4.3.1` なら、`4.3` 系の `v4.3.1` 以降だけが候補です。該当する版を 1 つに絞れなければ、理由を示してその参照をスキップします。
 - `--only actions/checkout` や `--exclude actions/checkout` で、サブディレクトリ内のアクションも含めてリポジトリ単位で絞り込めます。
 - `.github/actions/` はサブディレクトリもたどります。`node_modules`、`vendor`、入れ子の Git 作業ツリー（サブモジュールなど）には入りません。`--verbose` を付けると、調べたファイルを `Checking: <パス>` の形で表示します。
@@ -312,7 +313,7 @@ Go の `exclude` ディレクティブに書かれたバージョンは、候補
 
 age が有効なときだけ、更新候補の順に公開日を調べます。更新先がない場合は、「最新」と「公開直後」を区別するために必要なら、現在版の公開日も確認します。古いコミットに新しいタグを付けた版を早く選びすぎないよう、コミット日時（`.info` の `Time`）と Go Proxy が `.mod` に付けた `Last-Modified` のうち、遅い方を使います。どちらかが欠けているか読めない場合や、日時の照会が 404 の場合は、その版を候補から外します。それ以外の通信エラーは依存の取得失敗として報告します。age が無効でも、`retract` と `+incompatible` の判定に必要な `go.mod` は取得します。
 
-Go の `+incompatible` 付きバージョンは、候補に残すかどうかを `go` コマンドと同じ規則で決めます。判定の基準は、SemVer の順で最初に現れる `+incompatible` の直前にある compatible なバージョンです。そのバージョンに本物の `go.mod`（Go Proxy が合成したものではないもの）があれば、それ以降の `+incompatible` をすべて候補から外します。この処理がないと、`github.com/libp2p/go-libp2p` が `v0.49.0` から 2018 年の `v6.0.23+incompatible` へ「更新」され、しかもビルドは通るため、誤りに気づけません。
+Go の現在版が `+incompatible` で終わる場合は、新しい `+incompatible` 付きの版も候補に残し、`retract` で撤回された版を除きます。それ以外の現在版での判定基準は、SemVer の順で最初に現れる `+incompatible` の直前にある compatible なバージョンです。そのバージョンに本物の `go.mod`（Go Proxy が合成したものではないもの）があれば、それ以降の `+incompatible` をすべて候補から外します。この処理がないと、`github.com/libp2p/go-libp2p` が `v0.49.0` から 2018 年の `v6.0.23+incompatible` へ「更新」され、しかもビルドは通るため、誤りに気づけません。
 
 `replace` ディレクティブで置き換えているモジュールは対象外です。`require` だけを更新すると `replace` が一致しなくなり、ローカルのパッチが気づかないうちに外れるためです。バージョンなしの `replace` はそのモジュールのすべての `require` を、バージョン付きの `replace` は同じバージョンの `require` だけを対象外にします。
 
@@ -369,7 +370,7 @@ Gradle の宣言ラッパー `platform(...)` / `enforcedPlatform(...)` / `testFi
 
 `ext.<name> = '...'` / `project.ext.<name> = "..."` のドット代入も `ext { ... }` ブロックと同じく変数として解決し、`${Versions.retrofit}` のような修飾付きの参照は最後のセグメントで解決します。同じ変数名が異なる値で複数定義されている場合は変数を解決せず、その変数を参照する依存は対象外になります。別オブジェクトの値を拾う誤更新を避けるためです。
 
-`gradle/*.versions.toml` にある Gradle version catalog は、Java のマニフェストとして検出します。depup は `[libraries]` の `alias = "group:name:version"`、`module = "group:name"`、`group` / `name` / `version`、`version.ref` を解析し、参照先の `[versions]` もその場で更新します。`strictly` / `require` / `prefer` / `reject` / `rejectAll` を含む rich version table は、Gradle のビルドファイルと同じ規則で候補を選びます。`[plugins]` は plugin marker artifact（`<id>:<id>.gradle.plugin`）から版を取得し、インライン版または `version.ref` の形を保って更新します。
+`gradle/*.versions.toml` にある Gradle version catalog は、Java のマニフェストとして検出します。depup は `[libraries]` の `alias = "group:name:version"`、`module = "group:name"`、`group` / `name` / `version`、`version.ref` を解析し、参照先の `[versions]` もその場で更新します。`strictly` / `require` / `prefer` / `reject` / `rejectAll` を含む rich version table は、Gradle のビルドファイルと同じ規則で候補を選びます。`[versions.foo]` では対象のキーの値だけを更新し、コメント中の代入例はそのまま残します。`[plugins]` は plugin marker artifact（`<id>:<id>.gradle.plugin`）から版を取得し、インライン版または `version.ref` の形を保って更新します。
 
 テーブルの見出しに空白を含む `[ libraries ]` や `[ libraries . junit ]` も認識します。更新時は見出しの空白や行末のコメントを保ちます。
 
@@ -418,6 +419,7 @@ Swift で対象になるのは、GitHub の URL で指定し、バージョン�
 
 - URL は、HTTPS、scp 形式の SSH（`git@github.com:owner/repo.git`）、標準の SSH（`ssh://git@github.com/owner/repo.git`）、GitHub の SSH over 443（`ssh://git@ssh.github.com:443/owner/repo.git`）を解析します。
 - GitHub のタグは `v1.2.3` と `V1.2.3` の両方を認識します。`Package.swift` の version requirement 文字列は、厳格な SemVer（`X.Y.Z`、先頭ゼロなし）として検証します。
+- コメントや Swift の文字列に含まれる `.package(...)` は無視します。raw 文字列や複数行文字列も同様です。
 - Swift パッケージごとに GitHub のタグを 1 ページ 100 件、最大 50 ページまで取得します。スナップショットのタグが数千件並んだ後にあるリリースも見つけられます。50 ページ目に続きがある場合は `GitHub tag list truncated` と報告し、その依存は更新しません。
 - タグの一覧には日付がないので、age フィルターはタグの GitHub Release の `published_at` を取得します。公開済みの Release がないタグは、注釈付きでも公開日不明とします。同じ版を表すタグが複数ある場合 (`1.2`、`v1.2.0`、`1.2.0`) は、SwiftPM が選ぶタグ (`.` で区切った数が多いもの、同じなら `v` の無いもの) を使います。それでも順位が同じタグが残る場合 (`1.2.0` と `V1.2.0`) は、その版を日付なしとします。[age フィルター](usage.ja.md#age-フィルター)を参照してください。
 - SwiftPM が Semantic Versioning 2.0.0 に従うのに合わせて、プレリリース識別子（`1.0.0-beta.1`）、ビルドメタデータ（`1.0.0+build.123`）、その両方を含む形式（`1.0.0-rc.1+sha.abc`）も解析・更新します。
@@ -458,7 +460,7 @@ depup は mise の確認を自動で承認せず、`MISE_YES` も設定しませ
 
 `.depup` を使うモノレポでは、親の Python を継承する対象サブプロジェクトすべての `requires-python` を満たす版を選びます。子またはその途中のディレクトリの mise 設定（`.tool-versions` を含む）で Python を宣言すると、その配下の制約は親の Python に適用されません。
 
-`[tools]` セクションだけを書き換え、`[settings]` / `[env]` / `[tasks]` / `[alias]` に同名のキーがあっても変更しません。引用符の種類（`"` / `'`）、行末コメント、改行コード（CRLF）、`.tool-versions` の空白の並びはすべて保持します。
+`[tools]` セクションだけを書き換え、`[settings]` / `[env]` / `[tasks]` / `[alias]` に同名のキーがあっても変更しません。引用符の種類（`"` / `'`）、行末コメント、改行コード（CRLF）、`.tool-versions` の空白の並びはすべて保持します。`node = { version = """26.7.0""" }` のような 1 行のインラインテーブルでも、版を囲む三重引用符を保持します。
 
 タスクの複数行文字列に含まれるツール宣言は無視します。通常の文字列やコメントの中に三重引用符があっても、その後の `[tools]` 宣言は更新対象として読み取ります。
 

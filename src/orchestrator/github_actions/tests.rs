@@ -498,6 +498,58 @@ fn moving_aliases_do_not_bypass_the_specific_release_date() {
     );
 }
 
+fn shared_sha_api() -> String {
+    serve_routes(vec![(
+        "/repos/o/r/tags?per_page=100",
+        JSON,
+        r#"[
+            {"name":"v4.1.0","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"v4.1.1","commit":{"sha":"cccccccccccccccccccccccccccccccccccccccc"}},
+            {"name":"v4.2.0","commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+            {"name":"v4.2.1","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+            {"name":"v5.0.0","commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+        ]"#,
+    )])
+}
+
+#[tokio::test]
+async fn patch_uses_the_matching_version_comment_for_a_sha_with_multiple_minors() {
+    let source = format!(
+        "jobs:\n  test:\n    steps:\n      - uses: o/r@{SHA} # v4.1.0\n      - uses: o/r@{SHA} # v4.2.0\n"
+    );
+    let (dir, path) = project(&source);
+    let api = shared_sha_api();
+    let result = execute(&dir, &api, &["--max-change", "patch", "--no-age"]).await;
+    assert_eq!(result.summary.total_updates(), 2);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!(
+            "jobs:\n  test:\n    steps:\n      - uses: o/r@cccccccccccccccccccccccccccccccccccccccc # v4.1.1\n      - uses: o/r@{OLD} # v4.2.1\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn patch_skips_ambiguous_minors_and_still_rejects_conflicting_majors() {
+    let source = format!(
+        "jobs:\n  test:\n    steps:\n      - uses: o/r@{SHA}\n      - uses: o/r@{SHA} # v4.1\n      - uses: o/r@{SHA} # v4.1.1\n      - uses: o/r@{OLD} # v5.0.0\n"
+    );
+    let (dir, path) = project(&source);
+    let api = shared_sha_api();
+    let result = execute(&dir, &api, &["--max-change", "patch", "--no-age"]).await;
+    assert_eq!(result.summary.total_skips(), 4);
+    let actions = &result.summary.github_actions.unwrap()[0].actions;
+    for action in &actions[..3] {
+        assert!(
+            matches!(&action.outcome, ReferenceOutcome::Skipped { reason } if reason.contains("ambiguous minor"))
+        );
+    }
+    assert!(
+        matches!(&actions[3].outcome, ReferenceOutcome::Skipped { reason } if reason.contains("ambiguous major"))
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
 #[tokio::test]
 async fn patch_uses_the_full_tag_at_the_floating_refs_commit() {
     let source = "jobs:\n  test:\n    steps:\n      - uses: o/r@v4\n      - uses: o/r@4.3\n";

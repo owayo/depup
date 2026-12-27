@@ -239,22 +239,43 @@ impl Resolver<'_> {
         }
         let tags = cached.as_mut().unwrap().as_mut().map_err(|e| e.clone())?;
         let pinned = is_sha(site.reference);
-        if pinned {
-            if let Some(annotation) = site.annotation.filter(|tag| tag.matches('.').count() == 2)
-                && !tags.candidates.iter().any(|tag| {
-                    tag.name == annotation && tag.sha.eq_ignore_ascii_case(site.reference)
-                })
+        let current = if pinned {
+            let mut matching = tags
+                .candidates
+                .iter()
+                .filter(|t| t.sha.eq_ignore_ascii_case(site.reference));
+            let annotation = site.annotation.filter(|tag| tag.matches('.').count() == 2);
+            let annotated = annotation.and_then(|name| matching.clone().find(|t| t.name == name));
+            if let Some(annotation) = annotation
+                && annotated.is_none()
             {
                 eprintln!(
                     "warning: {}@{} does not match the version comment {annotation}",
                     site.action, site.reference
                 );
             }
-            if !tags
-                .candidates
-                .iter()
-                .any(|tag| tag.sha.eq_ignore_ascii_case(site.reference))
-            {
+            let hint = site.annotation.and_then(version);
+            if let Some(first) = matching.next() {
+                if matching
+                    .clone()
+                    .any(|t| t.version.major != first.version.major)
+                    || hint
+                        .as_ref()
+                        .is_some_and(|v| v.major != first.version.major)
+                {
+                    return Ok(skip("ambiguous major version for pinned SHA"));
+                }
+                // 同じ SHA に複数のマイナー版があれば、完全なタグと一致するコメントで区別する。
+                if let Some(tag) = annotated {
+                    tag.version.clone()
+                } else if self.max_change == ChangeLevel::Patch
+                    && matching.any(|t| t.version.minor != first.version.minor)
+                {
+                    return Ok(skip("ambiguous minor version for pinned SHA"));
+                } else {
+                    first.version.clone()
+                }
+            } else {
                 let verified = match tags.candidates.first() {
                     Some(head) => {
                         self.github
@@ -269,28 +290,11 @@ impl Resolver<'_> {
                         site.action, site.reference
                     );
                 }
-            }
-        }
-        let current = if pinned {
-            let mut matching = tags
-                .candidates
-                .iter()
-                .filter(|t| t.sha.eq_ignore_ascii_case(site.reference));
-            let hint = site.annotation.and_then(version);
-            if let Some(first) = matching.next() {
-                if matching.any(|t| t.version.major != first.version.major)
-                    || hint
-                        .as_ref()
-                        .is_some_and(|v| v.major != first.version.major)
-                {
-                    return Ok(skip("ambiguous major version for pinned SHA"));
-                }
-                first.version.clone()
-            } else if let Some(hint) = hint {
                 // v2 のような移動するタグは、前回のコミットを指していないことがある。
+                let Some(hint) = hint else {
+                    return Ok(skip("no version tag or comment for pinned SHA"));
+                };
                 hint
-            } else {
-                return Ok(skip("no version tag or comment for pinned SHA"));
             }
         } else if let Some(current) = tags.current_tag_version(site.reference, self.max_change) {
             current
