@@ -24,7 +24,7 @@ const PUBLICATION_CONCURRENCY: usize = 8;
 mod osv_baseline;
 mod targets;
 pub(crate) use osv_baseline::{
-    BaselineCache, osv_direct_baselines, osv_lock_snapshot, osv_packages,
+    BaselineCache, osv_direct_baselines, osv_lock_snapshot, osv_packages, pnpm_install_baselines,
 };
 pub use targets::verify_pnpm_update_targets;
 pub(crate) use targets::{DirectEdges, target_failures};
@@ -166,13 +166,21 @@ pub(crate) async fn refresh_snapshot(
 
 #[async_trait]
 trait PublicationProvider: Sync {
-    async fn fetch_dates(&self, package: &str) -> Result<PublicationDates, String>;
+    async fn fetch_dates(
+        &self,
+        package: &str,
+        versions: &[String],
+    ) -> Result<PublicationDates, String>;
 }
 
 #[async_trait]
 impl PublicationProvider for NpmAdapter {
-    async fn fetch_dates(&self, package: &str) -> Result<PublicationDates, String> {
-        self.fetch_publication_dates(package)
+    async fn fetch_dates(
+        &self,
+        package: &str,
+        versions: &[String],
+    ) -> Result<PublicationDates, String> {
+        self.lock_publication_dates(package, versions)
             .await
             .map_err(|error| error.to_string())
     }
@@ -187,6 +195,17 @@ pub async fn audit_node_lock(
     program: &Path,
     policy: &AgePolicy,
     bar: Option<&ProgressBar>,
+) -> NodeLockAuditResult {
+    audit_node_lock_with_npm(directory, package_manager, program, policy, bar, None).await
+}
+
+pub(crate) async fn audit_node_lock_with_npm(
+    directory: &Path,
+    package_manager: &str,
+    program: &Path,
+    policy: &AgePolicy,
+    bar: Option<&ProgressBar>,
+    npm: Option<&NpmAdapter>,
 ) -> NodeLockAuditResult {
     let Some(cutoff) = policy.cutoff() else {
         return NodeLockAuditResult::default();
@@ -243,15 +262,21 @@ pub async fn audit_node_lock(
         Ok(snapshot) => snapshot,
         Err(error) => return audit_error(error),
     };
-    let client = match HttpClient::new() {
-        Ok(client) => client,
-        Err(error) => return audit_error(error.to_string()),
+    let adapter = match npm {
+        Some(adapter) => adapter.clone(),
+        None => match HttpClient::new() {
+            Ok(client) => NpmAdapter::new(client),
+            Err(error) => return audit_error(error.to_string()),
+        },
     };
+    // 所有者は今回の公開日の根拠となる応答で確かめ直す。以前の例外を引き継がない。
+    let mut exemptions = policy.exemptions.clone();
+    exemptions.verified = Default::default();
     let mut result = audit_snapshot(
-        &policy.exemptions,
+        &exemptions,
         snapshot,
         cutoff,
-        &NpmAdapter::new(client).with_owners(&policy.exemptions),
+        &adapter.with_owners(&exemptions),
         deadline,
         bar,
     )
@@ -1048,7 +1073,7 @@ async fn audit_snapshot(
             let dates = if Instant::now() >= deadline {
                 Err("lockfile age audit timed out".into())
             } else {
-                tokio::time::timeout_at(deadline, provider.fetch_dates(&name))
+                tokio::time::timeout_at(deadline, provider.fetch_dates(&name, &versions))
                     .await
                     .unwrap_or_else(|_| Err("lockfile age audit timed out".into()))
             };

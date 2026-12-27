@@ -117,7 +117,7 @@ async fn run(orchestrator: &Orchestrator, root: &Path) -> (OrchestratorResult, T
         .process_manifests_with_auditor(
             &manifests,
             &mut Progress::new(false),
-            &node_preflight::PnpmLockAuditor,
+            &node_preflight::PnpmLockAuditor(&orchestrator.npm),
             &resolver,
         )
         .await;

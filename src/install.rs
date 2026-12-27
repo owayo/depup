@@ -9,7 +9,7 @@ use crate::manifest::{
     GitBaseline, RegistryLockEntries, detect_manifests, find_cargo_lock_upward, git_baseline,
     read_registry_entries,
 };
-use crate::node_scope::{node_resolution_directory, node_scopes};
+use crate::node_scope::{NodeWorkspaces, node_scopes};
 use crate::orchestrator::{Orchestrator, OrchestratorResult};
 use crate::package_manager::InstallScope;
 use crate::update::AgePolicy;
@@ -87,7 +87,8 @@ impl InstallPlan {
         default_path: &Path,
         only_mode: bool,
     ) -> Self {
-        let node_audits = node_audit_jobs(orchestrator, result);
+        let mut workspaces = NodeWorkspaces::default();
+        let (node_audits, stopped) = node_jobs(orchestrator, result, &mut workspaces);
         let wrapper_updates = result
             .summary
             .manifests
@@ -115,43 +116,44 @@ impl InstallPlan {
                 Some((project, version))
             })
             .collect();
-        let shared_node_policies = &node_audits;
-        let mut jobs: Vec<_> = build_install_map(result, monorepo_dirs, default_path)
-            .into_iter()
-            .flat_map(|(directory, languages)| {
-                languages.into_iter().map(move |language| InstallJob {
-                    policy: if language == Language::Node {
-                        shared_node_policies
-                            .iter()
-                            .find(|job| job.directory == directory)
-                            .expect("every Node install has an audit scope")
-                            .policy
-                            .clone()
-                    } else {
-                        install_age_policy(orchestrator, result, &directory, language)
-                    },
-                    directory: directory.clone(),
-                    language,
-                    scope: Ok(InstallScope::Full),
-                    manifests: result
-                        .summary
-                        .manifests
-                        .iter()
-                        .filter(|manifest| {
-                            manifest.language == language
-                                && install_directory(
-                                    manifest,
-                                    monorepo_dirs.as_deref(),
-                                    default_path,
-                                ) == directory
-                        })
-                        .map(|manifest| manifest.path.clone())
-                        .collect(),
-                })
-            })
+        let node_by_dir: HashMap<_, _> = node_audits
+            .iter()
+            .map(|job| (&job.directory, job))
             .collect();
+        let mut jobs: Vec<_> =
+            build_install_map(result, monorepo_dirs, default_path, &mut workspaces)
+                .into_iter()
+                .flat_map(|(directory, languages)| {
+                    let node_by_dir = &node_by_dir;
+                    languages.into_iter().map(move |language| {
+                        if language == Language::Node {
+                            return node_by_dir[&directory].clone();
+                        }
+                        InstallJob {
+                            policy: install_age_policy(orchestrator, result, &directory, language),
+                            directory: directory.clone(),
+                            language,
+                            scope: Ok(InstallScope::Full),
+                            manifests: result
+                                .summary
+                                .manifests
+                                .iter()
+                                .filter(|manifest| {
+                                    manifest.language == language
+                                        && install_directory(
+                                            manifest,
+                                            monorepo_dirs.as_deref(),
+                                            default_path,
+                                        ) == directory
+                                })
+                                .map(|manifest| manifest.path.clone())
+                                .collect(),
+                        }
+                    })
+                })
+                .collect();
         if orchestrator.refresh_lock_requested() {
-            refresh::plan_jobs(&mut jobs, orchestrator, result, &node_audits);
+            refresh::plan_jobs(&mut jobs, orchestrator, result, &node_audits, stopped);
         } else {
             // Node 依存に更新がなくても、pnpm 12 は起動時に自身の解決版を lock に書く。
             // 既存の lock を監査する範囲で、最初の起動も通常の復元対象に含める。
@@ -493,37 +495,13 @@ fn nearest_monorepo_dir(
         .unwrap_or_else(|| fallback.to_path_buf())
 }
 
-fn node_audit_jobs(orchestrator: &Orchestrator, result: &OrchestratorResult) -> Vec<InstallJob> {
-    node_jobs(orchestrator, result)
-        .into_iter()
-        .filter_map(|(job, preflight_error)| preflight_error.is_none().then_some(job))
-        .collect()
-}
-
-/// 事前検査で止めた Node の範囲。監査と install の対象 (`node_audit_jobs`) からは外れるため、
-/// lock の再解決ではここから、止めた理由つきの失敗として結果に残す (owayo/depup#83)。
-fn preflight_stopped_node_jobs(
+/// 事前検査で止めた範囲を通常の監査と install から外し、lock の再解決だけに残す (#83)。
+fn node_jobs(
     orchestrator: &Orchestrator,
     result: &OrchestratorResult,
-) -> Vec<InstallJob> {
-    node_jobs(orchestrator, result)
-        .into_iter()
-        .filter_map(|(mut job, preflight_error)| {
-            let message = preflight_error?;
-            job.scope = Err(format!(
-                "lock refresh was stopped because the pnpm preflight failed: {message}"
-            ));
-            Some(job)
-        })
-        .collect()
-}
-
-/// Node の解決範囲ごとの install 単位と、その範囲を止めた事前検査のエラー。
-fn node_jobs<'a>(
-    orchestrator: &Orchestrator,
-    result: &'a OrchestratorResult,
-) -> Vec<(InstallJob, Option<&'a str>)> {
-    node_scopes(&result.summary.manifests, |directory| {
+    workspaces: &mut NodeWorkspaces,
+) -> (Vec<InstallJob>, Vec<InstallJob>) {
+    node_scopes(workspaces, &result.summary.manifests, |directory| {
         orchestrator.resolved_age_policy_for_language(directory, Language::Node)
     })
     .into_iter()
@@ -536,26 +514,20 @@ fn node_jobs<'a>(
             }
             _ => None,
         });
-        let manifests = result
-            .summary
-            .manifests
-            .iter()
-            .filter(|manifest| {
-                manifest.language == Language::Node
-                    && node_resolution_directory(&manifest.path) == scope.directory
-            })
-            .map(|manifest| manifest.path.clone())
-            .collect();
-        let job = InstallJob {
+        InstallJob {
             directory: scope.directory,
             language: Language::Node,
             policy: scope.policy,
-            scope: Ok(InstallScope::Full),
-            manifests,
-        };
-        (job, preflight_error)
+            scope: match preflight_error {
+                None => Ok(InstallScope::Full),
+                Some(message) => Err(format!(
+                    "lock refresh was stopped because the pnpm preflight failed: {message}"
+                )),
+            },
+            manifests: scope.manifests,
+        }
     })
-    .collect()
+    .partition(|job| job.scope.is_ok())
 }
 
 /// ジョブ作成と復元用ファイルの対応付けで同じ解決単位を使う。
@@ -566,7 +538,6 @@ fn install_directory(
 ) -> PathBuf {
     let parent = manifest.path.parent().unwrap_or(default_path);
     match manifest.language {
-        Language::Node => return node_resolution_directory(&manifest.path),
         // go mod tidy は go.work のディレクトリではなく各モジュールで実行する。
         Language::Go => return parent.to_owned(),
         Language::Python => {
@@ -621,6 +592,7 @@ fn build_install_map(
     result: &OrchestratorResult,
     monorepo_dirs: &Option<Vec<PathBuf>>,
     default_path: &Path,
+    workspaces: &mut NodeWorkspaces,
 ) -> Vec<(PathBuf, Vec<Language>)> {
     let mut dir_langs: HashMap<PathBuf, Vec<Language>> = HashMap::new();
     for manifest in &result.summary.manifests {
@@ -632,7 +604,11 @@ fn build_install_map(
         {
             continue;
         }
-        let directory = install_directory(manifest, monorepo_dirs.as_deref(), default_path);
+        let directory = if manifest.language == Language::Node {
+            workspaces.directory(&manifest.path)
+        } else {
+            install_directory(manifest, monorepo_dirs.as_deref(), default_path)
+        };
         let languages = dir_langs.entry(directory).or_default();
         if !languages.contains(&manifest.language) {
             languages.push(manifest.language);

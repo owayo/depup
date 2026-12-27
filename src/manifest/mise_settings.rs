@@ -82,6 +82,10 @@ impl MiseSettings {
         let Ok(parsed) = toml::from_str::<toml::Value>(content) else {
             return Self::default();
         };
+        Self::from_document(&parsed)
+    }
+
+    pub(crate) fn from_document(parsed: &toml::Value) -> Self {
         let Some(settings) = parsed.get("settings").and_then(|v| v.as_table()) else {
             return Self::default();
         };

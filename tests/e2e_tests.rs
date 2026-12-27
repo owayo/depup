@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
-#[cfg(windows)]
 mod support;
 
 /// Cargo が統合テスト用にコンパイルしたバイナリのパスを取得する
@@ -181,6 +180,105 @@ fn github_actions_is_opt_in_and_checks_root_workflows_and_action_definitions() {
 
 mod dry_run_tests {
     use super::*;
+
+    /// #391: OSV が有効でも、直接依存の比較が不要なら pnpm list を起動しない。
+    #[test]
+    fn unused_osv_baselines_do_not_start_pnpm_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let bin = temp.path().join("bin");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&bin).unwrap();
+        fs::write(project.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        #[cfg(unix)]
+        support::write_script(
+            &bin.join("pnpm"),
+            "#!/bin/sh\necho \"$1\" >> calls\necho '{}'\n",
+            0o755,
+        );
+        #[cfg(windows)]
+        support::write_script(
+            &bin.join("pnpm.cmd"),
+            "@echo off\r\necho %1>>calls\r\necho {}\r\n",
+            0o755,
+        );
+        let manifest = r#"{"dependencies":{"example":"^1.0.0"}}"#;
+        let pinned = r#"{"dependencies":{"example":"1.0.0"}}"#;
+        for (body, flags, npmrc, reason, expected_calls) in [
+            (
+                manifest,
+                vec!["--only", "other"],
+                "",
+                "not_in_only_list",
+                vec![],
+            ),
+            (
+                manifest,
+                vec!["--exclude", "example"],
+                "",
+                "excluded",
+                vec![],
+            ),
+            ("{}", vec![], "", "", vec![]),
+            (pinned, vec![], "", "pinned", vec!["config"]),
+            (
+                manifest,
+                vec![],
+                "registry=https://private.example/\n",
+                "non_public_source",
+                vec!["config"],
+            ),
+            (
+                manifest,
+                vec!["--only", "other"],
+                "minimum-release-age=invalid\n",
+                "error",
+                vec![],
+            ),
+        ] {
+            let calls = project.join("calls");
+            fs::write(&calls, "").unwrap();
+            fs::write(project.join("package.json"), body).unwrap();
+            fs::write(project.join(".npmrc"), npmrc).unwrap();
+            let output = Command::new(get_binary_path())
+                .current_dir(&project)
+                .env("PATH", &bin)
+                .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+                .env("XDG_CONFIG_HOME", temp.path())
+                .args(["--dry-run", "--json", "--verbose", "--node", "--osv"])
+                .args(flags)
+                .output()
+                .unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+            assert_eq!(json["summary"]["updates"], 0, "{json}");
+            let invoked = fs::read_to_string(&calls).unwrap();
+            assert_eq!(
+                invoked.lines().collect::<Vec<_>>(),
+                expected_calls,
+                "{json}"
+            );
+            if reason == "error" {
+                assert_eq!(output.status.code(), Some(2), "{json}");
+                assert!(json["errors"].to_string().contains(".npmrc"), "{json}");
+            } else {
+                assert!(output.status.success(), "{json}");
+                assert_eq!(
+                    json["summary"]["skips"],
+                    usize::from(!reason.is_empty()),
+                    "{json}"
+                );
+                if !reason.is_empty() {
+                    assert!(
+                        json["manifests"][0]["skips"][0]["reason"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with(reason)),
+                        "{json}"
+                    );
+                }
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]

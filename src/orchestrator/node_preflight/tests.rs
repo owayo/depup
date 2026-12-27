@@ -74,6 +74,59 @@ fn write_project(directory: &Path) {
 }
 
 #[tokio::test]
+async fn pnpm_detection_osv_and_overrides_use_the_same_membership() {
+    use crate::manifest::workspace_counts;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages: ['apps/b', 'apps/*']\n",
+    )
+    .unwrap();
+    for name in ["a", "b", "c"] {
+        write_project(&root.join("apps").join(name));
+    }
+    let mut args = crate::cli::CliArgs::parse_from(["depup", "--osv", "--dry-run", "--quiet"]);
+    args.path = root.clone();
+    let orchestrator = Orchestrator::new(args).unwrap();
+    assert!(orchestrator.osv_active() && orchestrator.osv_risk_tradeoff_enabled());
+    let auditor = FakeAuditor::default();
+    auditor.override_settings.lock().unwrap().insert(
+        root.clone(),
+        Ok(crate::pnpm_overrides::PnpmOverrides::for_selectors(&[
+            "example",
+        ])),
+    );
+    workspace_counts::take();
+    let mut workspaces = NodeWorkspaces::default();
+    let detection = workspaces.detect(&root);
+    let result = orchestrator
+        .process_detected(
+            &detection.manifests,
+            &mut Progress::new(false),
+            workspaces,
+            &auditor,
+            &crate::cargo_scope::SystemCargoScopeResolver,
+        )
+        .await;
+    assert_eq!(workspace_counts::take().expansions, 1);
+    assert_eq!(
+        auditor.override_calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&root)
+    );
+    assert_eq!(result.summary.total_skips(), 3);
+    assert_eq!(
+        result
+            .summary
+            .by_language(Language::Node)
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>(),
+        ["b", "a", "c"].map(|name| root.join("apps").join(name).join("package.json"))
+    );
+}
+
+#[tokio::test]
 async fn pnpm_overrides_are_cached_per_workspace_and_protect_dry_run_without_age() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -179,6 +232,89 @@ async fn pnpm_override_queries_respect_package_filters() {
 
 fn lock(directory: &Path) {
     std::fs::write(directory.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+}
+
+#[tokio::test]
+async fn selected_member_keeps_osv_baseline_when_other_dependencies_are_filtered() {
+    use crate::domain::{SkipReason, UpdateResult};
+    use crate::osv::{OsvCheck, OsvChecker};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let member = root.join("apps/web");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(root.join("pnpm-workspace.yaml"), "packages: ['apps/*']\n").unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"dependencies":{"root-only":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"dependencies":{"another":"^1.0.0","example":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    lock(&root);
+    let mut args = crate::cli::CliArgs::parse_from([
+        "depup",
+        "--osv",
+        "--dry-run",
+        "--quiet",
+        "--only",
+        "example",
+    ]);
+    args.path = root.clone();
+    let mut orchestrator = Orchestrator::new(args).unwrap();
+    // lock の版に問題があれば、それより古い候補は再選択でも採用しない。
+    orchestrator.osv_checker = Some(OsvChecker::mock(&[
+        ("1.3.0", Ok(OsvCheck::Vulnerable(vec!["TEST".into()]))),
+        ("1.2.0", Ok(OsvCheck::Safe)),
+        ("1.1.0", Ok(OsvCheck::Safe)),
+        ("1.0.0", Ok(OsvCheck::Safe)),
+    ]));
+    let published = orchestrator.evaluated_at - chrono::Duration::days(60);
+    orchestrator.versions.cache.lock().await.insert(
+        (Language::Node, "example".into()),
+        ["1.0.0", "1.1.0", "1.2.0"]
+            .map(|v| VersionInfo::new(v, published))
+            .into(),
+    );
+    let mut snapshot = crate::node_lock::LockSnapshot::default();
+    let package = ("example".to_owned(), "1.3.0".to_owned());
+    snapshot.packages.insert(package.clone());
+    snapshot.direct_edges.insert(
+        member.canonicalize().unwrap(),
+        BTreeMap::from([("example".into(), package)]),
+    );
+    orchestrator
+        .node_baselines
+        .entry(&root)
+        .set(Ok(snapshot))
+        .unwrap();
+    let result = run(&orchestrator, &[&root], &FakeAuditor::default()).await;
+    assert!(
+        result.errors.iter().all(OrchestratorError::is_warning),
+        "{:?}",
+        result.errors
+    );
+    assert_eq!(result.summary.total_updates(), 0);
+    assert_eq!(result.summary.total_skips(), 3);
+    let reasons: Vec<_> = result
+        .summary
+        .all_skips()
+        .map(|result| {
+            let UpdateResult::Skip { reason, .. } = result else {
+                unreachable!()
+            };
+            reason
+        })
+        .collect();
+    assert!(
+        matches!(&reasons[..], [
+        SkipReason::NotInOnlyList, SkipReason::NotInOnlyList, SkipReason::KnownVulnerabilities(report)
+    ] if report.skipped_versions.len() == 2),
+        "{reasons:?}"
+    );
 }
 
 fn violation(orchestrator: &Orchestrator) -> NodeLockAuditResult {
@@ -553,7 +689,8 @@ async fn policy_resolution_error_is_a_preflight_failure() {
     );
     let blocked = preflight(
         &result.summary,
-        &ScopeContext {
+        &mut ScopeContext {
+            node: NodeWorkspaces::default(),
             manifests: &detect_manifests(temp.path()),
             cargo: &membership,
         },

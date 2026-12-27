@@ -43,6 +43,39 @@ fn invalid_baseline_is_not_treated_as_a_new_lock() {
 }
 
 #[test]
+fn pnpm_jobs_reuse_groups_in_summary_order_and_recheck_after_a_lock_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut args = CliArgs::parse_from(["depup", "--no-age"]);
+    args.path = root.clone();
+    let orchestrator = Orchestrator::new(args).unwrap();
+    std::fs::write(root.join("pnpm-workspace.yaml"), "packages: ['apps/*']\n").unwrap();
+    let paths = ["b", "a"].map(|name| {
+        let dir = root.join("apps").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("package.json");
+        std::fs::write(&path, "{}").unwrap();
+        path
+    });
+    let mut result = result_with_update(paths[0].clone(), Language::Node);
+    result
+        .summary
+        .add_manifest(ManifestUpdateResult::new(&paths[1], Language::Node));
+    crate::manifest::workspace_counts::take();
+    let plan = InstallPlan::new(&orchestrator, &result, &None, &root);
+    assert_eq!(crate::manifest::workspace_counts::take().expansions, 1);
+    assert_eq!(plan.jobs.len(), 1);
+    assert_eq!(plan.jobs[0].manifests, paths);
+    assert_eq!(plan.node_audits[0].manifests, paths);
+
+    std::fs::write(root.join("apps/a/package-lock.json"), "{}").unwrap();
+    let plan = InstallPlan::new(&orchestrator, &result, &None, &root);
+    assert_eq!(plan.node_audits.len(), 2);
+    assert_eq!(plan.jobs[0].manifests, paths[..1]);
+    assert_eq!(plan.node_audits[1].manifests, paths[1..]);
+}
+
+#[test]
 fn unchanged_node_workspace_uses_all_members_strictest_age() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -196,7 +229,7 @@ fn test_build_install_map_uses_nested_monorepo_dir() {
     let result = result_with_update(app.join("package.json"), Language::Node);
     let dirs = Some(vec![root.clone(), app.clone()]);
 
-    let install_map = build_install_map(&result, &dirs, &root);
+    let install_map = build_install_map(&result, &dirs, &root, &mut NodeWorkspaces::default());
 
     assert_eq!(install_map.len(), 1);
     assert_eq!(install_map[0].0, app);
@@ -242,7 +275,7 @@ fn build_install_map_skips_manifest_whose_updates_all_failed() {
     let root = PathBuf::from("/repo");
     let result = result_with_failed_update(root.join("Cargo.toml"), Language::Rust);
 
-    assert!(build_install_map(&result, &None, &root).is_empty());
+    assert!(build_install_map(&result, &None, &root, &mut NodeWorkspaces::default()).is_empty());
 }
 
 #[test]

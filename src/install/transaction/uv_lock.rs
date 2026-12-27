@@ -174,9 +174,12 @@ impl Normalization {
         } else {
             BTreeSet::new()
         };
-        orchestrator
+        for warning in orchestrator
             .prepare_pypi(&mut policy.exemptions, cutoff, names, true)
-            .await;
+            .await
+        {
+            eprintln!("{warning}");
+        }
         for (name, releases) in &policy.exemptions.pypi {
             let mut allowed = BTreeMap::new();
             let mut latest = cutoff;

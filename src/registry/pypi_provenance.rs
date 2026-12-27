@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PypiReleases(pub BTreeMap<String, Release>);
 
+/// 公開者の照合前の配布ファイル。重複した URL も含め、全ファイルを照合するまで残す。
+pub(crate) struct PypiMetadata(BTreeMap<String, Vec<File>>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Release {
     pub files: BTreeMap<String, (String, DateTime<Utc>)>,
@@ -115,6 +118,7 @@ fn trusted_repository<'a>(provenance: &'a Value, filename: &str, hash: &str) -> 
 
 async fn publisher(
     client: &HttpClient,
+    requests: &tokio::sync::Semaphore,
     name: &str,
     version: &str,
     files: &[File],
@@ -125,6 +129,7 @@ async fn publisher(
                 "https://pypi.org/integrity/{name}/{version}/{}/provenance",
                 file.filename
             );
+            let _permit = requests.acquire().await.unwrap();
             let value: Value = json(client, &url, name).await?;
             trusted_repository(&value, &file.filename, &file.digests.sha256)
                 .map(str::to_ascii_lowercase)
@@ -139,37 +144,32 @@ async fn publisher(
     Some(repository)
 }
 
-impl PypiReleases {
+impl PypiMetadata {
     pub async fn fetch(
         client: &HttpClient,
+        registry: &str,
         name: &str,
-        cutoff: DateTime<Utc>,
         now: DateTime<Utc>,
-        verify: bool,
         cache: Option<&crate::update::owners::OwnerCache>,
     ) -> Option<(Self, Vec<VersionInfo>)> {
         if !super::is_valid_pypi_package_name(name) {
             return None;
         }
         let metadata: Metadata =
-            json(client, &format!("https://pypi.org/pypi/{name}/json"), name).await?;
+            json(client, &format!("{registry}/pypi/{name}/json"), name).await?;
         if crate::manifest::normalize_python_package_name(&metadata.info.name) != name {
             return None;
         }
         if let Some(cache) = cache {
             cache.record(Source::Pypi, name, super::owners::pypi(&metadata.ownership));
         }
-        Self::from_releases(client, name, metadata.releases, cutoff, now, verify).await
+        Some(Self::from_releases(metadata.releases, now))
     }
 
-    async fn from_releases(
-        client: &HttpClient,
-        name: &str,
+    fn from_releases(
         raw: BTreeMap<String, Vec<File>>,
-        cutoff: DateTime<Utc>,
         now: DateTime<Utc>,
-        verify: bool,
-    ) -> Option<(Self, Vec<VersionInfo>)> {
+    ) -> (Self, Vec<VersionInfo>) {
         let mut releases = BTreeMap::new();
         let mut versions = Vec::new();
         for (version, mut files) in raw {
@@ -204,21 +204,49 @@ impl PypiReleases {
             {
                 continue;
             }
-            let publisher = if verify && latest > cutoff {
-                publisher(client, name, &version, &files).await
+            releases.insert(version, files);
+        }
+        VersionInfo::sort_registry_versions(&mut versions);
+        (Self(releases), versions)
+    }
+
+    pub(crate) async fn releases(
+        &self,
+        client: &HttpClient,
+        requests: &tokio::sync::Semaphore,
+        name: &str,
+        verify_after: Option<DateTime<Utc>>,
+    ) -> PypiReleases {
+        let mut releases = BTreeMap::new();
+        for (version, files) in &self.0 {
+            let publisher = if verify_after.is_some_and(|cutoff| {
+                files
+                    .iter()
+                    .any(|file| file.upload_time_iso_8601 > Some(cutoff))
+            }) {
+                publisher(client, requests, name, version, files).await
             } else {
                 None
             };
             let files = files
-                .into_iter()
-                .map(|f| Some((f.url, (f.digests.sha256, f.upload_time_iso_8601?))))
-                .collect::<Option<_>>()?;
-            releases.insert(version, Release { files, publisher });
+                .iter()
+                .map(|f| {
+                    (
+                        f.url.clone(),
+                        (
+                            f.digests.sha256.clone(),
+                            f.upload_time_iso_8601.expect("validated upload time"),
+                        ),
+                    )
+                })
+                .collect();
+            releases.insert(version.clone(), Release { files, publisher });
         }
-        VersionInfo::sort_registry_versions(&mut versions);
-        Some((Self(releases), versions))
+        PypiReleases(releases)
     }
+}
 
+impl PypiReleases {
     pub fn exemption(
         &self,
         rules: &AgeExemptions,
@@ -283,16 +311,15 @@ mod tests {
         }))
         .unwrap();
         let now = "2025-03-01T00:00:00Z".parse().unwrap();
-        let (releases, versions) = PypiReleases::from_releases(
-            &HttpClient::new().unwrap(),
-            "sample",
-            raw,
-            now,
-            now,
-            false,
-        )
-        .await
-        .unwrap();
+        let (metadata, versions) = PypiMetadata::from_releases(raw, now);
+        let releases = metadata
+            .releases(
+                &HttpClient::new().unwrap(),
+                &tokio::sync::Semaphore::new(1),
+                "sample",
+                None,
+            )
+            .await;
 
         let latest = wheel.parse::<DateTime<Utc>>().unwrap();
         let dates: Vec<_> = versions

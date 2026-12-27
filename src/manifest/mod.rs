@@ -43,10 +43,12 @@ pub use cargo_lock::{
 pub(crate) use cargo_lock::{GitBaseline, git_baseline, parse_dependency_ref, parse_git_source};
 pub use cargo_toml::{CargoResolutionKeys, CargoTomlParser, cargo_resolution_keys};
 pub use composer_json::ComposerJsonParser;
-pub(crate) use detector::strip_gradle_comments;
+#[cfg(test)]
+pub(crate) use detector::workspace_counts;
 pub use detector::{
     ManifestDetection, ManifestFile, ManifestInfo, detect_manifests, detect_manifests_with_warnings,
 };
+pub(crate) use detector::{detect_node_manifests, strip_gradle_comments};
 pub use gemfile::GemfileParser;
 pub use go_mod::GoModParser;
 pub use gradle::{GradleFile, GradleParser, GradleVersionCatalogParser, GradleWrapperParser};

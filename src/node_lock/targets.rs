@@ -27,9 +27,11 @@ fn evaluate_targets(
     let directory = directory
         .canonicalize()
         .unwrap_or_else(|_| directory.to_path_buf());
-    for manifest in summary.by_language(Language::Node).filter(|manifest| {
-        crate::node_scope::node_resolution_directory(&manifest.path) == directory
-    }) {
+    let mut workspaces = crate::node_scope::NodeWorkspaces::default();
+    for manifest in summary
+        .by_language(Language::Node)
+        .filter(|manifest| workspaces.directory(&manifest.path) == directory)
+    {
         let importer = manifest
             .path
             .parent()

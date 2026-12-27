@@ -88,11 +88,15 @@ async fn locked(path: &Path) -> Result<(Packages, Option<Graph>), String> {
         .map(|(_, packages)| (packages, None))
 }
 
-fn lock_path(info: &ManifestInfo, boundary: &Path) -> Option<PathBuf> {
+fn lock_path(
+    info: &ManifestInfo,
+    boundary: &Path,
+    workspaces: &mut NodeWorkspaces,
+) -> Option<PathBuf> {
     match info.language {
         Language::Rust => find_cargo_lock_upward(info.path.parent()?, boundary),
         Language::Node => {
-            let dir = crate::node_scope::node_resolution_directory(&info.path);
+            let dir = workspaces.directory(&info.path);
             let (_, manager) =
                 SystemPackageManager::new().resolve_package_manager(Language::Node, &dir)?;
             audited_lockfile(&dir,manager).filter(|p| !matches!(p.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
@@ -174,8 +178,9 @@ impl Orchestrator {
             return report;
         };
         let mut manifests = vec![];
+        let mut workspaces = NodeWorkspaces::default();
         for directory in directories {
-            let detection = detect_manifests_with_warnings(directory);
+            let detection = workspaces.detect(directory);
             report.errors.extend(detection.warnings);
             manifests.extend(
                 detection
@@ -202,7 +207,7 @@ impl Orchestrator {
         for manifest in parsed {
             let info = manifest.info;
             let source = RegistrySources::for_manifest(info, &self.args.path);
-            if let Some(path) = lock_path(info, &self.rust_lock_boundary()) {
+            if let Some(path) = lock_path(info, &self.rust_lock_boundary(), &mut workspaces) {
                 if info.language == Language::Rust {
                     direct.entry(path.clone()).or_default().extend(
                         manifest
