@@ -109,33 +109,36 @@ impl LockGraph {
     /// 依存元を先にしてパッケージIDを並べる。無関係なIDの順序も固定し、
     /// 不正な循環は残りの先頭IDで切る。
     pub(crate) fn dependents_first(&self, keys: &[PackageKey]) -> Vec<PackageKey> {
-        let mut remaining: BTreeSet<_> = keys.iter().cloned().collect();
-        let below: BTreeMap<_, _> = remaining
-            .iter()
-            .map(|key| {
-                (
-                    key.clone(),
-                    self.reachable(key)
-                        .intersection(&remaining)
-                        .cloned()
-                        .collect::<BTreeSet<_>>(),
-                )
-            })
-            .collect();
-        let mut order = Vec::with_capacity(remaining.len());
-        while !remaining.is_empty() {
-            let next = remaining
-                .iter()
-                .find(|key| {
-                    !remaining
-                        .iter()
-                        .any(|other| other != *key && below[other].contains(*key))
-                })
-                .or_else(|| remaining.first())
-                .unwrap()
-                .clone();
+        // 添字の順が従来の (名前, 版) の辞書順になる。到達先ごとの文字列は保持しない。
+        let mut keys: Vec<_> = keys.iter().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut below = vec![Vec::new(); keys.len()];
+        let mut parents = vec![0_usize; keys.len()];
+        for (from, key) in keys.iter().enumerate() {
+            // 対象外の頂点を通る経路も含め、同じ依存元からは 1 回だけ数える。
+            for dependency in self.reachable(key) {
+                if let Ok(to) = keys.binary_search(&&dependency) {
+                    below[from].push(to);
+                    parents[to] += 1;
+                }
+            }
+        }
+
+        let mut remaining: BTreeSet<_> = (0..keys.len()).collect();
+        let mut ready: BTreeSet<_> = (0..keys.len()).filter(|&i| parents[i] == 0).collect();
+        let mut order = Vec::with_capacity(keys.len());
+        while let Some(&first) = remaining.first() {
+            let next = ready.pop_first().unwrap_or(first);
             remaining.remove(&next);
-            order.push(next);
+            order.push(keys[next].clone());
+            for &to in &below[next] {
+                parents[to] -= 1;
+                // 循環を切るため先に出力した頂点を再び候補に入れない。
+                if parents[to] == 0 && remaining.contains(&to) {
+                    ready.insert(to);
+                }
+            }
         }
         order
     }
@@ -258,6 +261,70 @@ mod tests {
 
     fn key(name: &str, version: &str) -> PackageKey {
         (name.to_string(), version.to_string())
+    }
+
+    // 変更前と同じく、出力のたびに残りの依存元を全探索する比較用の手順。
+    fn order_by_scan(graph: &LockGraph, keys: &[PackageKey]) -> Vec<PackageKey> {
+        let mut remaining: BTreeSet<_> = keys.iter().collect();
+        let below: BTreeMap<_, _> = remaining
+            .iter()
+            .map(|&key| (key, graph.reachable(key)))
+            .collect();
+        let mut order = Vec::new();
+        while let Some(&first) = remaining.first() {
+            let next = remaining
+                .iter()
+                .copied()
+                .find(|&key| {
+                    !remaining
+                        .iter()
+                        .any(|&other| other != key && below[other].contains(key))
+                })
+                .unwrap_or(first);
+            remaining.remove(next);
+            order.push(next.clone());
+        }
+        order
+    }
+
+    #[test]
+    fn dependent_order_matches_scan_for_every_four_node_graph() {
+        // 自己辺のない 4,096 通り。鎖、ダイヤモンド、循環、独立成分と対象外の中継点を含む。
+        let nodes = ["d", "c", "b", "a"].map(|name| key(name, "1.0.0"));
+        let edges: Vec<_> = nodes
+            .iter()
+            .flat_map(|from| {
+                nodes
+                    .iter()
+                    .filter(move |&to| to != from)
+                    .map(move |to| (from, to))
+            })
+            .collect();
+        for mask in 0..1 << edges.len() {
+            let mut graph = LockGraph::default();
+            for (i, &(from, to)) in edges.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    graph
+                        .dependencies
+                        .entry(from.clone())
+                        .or_default()
+                        .insert(to.clone());
+                }
+            }
+            for selected in 1..1 << nodes.len() {
+                let group: Vec<_> = nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| selected & (1 << i) != 0)
+                    .map(|(_, key)| key.clone())
+                    .collect();
+                assert_eq!(
+                    graph.dependents_first(&group),
+                    order_by_scan(&graph, &group),
+                    "edges={mask:b}, selected={selected:b}"
+                );
+            }
+        }
     }
 
     #[test]
