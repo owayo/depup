@@ -61,7 +61,101 @@ pub(crate) fn osv_packages(snapshot: &LockSnapshot) -> Result<BTreeSet<(String, 
 }
 
 /// 更新前の OSV 比較専用。書き込み後の監査には使い回さない。
-pub(crate) type BaselineCache = tokio::sync::Mutex<BTreeMap<PathBuf, Result<LockSnapshot, String>>>;
+#[derive(Default)]
+pub(crate) struct BaselineCache {
+    pnpm: tokio::sync::Mutex<BTreeMap<PathBuf, Result<LockSnapshot, String>>>,
+    npm: tokio::sync::Mutex<NpmBaselines>,
+}
+
+#[derive(Default)]
+struct NpmBaselines {
+    by_root: BTreeMap<PathBuf, NpmBaseline>,
+    #[cfg(test)]
+    parses: usize,
+    #[cfg(test)]
+    validations: usize,
+}
+
+struct NpmBaseline {
+    inputs: NpmInputs,
+    packages: Result<serde_json::Map<String, Value>, String>,
+}
+
+/// 同じルートでも shrinkwrap の有無で採用する lock が変わる。
+/// 必須依存の検証に使ったルートの package.json もバイト列で照合する。
+#[derive(PartialEq)]
+struct NpmInputs {
+    lock_name: &'static str,
+    lock: Vec<u8>,
+    manifest: Vec<u8>,
+}
+
+impl NpmInputs {
+    fn read(root: &Path) -> Result<Self, String> {
+        let lock_name = npm_lock_name(root);
+        Ok(Self {
+            lock_name,
+            lock: std::fs::read(root.join(lock_name)).map_err(|error| error.to_string())?,
+            manifest: std::fs::read(root.join("package.json"))
+                .map_err(|error| error.to_string())?,
+        })
+    }
+}
+
+impl NpmBaselines {
+    fn parse(&mut self, inputs: &NpmInputs) -> Result<serde_json::Map<String, Value>, String> {
+        #[cfg(test)]
+        {
+            self.parses += 1;
+        }
+        let mut lock: Value =
+            serde_json::from_slice(&inputs.lock).map_err(|error| error.to_string())?;
+        parse_npm_snapshot(&lock)?;
+        #[cfg(test)]
+        {
+            self.validations += 1;
+        }
+        verify_npm_dependencies(&inputs.manifest, &lock)?;
+        let Value::Object(packages) = lock["packages"].take() else {
+            return Err("invalid npm lock".into());
+        };
+        Ok(packages)
+    }
+
+    fn direct(
+        &mut self,
+        root: &Path,
+        inputs: NpmInputs,
+        manifest: &Path,
+        issuer: &str,
+    ) -> Result<BTreeMap<String, (String, String)>, String> {
+        if self
+            .by_root
+            .get(root)
+            .is_none_or(|entry| entry.inputs != inputs)
+        {
+            // 壊れた lock も同じ内容の間はメンバーごとに検証し直さない。
+            let packages = self.parse(&inputs);
+            self.by_root
+                .insert(root.to_owned(), NpmBaseline { inputs, packages });
+        }
+        let entry = &self.by_root[root];
+        let packages = entry.packages.as_ref().map_err(Clone::clone)?;
+        let member;
+        let bytes = if issuer.is_empty() {
+            &entry.inputs.manifest
+        } else {
+            member = std::fs::read(manifest).map_err(|error| error.to_string())?;
+            &member
+        };
+        let result = npm_direct_dependencies(bytes, issuer, packages)?;
+        if !NpmInputs::read(root).is_ok_and(|after| after == entry.inputs) {
+            self.by_root.remove(root);
+            return Err("npm lock or package.json changed while reading OSV baseline".into());
+        }
+        Ok(result)
+    }
+}
 
 pub(crate) async fn osv_direct_baselines(
     manifest: &Path,
@@ -81,7 +175,7 @@ async fn read_direct(
         .map(|(_, manager)| manager);
     if manager == Some("pnpm") && directory.join("pnpm-lock.yaml").is_file() {
         // マニフェストを書き換える前の比較なので、起動時の PATH の pnpm で読む。
-        let mut snapshots = cache.lock().await;
+        let mut snapshots = cache.pnpm.lock().await;
         let entry = match snapshots.entry(directory.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
@@ -110,27 +204,26 @@ async fn read_direct(
     if manager != Some("npm") {
         return Ok(BTreeMap::new());
     }
-    let path = directory.join(npm_lock_name(&directory));
-    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-    let lock: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    let _ = parse_npm_snapshot(&lock)?;
-    verify_npm_manifest_dependencies(&directory, &lock)?;
-    let packages = lock
-        .get("packages")
-        .and_then(Value::as_object)
-        .ok_or("invalid npm lock")?;
     let parent = parent.canonicalize().map_err(|error| error.to_string())?;
     let root = directory
         .canonicalize()
         .map_err(|error| error.to_string())?;
     let issuer = parent
-        .strip_prefix(root)
+        .strip_prefix(&root)
         .map_err(|error| error.to_string())?
         .to_str()
         .ok_or("invalid importer path")?
         .replace('\\', "/");
-    let manifest = std::fs::read(manifest).map_err(|error| error.to_string())?;
-    let manifest: Value = serde_json::from_slice(crate::manifest::strip_utf8_bom_bytes(&manifest))
+    let mut baselines = cache.npm.lock().await;
+    baselines.direct(&root, NpmInputs::read(&root)?, manifest, &issuer)
+}
+
+fn npm_direct_dependencies(
+    manifest: &[u8],
+    issuer: &str,
+    packages: &serde_json::Map<String, Value>,
+) -> Result<BTreeMap<String, (String, String)>, String> {
+    let manifest: Value = serde_json::from_slice(crate::manifest::strip_utf8_bom_bytes(manifest))
         .map_err(|error| error.to_string())?;
     let mut result = BTreeMap::new();
     for section in ["dependencies", "devDependencies", "optionalDependencies"] {
@@ -140,7 +233,7 @@ async fn read_direct(
             .into_iter()
             .flatten()
         {
-            if let Some(record) = resolve_npm_dependency(&issuer, key, packages) {
+            if let Some(record) = resolve_npm_dependency(issuer, key, packages) {
                 let mut snapshot = LockSnapshot::default();
                 collect_package(&mut snapshot, key, record);
                 if snapshot.unverified.is_empty() && snapshot.packages.len() == 1 {
@@ -148,9 +241,6 @@ async fn read_direct(
                 }
             }
         }
-    }
-    if std::fs::read(path).map_err(|error| error.to_string())? != bytes {
-        return Err("npm lock changed while reading OSV baseline".into());
     }
     Ok(result)
 }
@@ -192,6 +282,146 @@ fi
             if let Ok((_, packages)) = result {
                 assert!(packages.contains(&("example".into(), "1.0.0".into())));
             }
+        }
+    }
+
+    fn npm_alias(version: &str) -> Value {
+        serde_json::json!({
+            "name": "real",
+            "version": version,
+            "resolved": format!("https://registry.npmjs.org/real/-/real-{version}.tgz"),
+        })
+    }
+
+    #[tokio::test]
+    async fn npm_workspace_validates_once_and_resolves_each_importer() {
+        for count in [1, 10, 50] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::write(
+                root.join("package.json"),
+                r#"{"workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+            let member = serde_json::json!({
+                "dependencies":{"alias":"npm:real@^1", "local":"file:../local"}
+            });
+            let mut lock = serde_json::json!({"lockfileVersion":3,"packages":{
+                "":{},
+                "node_modules/alias":npm_alias("1.0.0"),
+                "node_modules/local":{"link":true,"resolved":"packages/local"},
+                "packages/local":{"name":"local","version":"1.0.0"}
+            }});
+            let mut config = String::new();
+            for i in 0..count {
+                let path = format!("packages/member-{i}");
+                config.push_str(&format!("{path}\n"));
+                std::fs::create_dir_all(root.join(&path)).unwrap();
+                std::fs::write(root.join(&path).join("package.json"), member.to_string()).unwrap();
+                lock["packages"][&path] = member.clone();
+                if i % 2 == 0 {
+                    lock["packages"][format!("{path}/node_modules/alias")] = npm_alias("1.1.0");
+                }
+            }
+            std::fs::write(root.join(".depup"), config).unwrap();
+            std::fs::write(root.join("package-lock.json"), lock.to_string()).unwrap();
+            let config = crate::config::DepupConfig::from_dir(root).unwrap();
+            assert_eq!(config.directories.len(), count);
+            let cache = BaselineCache::default();
+            for (i, dir) in config.directories.iter().enumerate() {
+                let result = osv_direct_baselines(&dir.join("package.json"), &cache).await;
+                let version = if i % 2 == 0 { "1.1.0" } else { "1.0.0" };
+                assert_eq!(result.len(), 1, "{result:?}");
+                assert_eq!(result["alias"], ("real".into(), version.into()));
+            }
+            let npm = cache.npm.lock().await;
+            assert_eq!((npm.parses, npm.validations), (1, 1), "{count} members");
+        }
+    }
+
+    #[tokio::test]
+    async fn npm_baseline_rechecks_changed_locks_and_root_requirements() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manifest = root.join("package.json");
+        let lock = root.join("package-lock.json");
+        let shrinkwrap = root.join("npm-shrinkwrap.json");
+        let original = r#"{"dependencies":{"alias":"npm:real@^1"}}"#;
+        let json = |version| {
+            serde_json::json!({"lockfileVersion":2,"packages":{
+                "":{}, "node_modules/alias":npm_alias(version)
+            }})
+            .to_string()
+        };
+        let cache = BaselineCache::default();
+        std::fs::write(&manifest, original).unwrap();
+        std::fs::write(&lock, json("1.0.0")).unwrap();
+        assert_eq!(
+            osv_direct_baselines(&manifest, &cache).await["alias"].1,
+            "1.0.0"
+        );
+        std::fs::write(&lock, json("1.1.0")).unwrap();
+        assert_eq!(
+            osv_direct_baselines(&manifest, &cache).await["alias"].1,
+            "1.1.0"
+        );
+        std::fs::write(&shrinkwrap, "{").unwrap();
+        for _ in 0..2 {
+            assert!(osv_direct_baselines(&manifest, &cache).await.is_empty());
+        }
+        std::fs::write(&shrinkwrap, json("1.2.0")).unwrap();
+        assert_eq!(
+            osv_direct_baselines(&manifest, &cache).await["alias"].1,
+            "1.2.0"
+        );
+        std::fs::write(
+            &manifest,
+            r#"{"dependencies":{"alias":"npm:real@^1","missing":"1"}}"#,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(osv_direct_baselines(&manifest, &cache).await.is_empty());
+        }
+        std::fs::write(&manifest, original).unwrap();
+        assert_eq!(
+            osv_direct_baselines(&manifest, &cache).await["alias"].1,
+            "1.2.0"
+        );
+        let npm = cache.npm.lock().await;
+        assert_eq!((npm.parses, npm.validations), (6, 5));
+    }
+
+    #[test]
+    fn npm_baseline_discards_changes_during_a_read_even_on_cache_hits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manifest = root.join("package.json");
+        let lock = root.join("package-lock.json");
+        let content = serde_json::json!({"lockfileVersion":3,"packages":{
+            "":{}, "node_modules/alias":npm_alias("1.0.0")
+        }})
+        .to_string();
+        for change in ["lock", "manifest", "shrinkwrap"] {
+            std::fs::write(&manifest, r#"{"dependencies":{"alias":"npm:real@^1"}}"#).unwrap();
+            std::fs::write(&lock, &content).unwrap();
+            let mut cache = NpmBaselines::default();
+            let read = || NpmInputs::read(root).unwrap();
+            assert_eq!(
+                cache.direct(root, read(), &manifest, "").unwrap()["alias"].1,
+                "1.0.0"
+            );
+            let before = read();
+            match change {
+                "lock" => std::fs::write(&lock, content.replace("1.0.0", "1.1.0")),
+                "manifest" => std::fs::write(&manifest, "{}"),
+                _ => std::fs::write(root.join("npm-shrinkwrap.json"), &content),
+            }
+            .unwrap();
+            assert!(
+                cache.direct(root, before, &manifest, "").is_err(),
+                "{change}"
+            );
+            assert!(cache.by_root.is_empty());
         }
     }
 
