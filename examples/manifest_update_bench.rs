@@ -1,8 +1,14 @@
-//! ネットワークとファイル I/O を除いたマニフェスト更新の計測。
+//! マニフェスト更新の計測。既定ではネットワークとファイル I/O を除く。
 //! `mise exec -- cargo run --release --locked --example manifest_update_bench -- 1000 7`
-//! Cargo の各宣言形式は末尾に `cargo` を付けて選ぶ。
+//! Cargo の各宣言形式は末尾に cargo を付けて選ぶ。
+//! 1000 1 writer で 1,000 依存のうち 1・100・1,000 件の更新を保存まで 1 回ずつ測る。
 
-use depup::manifest::{CargoTomlParser, ComposerJsonParser, ManifestParser, PackageJsonParser};
+use depup::domain::{Dependency, Language, ManifestUpdateResult, UpdateResult};
+use depup::error::ManifestError;
+use depup::manifest::{
+    CargoTomlParser, ComposerJsonParser, ManifestParser, ManifestWriter, PackageJsonParser,
+    PyprojectTomlParser, VersionEdits,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -191,9 +197,128 @@ fn cargo_cases(iterations: usize, samples: usize) {
     }
 }
 
+/// 同じ入力とビルドで単件更新と一括更新を比較する。全文解析回数は依存一覧の解析と、
+/// 書き換えのために文書全体から宣言位置を探した回数の合計。
+struct WriterParser<'a> {
+    parser: &'a dyn ManifestParser,
+    batch: bool,
+    scans: std::cell::Cell<usize>,
+}
+
+impl ManifestParser for WriterParser<'_> {
+    fn parse(&self, content: &str) -> Result<Vec<Dependency>, ManifestError> {
+        self.scans.set(self.scans.get() + 1);
+        self.parser.parse(content)
+    }
+
+    fn language(&self) -> Language {
+        self.parser.language()
+    }
+
+    fn update_version(
+        &self,
+        content: &str,
+        package: &str,
+        version: &str,
+    ) -> Result<String, ManifestError> {
+        self.scans.set(self.scans.get() + 1);
+        self.parser.update_version(content, package, version)
+    }
+
+    fn version_edits(&self, content: &str, updates: &[(&str, &str)]) -> Option<Vec<VersionEdits>> {
+        if !self.batch {
+            return None;
+        }
+        self.scans.set(self.scans.get() + 1);
+        self.parser.version_edits(content, updates)
+    }
+}
+
+fn writer_cases(count: usize, samples: usize) {
+    use std::fmt::Write;
+    let dir = tempfile::tempdir().unwrap();
+    println!("file,dependencies,updates,mode,sample,ns,allocations,allocated_bytes,scans");
+    let formats: &[(&str, &dyn ManifestParser)] = &[
+        ("package.json", &PackageJsonParser),
+        ("composer.json", &ComposerJsonParser),
+        ("pyproject.toml", &PyprojectTomlParser),
+    ];
+    for &(file, parser) in formats {
+        let path = dir.path().join(file);
+        let source = if parser.language() == Language::Python {
+            let mut text = String::from("[project]\r\ndependencies = [\r\n");
+            for index in 0..count {
+                write!(text, "  'pkg-{index:04}>=1.0.0',\r\n").unwrap();
+            }
+            text.push_str("]\r\n");
+            text
+        } else {
+            let section = if parser.language() == Language::Node {
+                "dependencies"
+            } else {
+                "require"
+            };
+            fixture(count, section, false).0
+        };
+        let dependencies = parser.parse(&source).unwrap();
+        assert_eq!(dependencies.len(), count);
+        for changes in [1, 100, 1_000].into_iter().filter(|&n| n <= count) {
+            let mut manifest = ManifestUpdateResult::new(&path, parser.language());
+            for dependency in dependencies.iter().take(changes) {
+                manifest.add_result(UpdateResult::update(dependency.clone(), "2.3.4"));
+            }
+            // JSON の overrides は依存セクションの外なので元のまま。
+            let start = match parser.language() {
+                Language::Node => source.find(r#""dependencies":"#).unwrap(),
+                Language::Php => source.find(r#""require":"#).unwrap(),
+                _ => 0,
+            };
+            let expected = format!(
+                "{}{}",
+                &source[..start],
+                source[start..].replacen("1.0.0", "2.3.4", changes)
+            );
+            for sample in 1..=samples {
+                for batch in [sample % 2 == 0, sample % 2 != 0] {
+                    let measured = WriterParser {
+                        parser,
+                        batch,
+                        scans: Default::default(),
+                    };
+                    std::fs::write(&path, &source).unwrap();
+                    ALLOCATIONS.store(0, Ordering::Relaxed);
+                    ALLOCATED_BYTES.store(0, Ordering::Relaxed);
+                    COUNTING.store(true, Ordering::Relaxed);
+                    let started = Instant::now();
+                    let result = ManifestWriter::new(false)
+                        .apply_updates(&manifest, &measured)
+                        .unwrap();
+                    let ns = started.elapsed().as_nanos();
+                    COUNTING.store(false, Ordering::Relaxed);
+                    assert_eq!(result.updates_applied, changes);
+                    assert!(result.errors.is_empty());
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+                    let mode = if batch { "batch" } else { "sequential" };
+                    let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+                    let bytes = ALLOCATED_BYTES.load(Ordering::Relaxed);
+                    let scans = measured.scans.get();
+                    assert_eq!(scans, if batch { 2 } else { 1 + changes });
+                    println!(
+                        "{file},{count},{changes},{mode},{sample},{ns},{allocations},{bytes},{scans}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     let iterations = positive_argument(1, 1000);
     let samples = positive_argument(2, 7);
+    if std::env::args().nth(3).as_deref() == Some("writer") {
+        writer_cases(iterations, samples);
+        return;
+    }
     println!("case,sample,iterations,ns_per_update,allocations,allocated_bytes");
     if std::env::args().nth(3).as_deref() == Some("cargo") {
         cargo_cases(iterations, samples);

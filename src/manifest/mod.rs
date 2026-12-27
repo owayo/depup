@@ -75,6 +75,10 @@ use crate::domain::{Dependency, Language};
 use crate::error::ManifestError;
 use std::path::Path;
 
+/// 1 件の依存を更新するために、元の文書で置換する範囲と新しい値をまとめたもの。
+/// 同じ要求が複数の場所にあれば全箇所を、失敗した場合はエラーだけを返す。
+pub type VersionEdits = Result<Vec<(std::ops::Range<usize>, String)>, ManifestError>;
+
 /// マニフェストファイルをパースするためのトレイト
 pub trait ManifestParser {
     /// マニフェストファイルから依存関係をパースする
@@ -90,6 +94,16 @@ pub trait ManifestParser {
         package: &str,
         new_version: &str,
     ) -> Result<String, ManifestError>;
+
+    /// 独立した (依存名, 更新先) ごとに、元の文書上の編集を入力順で返す。
+    /// 一括で扱えない形式や、先の更新結果が次に影響する場合は None で逐次更新に任せる。
+    fn version_edits(
+        &self,
+        _content: &str,
+        _updates: &[(&str, &str)],
+    ) -> Option<Vec<VersionEdits>> {
+        None
+    }
 
     /// git 依存の tag 値を更新する。デフォルトは no-op (対応しない言語向け)。
     /// tag 以外の参照 (branch/rev/default) はマニフェストを書き換えないため呼び出し不要。

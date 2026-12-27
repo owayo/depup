@@ -126,7 +126,10 @@ pub(super) fn child_object_sections(
     })
 }
 
-fn top_level_object_section_ranges(content: &str, section_names: &[&str]) -> Vec<(usize, usize)> {
+pub(super) fn top_level_object_section_ranges(
+    content: &str,
+    section_names: &[&str],
+) -> Vec<(usize, usize)> {
     let Some(range) = root_object_range(content) else {
         return Vec::new();
     };
@@ -208,29 +211,98 @@ fn encode_json_string(value: &str) -> Option<String> {
     serde_json::to_string(value).ok()
 }
 
+/// 対象のセクションを一度たどり、選んだキーの直下の文字列値だけを渡す。
+fn visit_strings(
+    content: &str,
+    ranges: Vec<(usize, usize)>,
+    select: impl Fn(&str) -> Option<usize>,
+    mut visit: impl FnMut(usize, std::ops::Range<usize>, &str),
+) {
+    let bytes = content.as_bytes();
+    for (start, end) in ranges {
+        for (raw_key, value_start) in direct_child_properties(content, start, end) {
+            if bytes[value_start] == b'"'
+                && let Some(index) = select(raw_key)
+                && let Some(value_end) = find_json_string_end(bytes, value_start)
+                && value_end < end
+                && let Some(old_value) = decode_json_string(&content[value_start..=value_end])
+            {
+                visit(index, value_start..value_end + 1, &old_value);
+            }
+        }
+    }
+}
+
+pub(super) fn version_edits(
+    content: &str,
+    ranges: Vec<(usize, usize)>,
+    updates: &[(&str, &str)],
+    file: &str,
+    transform: impl Fn(&str, &str) -> Option<String>,
+) -> Option<Vec<super::VersionEdits>> {
+    let mut indexes = std::collections::HashMap::with_capacity(updates.len());
+    for (index, &(name, _)) in updates.iter().enumerate() {
+        if indexes.insert(name, index).is_some() {
+            return None;
+        }
+    }
+    let mut edits = vec![Vec::new(); updates.len()];
+    visit_strings(
+        content,
+        ranges,
+        |raw| {
+            let key = &raw[1..raw.len() - 1];
+            if !key.contains('\\') && !indexes.contains_key(key) {
+                return None;
+            }
+            indexes.get(decode_json_string(raw)?.as_ref()).copied()
+        },
+        |index, range, old| {
+            if let Some(updated) = transform(old, updates[index].1)
+                && let Some(encoded) = encode_json_string(&updated)
+            {
+                edits[index].push((range, encoded));
+            }
+        },
+    );
+    Some(
+        edits
+            .into_iter()
+            .zip(updates)
+            .map(|(edits, &(name, _))| {
+                if edits.is_empty() {
+                    Err(crate::error::ManifestError::InvalidVersionSpec {
+                        path: file.into(),
+                        spec: name.into(),
+                        message: "package not found or version could not be updated".into(),
+                    })
+                } else {
+                    Ok(edits)
+                }
+            })
+            .collect(),
+    )
+}
+
 pub(crate) fn replace_string_property_in_ranges(
     content: &str,
     ranges: Vec<(usize, usize)>,
     property_name: &str,
     transform: &mut impl FnMut(&str) -> Option<String>,
 ) -> (String, bool) {
-    let bytes = content.as_bytes();
     let mut replacements = Vec::new();
-    for (start, end) in ranges {
-        for (raw_key, value_start) in direct_child_properties(content, start, end) {
-            // parse と同じく直下の文字列値だけを対象にし、キーもデコードして照合する。
-            if json_key_matches(raw_key, property_name)
-                && bytes[value_start] == b'"'
-                && let Some(value_end) = find_json_string_end(bytes, value_start)
-                && value_end < end
-                && let Some(old_value) = decode_json_string(&content[value_start..=value_end])
-                && let Some(new_value) = transform(&old_value)
-                && let Some(encoded) = encode_json_string(&new_value)
+    visit_strings(
+        content,
+        ranges,
+        |key| json_key_matches(key, property_name).then_some(0),
+        |_, range, old| {
+            if let Some(updated) = transform(old)
+                && let Some(encoded) = encode_json_string(&updated)
             {
-                replacements.push((value_start, value_end + 1, encoded));
+                replacements.push((range.start, range.end, encoded));
             }
-        }
-    }
+        },
+    );
 
     // 元の byte offset がずれないよう、ファイルの後方から値だけを差し替える。
     replacements.sort_by_key(|(start, _, _)| *start);
