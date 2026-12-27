@@ -692,8 +692,13 @@ fn verify_pnpm_manifest_dependencies(directory: &Path, value: &Value) -> Result<
 fn verify_npm_manifest_dependencies(directory: &Path, value: &Value) -> Result<(), String> {
     let manifest = std::fs::read(directory.join("package.json"))
         .map_err(|error| format!("could not read package.json for npm lockfile audit: {error}"))?;
-    let manifest: Value = serde_json::from_slice(crate::manifest::strip_utf8_bom_bytes(&manifest))
-        .map_err(|error| format!("invalid package.json for npm lockfile audit: {error}"))?;
+    verify_npm_dependencies(&manifest, value)
+}
+
+fn verify_npm_dependencies(manifest: &[u8], value: &Value) -> Result<(), String> {
+    let manifest: Value =
+        serde_json::from_slice(crate::manifest::strip_utf8_bom_bytes(manifest))
+            .map_err(|error| format!("invalid package.json for npm lockfile audit: {error}"))?;
     let packages = value
         .get("packages")
         .and_then(Value::as_object)
