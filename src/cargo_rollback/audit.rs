@@ -1463,7 +1463,7 @@ impl<'a> LockAgeAuditor<'a> {
                     )
                     .await
                     .ok();
-                (name.clone(), fetched)
+                (name.clone(), fetched.map(std::sync::Arc::new))
             }))
             .buffer_unordered(8);
             tokio::pin!(requests);

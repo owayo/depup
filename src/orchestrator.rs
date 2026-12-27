@@ -178,6 +178,7 @@ fn check_batches(manifests: &[(Language, usize)]) -> Vec<usize> {
 pub use crate::cargo_rollback::audit::{
     LOCK_AGE_AUDIT_BUDGET, LockAgeAdjustment, LockAgeAuditResult, LockAgeStatus, PreferredVersions,
 };
+use crate::registry::versions::SharedVersions;
 pub use crate::registry::versions::VersionCache;
 
 /// パース済みマニフェスト (parse_phase → check_phase の受け渡し用)
@@ -1729,8 +1730,7 @@ impl Orchestrator {
                 .cache
                 .lock()
                 .await
-                .entry((Language::Python, name.clone()))
-                .or_insert(versions);
+                .insert_if_absent((Language::Python, name.clone()), versions);
             releases
         } else {
             eprintln!(
@@ -1880,7 +1880,7 @@ impl Orchestrator {
         &self,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
-    ) -> Result<Vec<VersionInfo>, crate::error::RegistryError> {
+    ) -> Result<SharedVersions, crate::error::RegistryError> {
         self.versions.fetch(adapter, package).await
     }
 
@@ -1894,9 +1894,9 @@ impl Orchestrator {
         dep: &Dependency,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         judge: &UpdateJudge,
-        mut versions: Vec<VersionInfo>,
+        mut versions: SharedVersions,
         check_current: bool,
-    ) -> Result<Vec<VersionInfo>, TagDateError> {
+    ) -> Result<SharedVersions, TagDateError> {
         if !matches!(dep.language, Language::Swift | Language::Go) || judge.age_cutoff().is_none() {
             return Ok(versions);
         }
@@ -1904,7 +1904,13 @@ impl Orchestrator {
         let mut lookups = 0;
         for index in candidates.within {
             match self
-                .check_tag_date(dep, adapter, judge, &mut versions[index], &mut lookups)
+                .check_tag_date(
+                    dep,
+                    adapter,
+                    judge,
+                    &mut Arc::make_mut(&mut versions)[index],
+                    &mut lookups,
+                )
                 .await?
             {
                 TagCheck::Admitted => return Ok(versions),
@@ -1918,7 +1924,13 @@ impl Orchestrator {
         // ほかの言語と同じく `--max-change` で止まったと報告する (どちらでも更新はしない)
         for index in candidates.beyond {
             match self
-                .check_tag_date(dep, adapter, judge, &mut versions[index], &mut lookups)
+                .check_tag_date(
+                    dep,
+                    adapter,
+                    judge,
+                    &mut Arc::make_mut(&mut versions)[index],
+                    &mut lookups,
+                )
                 .await?
             {
                 TagCheck::Admitted | TagCheck::OutOfLookups => return Ok(versions),
@@ -1942,8 +1954,14 @@ impl Orchestrator {
             let index = versions
                 .element_offset(current)
                 .expect("current version borrowed from versions");
-            self.check_tag_date(dep, adapter, judge, &mut versions[index], &mut lookups)
-                .await?;
+            self.check_tag_date(
+                dep,
+                adapter,
+                judge,
+                &mut Arc::make_mut(&mut versions)[index],
+                &mut lookups,
+            )
+            .await?;
         }
         Ok(versions)
     }
@@ -1995,8 +2013,9 @@ impl Orchestrator {
         dep: &Dependency,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         judge: &UpdateJudge,
-        mut versions: Vec<VersionInfo>,
-    ) -> Result<Vec<VersionInfo>, String> {
+        versions: impl Into<SharedVersions>,
+    ) -> Result<SharedVersions, String> {
+        let mut versions = versions.into();
         if !adapter.release_dates_deferred() || versions.is_empty() {
             return Ok(versions);
         }
@@ -2067,11 +2086,12 @@ impl Orchestrator {
             let Some(selected) = selected else {
                 return Ok(versions);
             };
-            let Some(info) = versions.iter_mut().find(|info| info.version == selected) else {
+            let Some(index) = versions.iter().position(|info| info.version == selected) else {
                 return Err(format!(
                     "selected Maven version {selected} is absent from metadata"
                 ));
             };
+            let info = &versions[index];
             if info.released_at.is_some() || judge.exempts_age(dep, info) {
                 return Ok(versions);
             }
@@ -2080,6 +2100,7 @@ impl Orchestrator {
                 .release_date(adapter, &dep.name, &selected)
                 .await?
                 .ok_or_else(|| format!("release date unavailable for {selected}"))?;
+            let info = &mut Arc::make_mut(&mut versions)[index];
             info.released_at = Some(date);
             if checking_limit && judge.admits_age(dep, info) {
                 confirmed_limited = true;
@@ -2208,7 +2229,7 @@ impl Orchestrator {
             }
         };
         Some(filter_versions_by_cutoff(
-            versions,
+            Arc::unwrap_or_clone(versions),
             manifest.judge.age_cutoff(),
             dep.language,
             &dep.name,
@@ -2239,7 +2260,7 @@ impl Orchestrator {
             .judge_fetched(
                 FetchedVersions {
                     dep: dep.clone(),
-                    versions,
+                    versions: Arc::new(versions),
                     requires_python: None,
                 },
                 &*manifest.adapter,
@@ -2302,7 +2323,7 @@ enum TagCheck {
 /// 依存の確認の前半でそろえた、公開日を解決した版の一覧と、候補の判定に使う条件
 struct FetchedVersions {
     dep: Dependency,
-    versions: Vec<VersionInfo>,
+    versions: SharedVersions,
     /// mise の Python の `requires-python` (ほかの依存は `None`)
     requires_python: Option<pep440_rs::VersionSpecifiers>,
 }
@@ -2629,14 +2650,14 @@ async fn judge_with_osv(
     adapter: &(dyn RegistryAdapter + Send + Sync),
     judge: &UpdateJudge,
     dep: &Dependency,
-    versions: Vec<VersionInfo>,
+    versions: impl Into<SharedVersions>,
     context: &mut OsvJudgeContext<'_>,
 ) -> Result<UpdateResult, String> {
     let bar = context.bar;
     let checker = context.checker;
     let ecosystem = context.ecosystem;
     let live_details = orchestrator.live_osv_details();
-    let mut allowed = versions;
+    let mut allowed = versions.into();
     let mut locked_baseline_safe: Option<bool> = None;
     let mut fallbacks = OsvFallbacks::default();
     let mut prepared = HashSet::new();
@@ -2693,7 +2714,7 @@ async fn judge_with_osv(
             ));
             if let ControlFlow::Break(end) = context.exclude_or_finish(
                 dep,
-                &mut allowed,
+                Arc::make_mut(&mut allowed),
                 &target,
                 OsvExclusion::BelowLockedBaseline,
                 &mut fallbacks,
@@ -2758,7 +2779,7 @@ async fn judge_with_osv(
                 ));
                 if let ControlFlow::Break(end) = context.exclude_or_finish(
                     dep,
-                    &mut allowed,
+                    Arc::make_mut(&mut allowed),
                     &target,
                     OsvExclusion::Tradeoff,
                     &mut fallbacks,
@@ -2803,7 +2824,7 @@ async fn judge_with_osv(
                     });
                 if let ControlFlow::Break(end) = context.exclude_or_finish(
                     dep,
-                    &mut allowed,
+                    Arc::make_mut(&mut allowed),
                     &target,
                     OsvExclusion::Rejected,
                     &mut fallbacks,
@@ -5796,9 +5817,22 @@ mod tests {
             orchestrator.fetch_versions(&adapter, "shared-package")
         );
 
-        assert!(first.is_ok());
-        assert!(second.is_ok());
-        assert!(third.is_ok());
+        let first = first.unwrap();
+        let mut second = second.unwrap();
+        let mut third = third.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &third));
+        // 公開日の補完と OSV の除外は、この宣言だけに適用する。
+        Arc::make_mut(&mut second)[0].released_at = None;
+        Arc::make_mut(&mut third).clear();
+        let cached = orchestrator
+            .fetch_versions(&adapter, "shared-package")
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert!(cached[0].released_at.is_some());
+        assert!(second[0].released_at.is_none());
+        assert!(third.is_empty());
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
     }
 

@@ -94,7 +94,7 @@ async fn gradle_plugin_markers_do_not_get_an_osv_check_mark() {
                 VersionSpec::new(VersionSpecKind::Exact, "1.0.0", "1.0.0"),
                 Language::Java,
             ),
-            versions: vec![version("1.0.0", 30), version("1.0.1", 20)],
+            versions: Arc::new(vec![version("1.0.0", 30), version("1.0.1", 20)]),
             requires_python: None,
         };
         let result = orchestrator
