@@ -16,6 +16,7 @@ use crate::update::VersionInfo;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::time::{Duration, Instant};
@@ -88,6 +89,8 @@ pub struct CratesIoAdapter {
     /// 版の一覧に、API だけが返す公開者の情報が要るか (`requiring_publishers`)
     publishers_required: bool,
     owners: Option<(crate::update::owners::OwnerCache, DateTime<Utc>)>,
+    /// 完全一致の宣言がある crate と、要求の照合で参照する各版の依存 (#396)
+    exact: Option<(BTreeSet<String>, super::versions::PublishedReleases)>,
     api_url: String,
     index_url: String,
 }
@@ -368,6 +371,7 @@ impl CratesIoAdapter {
             rate_limit,
             publishers_required: false,
             owners: None,
+            exact: None,
             api_url: CRATES_IO_API_URL.to_string(),
             index_url: CRATES_IO_INDEX_URL.to_string(),
         }
@@ -383,8 +387,16 @@ impl CratesIoAdapter {
     }
 
     /// 直接依存の確認では、現在版や更新幅の制約が分かる段階まで照会を遅らせる。
-    pub(crate) fn defer_owners(mut self) -> Self {
+    /// 完全一致の要求がある crate は、版の一覧と一緒に公開版の依存も読む。
+    pub(crate) fn for_direct_dependencies(
+        mut self,
+        exact: BTreeSet<String>,
+        published: super::versions::PublishedReleases,
+    ) -> Self {
         self.owners = None;
+        if !exact.is_empty() {
+            self.exact = Some((exact, published));
+        }
         self
     }
 
@@ -449,6 +461,18 @@ impl CratesIoAdapter {
             )
             .await
             .ok()?;
+        // 公開日がなくても依存は読める。逆に依存を読めなくても候補は使い、
+        // 要求の照合で必要になったときにだけ index を取り直す。
+        if let Some((exact, published)) = &self.exact
+            && let Some(key) = exact.get(&crate_name.to_ascii_lowercase())
+            && let Some(releases) = index_releases(&content, crate_name)
+        {
+            published
+                .lock()
+                .await
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Ok(releases)));
+        }
         index_candidates(&content, crate_name)
     }
 
@@ -828,6 +852,97 @@ mod tests {
     );
 
     const SERVED_API: &str = r#"{"versions":[{"num":"1.2.0","created_at":"2026-03-01T00:00:00.5Z","yanked":false,"published_by":{"login":"example-dev","github_username_matches":true}}]}"#;
+
+    #[tokio::test]
+    async fn exact_crates_share_one_index_response_across_check_and_alignment() {
+        use crate::registry::versions::VersionFetcher;
+        use crate::test_support::http::serve_responses;
+        let (base, handle) =
+            serve_responses(vec![("GET /li/br/library ", "200 OK\r\n", SERVED_INDEX)]);
+        let fetcher = VersionFetcher::new(2, 2);
+        let adapter = served_adapter(&base)
+            .for_direct_dependencies(["library".into()].into(), Arc::clone(&fetcher.published));
+        let versions = fetcher.fetch(&adapter, "Library").await.unwrap();
+        assert_eq!(versions.len(), 1);
+        let published = fetcher
+            .published_releases(&served_adapter(&base), "library")
+            .await;
+        let releases = published.as_ref().as_ref().unwrap();
+        assert_eq!(releases.len(), 2);
+        assert!(releases[1].yanked);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_dates_use_api_but_keep_index_dependencies() {
+        use crate::registry::versions::VersionFetcher;
+        use crate::test_support::http::serve_responses;
+        let (base, handle) = serve_responses(vec![
+            (
+                "GET /li/br/library ",
+                "200 OK\r\n",
+                r#"{"name":"library","vers":"1.2.0","deps":[{"name":"other","req":"=1.0.0"}]}"#,
+            ),
+            ("GET /api/v1/crates/library ", "200 OK\r\n", SERVED_API),
+        ]);
+        let fetcher = VersionFetcher::new(2, 2);
+        let adapter = served_adapter(&base)
+            .for_direct_dependencies(["library".into()].into(), Arc::clone(&fetcher.published));
+        let versions = fetcher.fetch(&adapter, "library").await.unwrap();
+        assert_eq!(versions[0].version, "1.2.0");
+        let published = fetcher.published_releases(&adapter, "library").await;
+        let releases = published.as_ref().as_ref().unwrap();
+        assert_eq!(releases[0].dependencies[0].requirement, "=1.0.0");
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_dependency_requirement_does_not_discard_candidates_or_prevent_retry() {
+        use crate::registry::versions::VersionFetcher;
+        use crate::test_support::http::serve_responses;
+        let (base, handle) = serve_responses(vec![
+            (
+                "GET /li/br/library ",
+                "200 OK\r\n",
+                r#"{"name":"library","vers":"1.0.0","pubtime":"2026-01-01T00:00:00Z","deps":[{"name":"other"}]}"#,
+            ),
+            ("GET /li/br/library ", "200 OK\r\n", SERVED_INDEX),
+        ]);
+        let fetcher = VersionFetcher::new(2, 2);
+        let adapter = served_adapter(&base)
+            .for_direct_dependencies(["library".into()].into(), Arc::clone(&fetcher.published));
+        let versions = fetcher.fetch(&adapter, "library").await.unwrap();
+        assert_eq!(versions[0].version, "1.0.0");
+        assert!(
+            fetcher
+                .published_releases(&adapter, "library")
+                .await
+                .is_ok()
+        );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_exact_crates_save_dependencies_and_refresh_still_reads_the_index() {
+        use crate::registry::versions::VersionFetcher;
+        use crate::test_support::http::serve_responses;
+        let (base, handle) = serve_responses(vec![
+            ("GET /li/br/library ", "200 OK\r\n", SERVED_INDEX),
+            ("GET /li/br/library ", "200 OK\r\n", SERVED_INDEX),
+            ("GET /api/v1/crates/library ", "200 OK\r\n", SERVED_API),
+        ]);
+        let fetcher = VersionFetcher::new(2, 2);
+        let adapter = served_adapter(&base)
+            .for_direct_dependencies(["other".into()].into(), Arc::clone(&fetcher.published));
+        fetcher.fetch(&adapter, "library").await.unwrap();
+        assert!(fetcher.published.lock().await.is_empty());
+        let versions = fetcher
+            .refresh(&served_adapter(&base), "library", &["1.2.0".into()])
+            .await
+            .unwrap();
+        assert_eq!(versions[0].version, "1.2.0");
+        handle.join().unwrap();
+    }
 
     #[tokio::test]
     async fn versions_come_from_the_sparse_index_without_the_api() {

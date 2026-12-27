@@ -151,15 +151,140 @@ PATH="$ORIGINAL_PATH" exec git "$@"
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let log = fs::read_to_string(log).unwrap();
+    let (mut reads, writes): (Vec<_>, Vec<_>) =
+        log.lines().partition(|line| line.starts_with("ls-remote "));
+    reads.sort_unstable();
     assert_eq!(
-        fs::read_to_string(log).unwrap(),
-        concat!(
-            "ls-remote 0 ssh -o ControlMaster=no -o BatchMode=yes\n",
-            "fetch 0 ssh -o ControlMaster=no -o BatchMode=yes\n",
-            "ls-remote 0 unset\n",
-            "fetch 0 unset\n",
-        )
+        reads,
+        [
+            "ls-remote 0 ssh -o ControlMaster=no -o BatchMode=yes",
+            "ls-remote 0 unset",
+        ]
     );
+    assert_eq!(
+        writes,
+        [
+            "fetch 0 ssh -o ControlMaster=no -o BatchMode=yes",
+            "fetch 0 unset"
+        ]
+    );
+}
+
+/// 先頭の ls-remote は後続の照会が始まるまで返らない。速度で同時実行を判定しない。
+#[cfg(unix)]
+#[test]
+fn parallel_probes_keep_order_and_recheck_the_remote_before_writing() {
+    let fixture = Fixture::new();
+    git(&fixture.upstream, &["tag", "v1.2.3"]);
+    let bin = tempfile::tempdir().unwrap();
+    support::write_script(
+        &bin.path().join("git"),
+        r#"#!/bin/sh
+PATH="$ORIGINAL_PATH"
+for arg do
+    case "$arg" in
+        ls-remote)
+            if [ "$PWD" = "$SECOND" ]; then
+                touch "$LOG/started"
+            else
+                n=0
+                until [ -f "$LOG/started" ]; do
+                    n=$((n + 1))
+                    [ "$n" -lt 200 ] || exit 99
+                    sleep 0.05
+                done
+            fi
+            break
+            ;;
+        fetch|checkout)
+            echo "$arg $PWD" >> "$LOG/writes"
+            if [ "$arg" = checkout ]; then
+                # 先の更新中に別のサブモジュールのリモートが変更された。
+                git -C "$SECOND" remote set-url origin . || exit 98
+            fi
+            break
+            ;;
+    esac
+done
+exec git "$@"
+"#,
+        0o755,
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    let paths = std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&path));
+    let wrapped = std::env::join_paths(paths).unwrap();
+    let parent = fixture.parent.canonicalize().unwrap();
+    for preview in [true, false] {
+        let log = tempfile::tempdir().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_depup"));
+        if preview {
+            command.args(["--dry-run", "--submodule-tags"]);
+        }
+        let output = command
+            .current_dir(&parent)
+            .args(["--submodules", "--no-age", "--json"])
+            .env("LOG", log.path())
+            .env("SECOND", parent.join(OTHER))
+            .env("PATH", &wrapped)
+            .env("ORIGINAL_PATH", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let modules = &result["submodules"];
+        assert_eq!(modules[0]["path"], SUBMODULE);
+        assert_eq!(modules[1]["path"], OTHER);
+        assert_eq!(modules[0]["to"], fixture.new);
+        let writes = log.path().join("writes");
+        if preview {
+            assert_eq!(modules[1]["to"], fixture.new);
+            assert_eq!(fixture.head(SUBMODULE), fixture.old);
+            assert!(!writes.exists());
+        } else {
+            assert_eq!(modules[1]["status"], "skipped");
+            assert!(modules[1]["reason"].as_str().unwrap().contains("remote"));
+            assert_eq!(fixture.head(SUBMODULE), fixture.new);
+            let first = parent.join(SUBMODULE);
+            let first = first.display();
+            assert_eq!(
+                fs::read_to_string(writes).unwrap(),
+                format!("fetch {first}\ncheckout {first}\n")
+            );
+        }
+        assert_eq!(fixture.head(OTHER), fixture.old);
+    }
+}
+
+#[test]
+fn a_stale_tracking_remote_does_not_block_a_later_update() {
+    let fixture = Fixture::new();
+    let module = fixture.parent.join(SUBMODULE);
+    let held = fixture.parent.join(OTHER);
+    git(&module, &["remote", "add", "other", held.to_str().unwrap()]);
+    git(&module, &["checkout", "--detach"]);
+    let stale = format!("{} other", fixture.new);
+    git(&module, &["config", "depup.submoduleRemote", &stale]);
+    let before = git(&module, &["config", "--local", "--list"]);
+    for args in [&["--no-age", "--dry-run"][..], &["--no-age"][..]] {
+        let result = fixture.json(args, 2);
+        assert_eq!(result["submodules"][0]["status"], "failed");
+        assert!(
+            result["submodules"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("stale")
+        );
+        assert_eq!(result["submodules"][1]["to"], fixture.new);
+        assert_eq!(git(&module, &["config", "--local", "--list"]), before);
+        assert_eq!(fixture.head(SUBMODULE), fixture.old);
+        let expected = if args.contains(&"--dry-run") {
+            &fixture.old
+        } else {
+            &fixture.new
+        };
+        assert_eq!(&fixture.head(OTHER), expected);
+    }
 }
 
 #[test]

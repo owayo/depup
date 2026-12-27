@@ -1,6 +1,6 @@
 //! Git の待機期間には GitHub の Release 公開日時か署名の検証日時を必須とする。
 //! 取得した日時だけを共有し、例外と境界は利用するプロジェクトごとに判定する。
-use super::{GitRemote, is_allowed_git_url};
+use super::{GitRemote, GitRemoteSnapshot, is_allowed_git_url};
 use crate::registry::{GitHubTagsAdapter, is_valid_registry_id_segment, owners};
 use crate::update::{AgeExemption, AgeExemptions, Source};
 use chrono::{DateTime, Utc};
@@ -80,7 +80,32 @@ fn full_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+/// タグ依存の候補選択では参照先を解決済み。lock 監査では SHA との一致を別途確かめる。
+struct GitObject<'a> {
+    url: &'a str,
+    sha: &'a str,
+    tag: Option<&'a str>,
+    tag_object: Option<&'a str>,
+}
+
 impl GitRemote {
+    pub(crate) async fn tag_age(
+        &self,
+        github: &GitHubTagsAdapter,
+        rules: &AgeExemptions,
+        cutoff: Date,
+        snapshot: &GitRemoteSnapshot,
+        name: &str,
+    ) -> GitAge {
+        let target = GitObject {
+            url: &snapshot.url,
+            sha: snapshot.refs.tag_commit(name).unwrap_or_default(),
+            tag: Some(name),
+            tag_object: snapshot.refs.tags.get(name).map(String::as_str),
+        };
+        self.evaluate_age(github, rules, cutoff, target).await
+    }
+
     pub(crate) async fn age(
         &self,
         github: &GitHubTagsAdapter,
@@ -90,6 +115,28 @@ impl GitRemote {
         sha: &str,
         tag: Option<&str>,
     ) -> GitAge {
+        let target = GitObject {
+            url,
+            sha,
+            tag,
+            tag_object: None,
+        };
+        self.evaluate_age(github, rules, cutoff, target).await
+    }
+
+    async fn evaluate_age(
+        &self,
+        github: &GitHubTagsAdapter,
+        rules: &AgeExemptions,
+        cutoff: Date,
+        input: GitObject<'_>,
+    ) -> GitAge {
+        let GitObject {
+            url,
+            sha,
+            tag,
+            tag_object,
+        } = input;
         if !is_allowed_git_url(url)
             || !(7..=64).contains(&sha.len())
             || !sha.bytes().all(|c| c.is_ascii_hexdigit())
@@ -133,26 +180,26 @@ impl GitRemote {
             .clone();
         let date = entry
             .get_or_init(|| async {
+                let snapshot;
                 let tag = if let Some(name) = tag {
-                    let refs = self.fetch(url).await.ok()?;
-                    if refs.tag_commit(name)? != target.sha {
+                    let (commit, object) = match tag_object {
+                        Some(object) => (input.sha, object),
+                        None => {
+                            snapshot = self.fetch_shared(url).await.ok()?;
+                            (
+                                snapshot.refs.tag_commit(name)?,
+                                snapshot.refs.tags.get(name)?.as_str(),
+                            )
+                        }
+                    };
+                    if commit != target.sha || !full_sha(object) {
                         return None;
                     }
-                    let object = refs.tags.get(name)?;
-                    if !full_sha(object) {
-                        return None;
-                    }
-                    Some((name, object.clone()))
+                    Some((name, object))
                 } else {
                     None
                 };
-                github
-                    .git_date(
-                        &repo,
-                        &target.sha,
-                        tag.as_ref().map(|(name, obj)| (*name, obj.as_str())),
-                    )
-                    .await
+                github.git_date(&repo, &target.sha, tag).await
             })
             .await;
         match *date {
@@ -237,6 +284,40 @@ mod tests {
                 r#"{"object":{"type":"commit","sha":"other"},"tagger":{"date":"2024-01-01T00:00:00Z"}}"#,
             ),
         ]));
+        let remote = GitRemote::new();
+        let snapshot = remote.seed_refs(URL, &format!(
+            "{SHA}\trefs/tags/v1.0.0\n{TAG}\trefs/tags/v1.1.0\n{SHA}\trefs/tags/v1.1.0^{{}}\n"
+        )).await;
+        let rules = AgeExemptions::default();
+        let february = "2025-02-01T00:00:00Z".parse::<Date>().unwrap();
+        let march = "2025-03-01T00:00:00Z".parse::<Date>().unwrap();
+        // 軽量タグは公開日、注釈付きタグはタグオブジェクトの日時が最も新しい。
+        assert_eq!(
+            remote
+                .tag_age(&api, &rules, february, &snapshot, "v1.0.0")
+                .await,
+            GitAge::TooNew(march)
+        );
+        assert_eq!(
+            remote
+                .tag_age(&api, &rules, february, &snapshot, "v1.1.0")
+                .await,
+            GitAge::Eligible(february)
+        );
+        // lock 監査は同じ日付でもプロジェクトの境界で再判定し、違う SHA は拒否する。
+        assert_eq!(
+            remote
+                .age(&api, &rules, march, URL, SHA, Some("v1.0.0"))
+                .await,
+            GitAge::Eligible(march)
+        );
+        assert_eq!(
+            remote
+                .age(&api, &rules, march, URL, TAG, Some("v1.1.0"))
+                .await,
+            GitAge::Unknown
+        );
+
         let date = |month| format!("2025-{month:02}-01T00:00:00Z").parse::<Date>().ok();
         assert_eq!(api.git_date("example/lib", SHA, None).await, None);
         assert_eq!(

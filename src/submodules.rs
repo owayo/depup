@@ -9,6 +9,7 @@ use crate::registry::{
 use crate::update::{UpdateFilter, compare_semver_versions};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, stream};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -52,6 +53,9 @@ pub(crate) async fn run(
     }
 }
 
+// 各照会では Git の子プロセスを順に起動する。同時に待つサブモジュールを制限する。
+const PROBE_CONCURRENCY: usize = 4;
+
 async fn update_submodules(
     args: &CliArgs,
     policy: &Policy<'_>,
@@ -76,16 +80,29 @@ async fn update_submodules(
 
     paths.retain(|path, _| root.join(path).starts_with(&scope));
     let filter = submodule_filter(policy.filter, &paths)?;
-    for (path, key) in paths {
-        if !filter.should_process_package(&path) {
-            continue;
+    let root = root.as_path();
+    // 遅いリモートがあっても空いた枠から次へ進む。全照会が済んでからパス順に変更する。
+    let probes = stream::iter(
+        paths
+            .into_iter()
+            .filter(|(path, _)| filter.should_process_package(path)),
+    )
+    .map(|(path, key)| async move {
+        let probe = prepare(root, &key, &path, args, policy).await;
+        (path, (key, probe))
+    })
+    .buffer_unordered(PROBE_CONCURRENCY)
+    .collect::<BTreeMap<_, _>>()
+    .await;
+    for (path, (key, probe)) in probes {
+        let outcome = match probe {
+            Ok(Check::Skipped(reason)) => skip(reason),
+            Ok(Check::Ready(plan)) => apply(root, &key, &path, plan, args).await,
+            Err(error) => Err(error),
         }
-        let outcome = match update_one(&root, &key, &path, args, policy).await {
-            Ok(outcome) => outcome,
-            Err(error) => SubmoduleOutcome::Failed {
-                error: format!("{error:#}"),
-            },
-        };
+        .unwrap_or_else(|error| SubmoduleOutcome::Failed {
+            error: format!("{error:#}"),
+        });
         results.push(SubmoduleResult { path, outcome });
     }
     Ok(())
@@ -261,28 +278,44 @@ fn tag_targets(
         .collect())
 }
 
-async fn update_one(
-    root: &Path,
-    key: &str,
-    path: &str,
-    args: &CliArgs,
-    policy: &Policy<'_>,
-) -> Result<SubmoduleOutcome> {
-    let dry_run = args.dry_run;
+enum Check<T> {
+    Ready(T),
+    Skipped(&'static str),
+}
+
+#[derive(PartialEq, Eq)]
+struct Source {
+    from: String,
+    branch: Option<String>,
+    remote: TrackingRemote,
+}
+
+struct Plan {
+    source: Source,
+    target: Target,
+    has_target: bool,
+}
+
+// 照会時と変更直前に同じ判定で、親の gitlink と実際の checkout、追跡先を照合する。
+async fn inspect(root: &Path, key: &str, path: &str, tags: bool) -> Result<Check<Source>> {
     let pathspec = format!(":(literal){path}");
     let Some(from) = index_commit(root, &pathspec, path).await? else {
-        return skip("path is not a tracked submodule or has unresolved conflicts");
+        return Ok(Check::Skipped(
+            "path is not a tracked submodule or has unresolved conflicts",
+        ));
     };
     if submodule_setting(root, key, "update").await?.as_deref() == Some("none") {
-        return skip("submodule update is disabled in Git config");
+        return Ok(Check::Skipped("submodule update is disabled in Git config"));
     }
     if has_staged_change(root, &pathspec).await? {
-        return skip("submodule pointer has staged changes");
+        return Ok(Check::Skipped("submodule pointer has staged changes"));
     }
 
     let dir = root.join(path);
     if !dir.join(".git").exists() {
-        return skip("submodule is uninitialized; run git submodule update --init first");
+        return Ok(Check::Skipped(
+            "submodule is uninitialized; run git submodule update --init first",
+        ));
     }
     let canonical = dir.canonicalize()?;
     ensure!(
@@ -300,50 +333,69 @@ async fn update_one(
         "checkout does not belong to the parent repository"
     );
     if let Some(reason) = local_changes(&dir, &from).await? {
-        return skip(reason);
+        return Ok(Check::Skipped(reason));
     }
 
-    let branch = if args.submodule_tags {
+    let branch = if tags {
         None
     } else {
         Some(branch_reference(root, key).await?)
     };
-    let Some(TrackingRemote {
-        name: remote,
-        url,
-        remember,
-    }) = tracking_remote(&dir, &from, branch.as_deref()).await?
-    else {
-        return skip(
+    let Some(remote) = tracking_remote(&dir, &from, branch.as_deref()).await? else {
+        return Ok(Check::Skipped(
             "ambiguous tracking remote for detached HEAD with multiple remotes. Check out the intended branch at the recorded commit",
-        );
+        ));
     };
-    let candidates = if let Some(reference) = branch {
-        vec![branch_target(&dir, &remote, reference).await?]
+    Ok(Check::Ready(Source {
+        from,
+        branch,
+        remote,
+    }))
+}
+
+async fn prepare(
+    root: &Path,
+    key: &str,
+    path: &str,
+    args: &CliArgs,
+    policy: &Policy<'_>,
+) -> Result<Check<Plan>> {
+    let source = match inspect(root, key, path, args.submodule_tags).await? {
+        Check::Ready(source) => source,
+        Check::Skipped(reason) => return Ok(Check::Skipped(reason)),
+    };
+    let dir = root.join(path);
+    let remote = &source.remote.name;
+    let candidates = if let Some(reference) = &source.branch {
+        vec![branch_target(&dir, remote, reference.clone()).await?]
     } else {
         // --refs は付けない。注釈付きタグの指すコミットは ^{} の行にある。
-        let output = git(&dir, &["ls-remote", "--tags", "--", &remote]).await?;
-        match tag_targets(&parse_ls_remote_output(&output), &from, args.max_change) {
+        let output = git(&dir, &["ls-remote", "--tags", "--", remote]).await?;
+        match tag_targets(
+            &parse_ls_remote_output(&output),
+            &source.from,
+            args.max_change,
+        ) {
             Ok(tags) => tags,
-            Err(reason) => return skip(reason),
+            Err(reason) => return Ok(Check::Skipped(reason)),
         }
     };
     let mut selected = None;
     for (index, candidate) in candidates.into_iter().enumerate() {
         ensure!(
-            candidate.commit.len() == from.len() && is_object_id(&candidate.commit),
+            candidate.commit.len() == source.from.len() && is_object_id(&candidate.commit),
             "Git did not return a valid object ID for the requested ref"
         );
-        if candidate.commit == from {
-            return skip(if index == 0 {
+        if candidate.commit == source.from {
+            return Ok(Check::Skipped(if index == 0 {
                 "already at latest commit"
             } else {
                 "newer tags are too recent for the configured age"
-            });
+            }));
         }
         if let Some(cutoff) = policy.cutoff {
             if index == TAG_DATE_LIMIT {
-                return skip("age check stopped at the tag lookup limit");
+                return Ok(Check::Skipped("age check stopped at the tag lookup limit"));
             }
             let tag = candidate.reference.strip_prefix("refs/tags/");
             match policy
@@ -352,7 +404,7 @@ async fn update_one(
                     policy.github,
                     &policy.filter.age_exempt,
                     cutoff,
-                    &url,
+                    &source.remote.url,
                     &candidate.commit,
                     tag,
                 )
@@ -361,58 +413,114 @@ async fn update_one(
                 GitAge::Eligible(_) | GitAge::Exempt(_) => {}
                 GitAge::TooNew(_) => continue,
                 GitAge::Unknown => {
-                    return skip("could not verify the age of the remote commit or tag");
+                    return Ok(Check::Skipped(
+                        "could not verify the age of the remote commit or tag",
+                    ));
                 }
             }
         }
         selected = Some(candidate);
         break;
     }
-    let Some(Target { reference, commit }) = selected else {
-        return skip("remote commit or tag is too recent for the configured age");
+    let Some(target) = selected else {
+        return Ok(Check::Skipped(
+            "remote commit or tag is too recent for the configured age",
+        ));
     };
-    let target = commit.as_str();
-
-    let object = format!("{target}^{{commit}}");
+    let object = format!("{}^{{commit}}", target.commit);
     let has_target = git_output(&dir, &["cat-file", "-e", &object])
         .await?
         .status
         .success();
-    if !dry_run && !has_target {
-        // 注釈付きタグでは、コミット ID を直接指定しても取得できないことがある。
-        // タグの ref を取得しても、検証と checkout には照会時のコミット ID だけを使う。
-        let source = if args.submodule_tags {
-            &reference
-        } else {
-            target
-        };
-        let args = [
-            "fetch",
-            "--no-tags",
-            "--no-prune",
-            "--no-recurse-submodules",
-            "--no-write-fetch-head",
-            "--refmap=",
-            "--",
-            &remote,
-            source,
-        ];
-        check_git_status(&git_output(&dir, &args).await?, &args)?;
+    if args.dry_run && has_target && !fast_forward(&dir, &source.from, &target.commit).await? {
+        return Ok(Check::Skipped(
+            "remote commit is not a verified fast-forward",
+        ));
     }
-    if (has_target || !dry_run)
-        && !git_predicate(&dir, &["merge-base", "--is-ancestor", &from, target]).await?
+    Ok(Check::Ready(Plan {
+        source,
+        target,
+        has_target,
+    }))
+}
+
+async fn fast_forward(dir: &Path, from: &str, target: &str) -> Result<bool> {
+    git_predicate(dir, &["merge-base", "--is-ancestor", from, target]).await
+}
+
+async fn source_change(
+    root: &Path,
+    key: &str,
+    path: &str,
+    expected: &Source,
+) -> Result<Option<&'static str>> {
+    if !root.join(".gitmodules").symlink_metadata()?.is_file()
+        || config_value(root, &["--file", ".gitmodules"], &format!("{key}.path"))
+            .await?
+            .as_deref()
+            != Some(path)
     {
-        return skip("remote commit is not a verified fast-forward");
+        return Ok(Some("submodule path changed during update"));
     }
-    if !dry_run {
-        // ネットワークへの問い合わせ中に親の index や作業ツリーが変わっていないか再確認する。
-        if index_commit(root, &pathspec, path).await?.as_deref() != Some(from.as_str())
-            || has_staged_change(root, &pathspec).await?
-        {
-            return skip("submodule pointer changed during update");
+    let current = inspect(root, key, path, expected.branch.is_none()).await?;
+    Ok(match current {
+        Check::Skipped(reason) => Some(reason),
+        Check::Ready(current) if current.from != expected.from => {
+            Some("submodule pointer changed during update")
         }
-        if let Some(reason) = local_changes(&dir, &from).await? {
+        Check::Ready(current) if current != *expected => {
+            Some("submodule tracking remote or branch changed during update")
+        }
+        Check::Ready(_) => None,
+    })
+}
+
+async fn apply(
+    root: &Path,
+    key: &str,
+    path: &str,
+    plan: Plan,
+    args: &CliArgs,
+) -> Result<SubmoduleOutcome> {
+    let Plan {
+        source,
+        target: Target { reference, commit },
+        has_target,
+    } = plan;
+    let target = commit.as_str();
+    let dir = root.join(path);
+    let remote = &source.remote.name;
+    if !args.dry_run {
+        // 調査の間や先行する checkout のフックで、親の index や追跡先が変わり得る。
+        if let Some(reason) = source_change(root, key, path, &source).await? {
             return skip(reason);
+        }
+        if !has_target {
+            // 注釈付きタグでは、コミット ID を直接指定しても取得できないことがある。
+            // タグの ref を取得しても、検証と checkout には照会時のコミット ID だけを使う。
+            let fetch_ref = if args.submodule_tags {
+                &reference
+            } else {
+                target
+            };
+            let fetch = [
+                "fetch",
+                "--no-tags",
+                "--no-prune",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "--",
+                remote,
+                fetch_ref,
+            ];
+            check_git_status(&git_output(&dir, &fetch).await?, &fetch)?;
+            if let Some(reason) = source_change(root, key, path, &source).await? {
+                return skip(reason);
+            }
+        }
+        if !fast_forward(&dir, &source.from, target).await? {
+            return skip("remote commit is not a verified fast-forward");
         }
         let args = [
             "checkout",
@@ -446,7 +554,7 @@ async fn update_one(
             message
         })?;
         // checkout が失敗したときは、それまでの追跡先を上書きしない。
-        if remember {
+        if source.remote.remember {
             let record = format!("{target} {remote}");
             git(&dir, &["config", "--local", TRACKING_REMOTE_KEY, &record])
                 .await
@@ -458,7 +566,7 @@ async fn update_one(
         }
     }
     Ok(SubmoduleOutcome::Updated {
-        from,
+        from: source.from,
         to: commit,
         reference,
     })
@@ -546,6 +654,7 @@ async fn symbolic_head(dir: &Path) -> Result<Option<String>> {
 // サブモジュールごとに直前の更新先と remote 名だけを保存し、URL は毎回 Git から取り直す。
 const TRACKING_REMOTE_KEY: &str = "depup.submoduleRemote";
 
+#[derive(PartialEq, Eq)]
 struct TrackingRemote {
     name: String,
     url: String,
