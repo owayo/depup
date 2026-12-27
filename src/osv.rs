@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::registry::HttpClient;
 use reqwest::Client;
-use tokio::sync::{OnceCell, Semaphore, oneshot};
+use tokio::sync::{OnceCell, Semaphore, oneshot, watch};
 
 mod policy;
 pub(crate) use policy::Assessment;
@@ -22,7 +22,7 @@ pub use policy::{Advisory, AdvisoryGroup, RiskTradeoff, Severity};
 /// 照会の鍵 (エコシステム, 名前, 版)
 type LookupKey = (String, String, String);
 
-/// 先読みと通常の照会で、キャッシュにも OSV の要求・応答の照合にも同じ名前を使う。
+/// 先読み、通常の照会、フォールバックで、キャッシュと OSV の要求・応答に同じ名前を使う。
 /// マニフェストの更新と表示には元の依存名を残す。
 fn lookup_key(ecosystem: &str, name: &str, version: &str) -> LookupKey {
     let package = match (ecosystem, name) {
@@ -36,7 +36,15 @@ fn lookup_key(ecosystem: &str, name: &str, version: &str) -> LookupKey {
 /// 照会の結果を (エコシステム, 名前, 版) ごとに持つ。同じ版を同時に問い合わせたとき
 /// (先に [`OsvChecker::prefetch`] で始めた照会も) は先の照会を待ち、結果を分け合う。
 /// 失敗は、それを受け取った呼び出しがキャッシュから外すので、次の呼び出しが問い合わせ直す。
-type AdvisoryCache = HashMap<LookupKey, Arc<OnceCell<Result<Vec<Advisory>, String>>>>;
+type AdvisoryCache = HashMap<LookupKey, Arc<AdvisoryEntry>>;
+
+#[derive(Debug, Default)]
+struct AdvisoryEntry {
+    result: OnceCell<Result<Vec<Advisory>, String>>,
+    /// フォールバックが先に予約した版。まとめた照会が終わるまで、個別照会の枠は取らない。
+    fallback: Option<watch::Receiver<Option<Vec<RecordId>>>>,
+}
+
 #[cfg(test)]
 type MockAdvisories = HashMap<String, Result<Vec<Advisory>, String>>;
 
@@ -177,7 +185,6 @@ struct OsvBatchResponse {
 /// 一括照会だけで安全と判断せず、同じ ID と更新時刻の詳細がそろった版だけを再利用する。
 #[derive(Debug, Default)]
 struct RecordCache {
-    batches: HashMap<LookupKey, Vec<RecordId>>,
     details: HashMap<RecordId, Arc<OsvVuln>>,
 }
 
@@ -190,9 +197,9 @@ struct RecordId {
 }
 
 impl RecordCache {
-    fn resolve(&self, key: &LookupKey) -> Option<Vec<Advisory>> {
+    fn resolve(&self, key: &LookupKey, ids: &[RecordId]) -> Option<Vec<Advisory>> {
         let mut records = Vec::new();
-        for id in self.batches.get(key)? {
+        for id in ids {
             let record = self.details.get(id)?;
             if record.withdrawn.is_none() && !record.informational(&key.0, &key.1) {
                 records.push(record.as_ref().clone().into_advisory(&key.0, &key.1));
@@ -475,7 +482,11 @@ impl OsvChecker {
         }
         let key = lookup_key(ecosystem, name, version);
         let entry = self.cache_entry(&key).await;
-        let result = entry.get_or_init(|| self.lookup(key.clone())).await.clone();
+        let result = entry
+            .result
+            .get_or_init(|| self.lookup(key.clone(), &entry))
+            .await
+            .clone();
         if result.is_err() {
             // 失敗は覚えない。同じ照会を待っていた呼び出しには同じ失敗を返し、次の呼び出しが問い合わせ直す
             let mut cache = self.cache.lock().await;
@@ -509,17 +520,33 @@ impl OsvChecker {
                 return;
             }
             let entry = checker.cache_entry(&key).await;
-            entry.get_or_init(|| checker.lookup(key)).await;
+            entry
+                .result
+                .get_or_init(|| checker.lookup(key, &entry))
+                .await;
         })
     }
 
-    async fn cache_entry(&self, key: &LookupKey) -> Arc<OnceCell<Result<Vec<Advisory>, String>>> {
+    async fn cache_entry(&self, key: &LookupKey) -> Arc<AdvisoryEntry> {
         Arc::clone(self.cache.lock().await.entry(key.clone()).or_default())
     }
 
     /// 照会を待ち行列に積み、答えを待つ。要求の枠が空けば、そのとき積まれている照会を
     /// まとめて自分で送る (先に答えが届けば枠を待たない)。
-    async fn lookup(&self, key: LookupKey) -> Result<Vec<Advisory>, String> {
+    async fn lookup(&self, key: LookupKey, entry: &AdvisoryEntry) -> Result<Vec<Advisory>, String> {
+        if let Some(mut ready) = entry.fallback.clone() {
+            // 詳細を再利用できない版と、送信が中断・拒否された版は /query で確認する。
+            if ready.wait_for(Option::is_some).await.is_ok() {
+                let records = self.records.lock().await;
+                if let Some(ids) = ready.borrow().as_deref()
+                    && let Some(result) = records.resolve(&key, ids)
+                {
+                    return Ok(result);
+                }
+            }
+            let _slot = self.requests.slots.acquire().await;
+            return self.query(&key.0, &key.1, &key.2).await;
+        }
         let (reply, mut answer) = oneshot::channel();
         self.requests.push(WaitingLookup {
             key: key.clone(),
@@ -647,22 +674,41 @@ impl OsvChecker {
         if self.mock_versions.is_some() {
             return;
         }
-        let keys: Vec<_> = versions
-            .iter()
-            .take(MAX_BATCH_QUERIES)
-            .map(|v| (ecosystem.to_owned(), name.to_owned(), v.clone()))
-            .collect();
-        if keys.len() < 2 {
-            return;
-        }
+        let mut replies = Vec::new();
+        // 通常照会、先読み、他の宣言が予約した版を除き、残りを候補順のまま一度に予約する。
+        let keys = {
+            let mut cache = self.cache.lock().await;
+            let mut seen = HashSet::new();
+            let keys: Vec<_> = versions
+                .iter()
+                .filter(|v| seen.insert(v.as_str()))
+                .map(|v| lookup_key(ecosystem, name, v))
+                .filter(|key| !cache.contains_key(key))
+                .take(MAX_BATCH_QUERIES)
+                .collect();
+            if keys.len() < 2 {
+                return;
+            }
+            for key in &keys {
+                let (reply, ready) = watch::channel(None);
+                replies.push(reply);
+                cache.insert(
+                    key.clone(),
+                    Arc::new(AdvisoryEntry {
+                        fallback: Some(ready),
+                        ..Default::default()
+                    }),
+                );
+            }
+            keys
+        };
         let _slot = self.requests.slots.acquire().await;
         let Ok(results) = self.query_batch(&keys).await else {
             return;
         };
-        let mut records = self.records.lock().await;
-        for (key, result) in keys.into_iter().zip(results) {
+        for (reply, result) in replies.into_iter().zip(results) {
             if result.next_page_token.as_deref().is_none_or(str::is_empty) {
-                records.batches.insert(key, result.vulns);
+                let _ = reply.send(Some(result.vulns));
             }
         }
     }
@@ -712,13 +758,6 @@ impl OsvChecker {
         name: &str,
         version: &str,
     ) -> Result<Vec<Advisory>, String> {
-        if let Some(result) = self.records.lock().await.resolve(&(
-            ecosystem.to_owned(),
-            name.to_owned(),
-            version.to_owned(),
-        )) {
-            return Ok(result);
-        }
         let mut advisories = Vec::new();
         let mut seen_tokens = HashSet::new();
         let mut page_token = None;
@@ -1478,6 +1517,114 @@ mod tests {
                 "/v1/querybatch 1.1.0,1.2.0",
                 "/v1/query 1.1.0",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ten_members_share_one_batch_of_twenty_osv_fallbacks() {
+        let (url, log) = serve_osv_after(Duration::ZERO, |path, body| match path {
+            "/v1/query" if body["version"] == "1.0.21" => {
+                ("200 OK", r#"{"vulns":[{"id":"HEAD"}]}"#.into())
+            }
+            "/v1/querybatch" => ("200 OK", batch_response(body, |_| serde_json::json!({}))),
+            _ => ("400 Bad Request", String::new()),
+        });
+        let checker = OsvChecker::with_api(&url, MAX_CONCURRENT_REQUESTS);
+        let versions: Vec<_> = (1..=20).rev().map(|i| format!("1.0.{i}")).collect();
+        futures::future::join_all((0..10).map(|_| async {
+            assert_eq!(
+                ids(checker.advisories("npm", "lib", "1.0.21").await),
+                ["HEAD"]
+            );
+            checker.prepare_fallbacks("npm", "lib", &versions).await;
+            assert!(ids(checker.advisories("npm", "lib", "1.0.20").await).is_empty());
+        }))
+        .await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "/v1/query 1.0.21".to_owned(),
+                format!("/v1/querybatch {}", versions.join(","))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn osv_fallbacks_use_normalized_names_and_skip_cached_and_duplicate_versions() {
+        for (ecosystem, name, canonical) in [
+            ("Packagist", "GuzzleHttp/Guzzle", "guzzlehttp/guzzle"),
+            ("Maven", "gradle:wrapper", "org.gradle:gradle-core"),
+        ] {
+            let (url, log) = serve_osv_after(Duration::ZERO, move |path, body| match path {
+                "/v1/query" if body["version"] == "4" => ("200 OK", "{}".into()),
+                "/v1/querybatch"
+                    if body["queries"].as_array().unwrap().iter().all(|query| {
+                        query["package"]["name"] == canonical
+                            && query["package"]["ecosystem"] == ecosystem
+                    }) =>
+                {
+                    ("200 OK", batch_response(body, |_| serde_json::json!({})))
+                }
+                _ => ("400 Bad Request", String::new()),
+            });
+            let checker = OsvChecker::with_api(&url, 1);
+            checker.prefetch(ecosystem, canonical, "4").await.unwrap();
+            checker
+                .prepare_fallbacks(
+                    ecosystem,
+                    name,
+                    &["3".into(), "4".into(), "3".into(), "2".into()],
+                )
+                .await;
+            checker
+                .prepare_fallbacks(ecosystem, canonical, &["2".into(), "3".into()])
+                .await;
+            for version in ["2", "3", "4"] {
+                assert!(ids(checker.advisories(ecosystem, canonical, version).await).is_empty());
+            }
+            assert_eq!(*log.lock().unwrap(), ["/v1/query 4", "/v1/querybatch 3,2"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn osv_fallbacks_share_in_flight_lookups_in_both_directions() {
+        let (url, log) = serve_osv_after(Duration::ZERO, |path, body| match path {
+            "/v1/query" if body["version"] == "4" => ("200 OK", "{}".into()),
+            "/v1/querybatch" => ("200 OK", batch_response(body, |_| serde_json::json!({}))),
+            _ => ("400 Bad Request", String::new()),
+        });
+        let checker = OsvChecker::with_api(&url, 1);
+        let versions = ["4".into(), "3".into(), "2".into()];
+        let (first, (), last) = tokio::join!(
+            biased;
+            checker.advisories("npm", "lib", "4"),
+            checker.prepare_fallbacks("npm", "lib", &versions),
+            checker.advisories("npm", "lib", "3"),
+        );
+        assert!(ids(first).is_empty());
+        assert!(ids(last).is_empty());
+        assert_eq!(*log.lock().unwrap(), ["/v1/query 4", "/v1/querybatch 3,2"]);
+    }
+
+    #[tokio::test]
+    async fn rejected_osv_fallbacks_still_retry_failed_detail_queries() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (url, log) = serve_osv_after(Duration::ZERO, move |path, _| match path {
+            "/v1/querybatch" => ("400 Bad Request", String::new()),
+            _ if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+                ("400 Bad Request", String::new())
+            }
+            _ => ("200 OK", r#"{"vulns":[{"id":"SECOND"}]}"#.into()),
+        });
+        let checker = OsvChecker::with_api(&url, 1);
+        checker
+            .prepare_fallbacks("npm", "lib", &["2".into(), "1".into()])
+            .await;
+        assert!(checker.advisories("npm", "lib", "2").await.is_err());
+        assert_eq!(ids(checker.advisories("npm", "lib", "2").await), ["SECOND"]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["/v1/querybatch 2,1", "/v1/query 2", "/v1/query 2"]
         );
     }
 

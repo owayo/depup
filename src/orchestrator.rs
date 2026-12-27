@@ -2610,6 +2610,34 @@ impl OsvJudgeContext<'_> {
     }
 }
 
+/// 同順位では元の並びを保つ。整列済みの一覧なら先頭か末尾を使い、順不同なら
+/// 先に上位の候補を選んで、その分だけを並べる。
+fn osv_fallback_versions<'a>(
+    dep: &Dependency,
+    versions: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let limit = crate::osv::MAX_BATCH_QUERIES;
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<_> = versions.filter(|v| seen.insert(*v)).enumerate().collect();
+    let order = |(i, a): &(usize, &str), (j, b): &(usize, &str)| {
+        compare_dependency_versions(dep, b, a).then_with(|| i.cmp(j))
+    };
+    if candidates.is_sorted_by(|a, b| order(a, b).is_gt()) {
+        candidates.reverse();
+    } else if !candidates.is_sorted_by(|a, b| order(a, b).is_lt()) {
+        if candidates.len() > limit {
+            candidates.select_nth_unstable_by(limit, order);
+            candidates.truncate(limit);
+        }
+        candidates.sort_unstable_by(order);
+    }
+    candidates
+        .into_iter()
+        .take(limit)
+        .map(|(_, version)| version.to_owned())
+        .collect()
+}
+
 async fn judge_with_osv(
     orchestrator: &Orchestrator,
     adapter: &(dyn RegistryAdapter + Send + Sync),
@@ -2696,13 +2724,13 @@ async fn judge_with_osv(
 
         if !fallbacks.chain.is_empty() && !prepared.contains(&target) {
             // 通常の判定が選べる版だけを問い合わせ、到着順で優先順位が変わらないようにする。
-            let mut versions: Vec<_> = allowed
-                .iter()
-                .filter(|v| judge.judge(dep, std::slice::from_ref(*v)).is_update())
-                .map(|v| v.version.clone())
-                .collect();
-            versions.sort_by(|a, b| compare_dependency_versions(dep, b, a));
-            versions.truncate(crate::osv::MAX_BATCH_QUERIES);
+            let versions = osv_fallback_versions(
+                dep,
+                allowed
+                    .iter()
+                    .filter(|v| judge.judge(dep, std::slice::from_ref(*v)).is_update())
+                    .map(|v| v.version.as_str()),
+            );
             checker
                 .prepare_fallbacks(ecosystem, &dep.name, &versions)
                 .await;
@@ -5286,6 +5314,30 @@ mod tests {
         );
         assert!(warnings.is_empty());
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn osv_fallbacks_keep_the_first_hundred_distinct_versions_in_stable_order() {
+        use crate::domain::{VersionSpec, VersionSpecKind};
+        let dep = Dependency::production(
+            "library",
+            VersionSpec::new(VersionSpecKind::Caret, "^1.0.0", "1.0.0"),
+            Language::Rust,
+        );
+        let mut versions: Vec<_> = (1..=120).map(|i| format!("1.0.{i}")).collect();
+        let select = |v: &[String]| osv_fallback_versions(&dep, v.iter().map(String::as_str));
+        let mut expected = versions[20..].to_vec();
+        expected.reverse();
+        assert_eq!(select(&versions), expected);
+        versions.reverse();
+        assert_eq!(select(&versions), expected);
+        // 同順位の別ビルドが 100 件目の境に来たら、入力で先に出た方を選ぶ。
+        versions.rotate_left(53);
+        versions.insert(0, "1.0.21+z".into());
+        versions.insert(1, "1.0.120".into());
+        versions.insert(2, "1.0.21+a".into());
+        expected[99] = "1.0.21+z".into();
+        assert_eq!(select(&versions), expected);
     }
 
     fn make_args(args: &[&str]) -> CliArgs {
