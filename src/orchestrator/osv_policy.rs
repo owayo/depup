@@ -88,7 +88,9 @@ impl Orchestrator {
         manifest: &ManifestInfo,
         dependencies: &[Dependency],
     ) -> BTreeMap<String, String> {
-        self.osv_baselines_in(manifest, dependencies, &mut NodeWorkspaces::default())
+        let directory = (manifest.language == Language::Node)
+            .then(|| NodeWorkspaces::default().directory(&manifest.path));
+        self.osv_baselines_in(manifest, dependencies, directory.as_deref())
             .await
     }
 
@@ -96,7 +98,7 @@ impl Orchestrator {
         &self,
         manifest: &ManifestInfo,
         dependencies: &[Dependency],
-        workspaces: &mut NodeWorkspaces,
+        node_directory: Option<&Path>,
     ) -> BTreeMap<String, String> {
         let mut result = BTreeMap::new();
         if !self.osv_active() || !self.osv_risk_tradeoff_enabled() {
@@ -136,7 +138,7 @@ impl Orchestrator {
                 let entries = crate::node_lock::osv_direct_baselines(
                     &manifest.path,
                     &self.node_baselines,
-                    workspaces,
+                    node_directory.expect("selected Node dependency has a resolution directory"),
                 )
                 .await;
                 for dep in dependencies {

@@ -24,9 +24,9 @@ pub(crate) mod owners;
 mod packagist;
 mod pypi;
 mod pypi_provenance;
-pub(crate) use pypi_provenance::PypiReleases;
 #[cfg(test)]
 pub(crate) use pypi_provenance::Release as PypiRelease;
+pub(crate) use pypi_provenance::{PypiMetadata, PypiReleases};
 mod rubygems;
 pub(crate) mod versions;
 

@@ -111,7 +111,10 @@ async fn pnpm_detection_osv_and_overrides_use_the_same_membership() {
         )
         .await;
     assert_eq!(workspace_counts::take().expansions, 1);
-    assert_eq!(*auditor.override_calls.lock().unwrap(), [root.clone()]);
+    assert_eq!(
+        auditor.override_calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&root)
+    );
     assert_eq!(result.summary.total_skips(), 3);
     assert_eq!(
         result
@@ -285,9 +288,9 @@ async fn selected_member_keeps_osv_baseline_when_other_dependencies_are_filtered
     );
     orchestrator
         .node_baselines
-        .lock()
-        .await
-        .insert(root.clone(), Ok(snapshot));
+        .entry(&root)
+        .set(Ok(snapshot))
+        .unwrap();
     let result = run(&orchestrator, &[&root], &FakeAuditor::default()).await;
     assert!(
         result.errors.iter().all(OrchestratorError::is_warning),

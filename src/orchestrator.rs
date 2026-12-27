@@ -27,6 +27,7 @@ pub mod lock_audit;
 mod node_preflight;
 mod osv_policy;
 pub(crate) mod osv_report;
+mod preparation;
 use crate::manifest::{
     GradleFile, ManifestInfo, ManifestParser, ManifestWriter, PyprojectTomlParser,
     RegistryLockEntries, WriteResult, find_cargo_lock_upward, has_gradle_wrapper_checksum,
@@ -48,6 +49,7 @@ use crate::update::{
 };
 use futures::stream::{self, StreamExt};
 use indicatif::ProgressBar;
+use preparation::{CheckPlan, NodeChecks, Preparation};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -135,7 +137,7 @@ where
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-/// check の段で、依存を確かめる前にマニフェストの順に済ませた準備。
+/// check の段で、依存を確かめる前に済ませた準備。
 struct PreparedManifest<'a> {
     age_seconds: Option<u64>,
     age_source: String,
@@ -182,13 +184,6 @@ pub use crate::cargo_rollback::audit::{
 use crate::registry::versions::SharedVersions;
 pub use crate::registry::versions::VersionCache;
 
-/// OSV の基準版と pnpm の overrides が参照する、書き込み前の解決単位。
-struct NodeChecks<'a, A> {
-    workspaces: NodeWorkspaces,
-    settings: BTreeMap<PathBuf, Result<crate::pnpm_overrides::PnpmOverrides, String>>,
-    auditor: &'a A,
-}
-
 /// パース済みマニフェスト (parse_phase → check_phase の受け渡し用)
 struct ParsedManifest<'a> {
     info: &'a ManifestInfo,
@@ -207,7 +202,7 @@ pub struct Orchestrator {
     /// 直接依存の候補取得・既存 lock・install 後の lock で同じ npm の応答を使う。
     pub(crate) npm: NpmAdapter,
     node_baselines: crate::node_lock::BaselineCache,
-    pypi_releases: tokio::sync::Mutex<BTreeMap<(String, bool), Arc<crate::registry::PypiReleases>>>,
+    preparation: Preparation,
     /// crates.io の 1 リクエスト/秒 間隔を実行全体で共有する状態。
     /// アダプタごとに持たせるとマニフェスト境界やフェーズ境界で間隔がリセットされる
     crates_io_rate_limit: Arc<CratesIoRateLimit>,
@@ -451,7 +446,7 @@ impl Orchestrator {
             client,
             npm,
             node_baselines: Default::default(),
-            pypi_releases: Default::default(),
+            preparation: Preparation::new(),
             crates_io_rate_limit: Arc::new(CratesIoRateLimit::new()),
             versions: crate::registry::versions::VersionFetcher::new(
                 DEFAULT_CONCURRENCY,
@@ -950,11 +945,7 @@ impl Orchestrator {
             progress,
             &mut summary,
             &mut errors,
-            NodeChecks {
-                workspaces,
-                settings: BTreeMap::new(),
-                auditor,
-            },
+            NodeChecks::new(workspaces, auditor),
         )
         .await;
         // Cargo の解決単位 (cargo locate-project) は、直接依存どうしの要求の確認と、
@@ -1118,7 +1109,7 @@ impl Orchestrator {
 
     /// チェック phase: 各依存のバージョンを並列取得し、`judge` で判定して `summary` に集約する。
     ///
-    /// 準備 (設定の解釈と通知・pnpm の overrides の確認・adapter の用意) はマニフェストの順に済ませ、
+    /// 設定と通知の順序を保って pnpm・PyPI・所有者の事前照会を並行に進め、
     /// 依存はマニフェストをまたいで並列に確かめる (Swift は `check_batches`)。結果とエラーは
     /// マニフェストの順・依存の順に集める。
     async fn check_phase<'a>(
@@ -1128,41 +1119,13 @@ impl Orchestrator {
         progress: &mut Progress,
         summary: &mut UpdateSummary,
         errors: &mut Vec<OrchestratorError>,
-        mut node: NodeChecks<'_, impl node_preflight::ExistingLockAuditor>,
+        node: NodeChecks<'_, impl node_preflight::ExistingLockAuditor>,
     ) {
         let total_deps: usize = parsed.iter().map(|p| p.dependencies.len()).sum();
         progress.start(total_deps as u64, "Checking dependencies");
         let progress_bar = progress.bar();
 
-        let mut ages = self.age_resolver();
-        // 別のマニフェストの範囲指定が先に同じ crate の版一覧を取る場合もある。
-        // すべての完全一致の宣言を先に集め、同じアダプタで候補を取る (#396)。
-        let exact = parsed
-            .iter()
-            .filter(|manifest| manifest.info.language == Language::Rust)
-            .flat_map(|manifest| &manifest.dependencies)
-            .filter(|dep| {
-                !dep.is_git() && dep.version_spec.kind == crate::domain::VersionSpecKind::Exact
-            })
-            .map(|dep| dep.name.to_ascii_lowercase())
-            .collect();
-        let crates_io = Arc::new(
-            self.crates_io_adapter()
-                .for_direct_dependencies(exact, Arc::clone(&self.versions.published)),
-        );
-        let mut prepared = Vec::with_capacity(parsed.len());
-        for manifest in parsed {
-            prepared.push(
-                self.prepare_manifest_check(
-                    manifest,
-                    progress,
-                    &mut node,
-                    &mut ages,
-                    &crates_io,
-                )
-                .await,
-            );
-        }
+        let prepared = self.prepare_manifests(parsed, progress, node).await;
 
         let ready: Vec<_> = prepared
             .iter()
@@ -1304,18 +1267,22 @@ impl Orchestrator {
             .await;
     }
 
-    /// check の段で、1 つのマニフェストの依存を確かめる準備をする (マニフェストの順に呼ぶ)。
-    ///
-    /// 設定の通知と pnpm の overrides の確認はここで出す。設定を解釈できないなど依存を
-    /// 確かめずに止める場合は、そのマニフェストの位置に出すエラーを返す。
+    /// 設定と所属を確定したマニフェストの事前照会。通知の表示は呼び出し側で入力順に行う。
     async fn prepare_manifest_check<'a>(
         &self,
-        manifest: ParsedManifest<'a>,
-        progress: &mut Progress,
-        node: &mut NodeChecks<'_, impl node_preflight::ExistingLockAuditor>,
-        ages: &mut age::Resolver<'_>,
+        plan: CheckPlan<'a>,
+        auditor: &impl node_preflight::ExistingLockAuditor,
+        messages: &mut Vec<String>,
         crates_io: &Arc<CratesIoAdapter>,
     ) -> Result<PreparedManifest<'a>, OrchestratorError> {
+        let CheckPlan {
+            manifest,
+            mut filter,
+            policy,
+            notices,
+            age_source,
+            node,
+        } = plan;
         let ParsedManifest {
             info,
             dependencies,
@@ -1323,12 +1290,6 @@ impl Orchestrator {
             excluded_owner_keys,
         } = manifest;
         let dir = info.path.parent().unwrap_or(&self.args.path);
-        let (mut filter, policy, notices, age_source) = self
-            .manifest_filter_with_source(ages, dir, info.language)
-            .map_err(|message| OrchestratorError::ManifestParseError {
-                path: info.path.display().to_string(),
-                message,
-            })?;
         filter.age_exempt.excluded_owner_keys = excluded_owner_keys;
         if info.language == Language::Python
             && !filter.age_exempt.is_empty()
@@ -1340,37 +1301,20 @@ impl Orchestrator {
                 .filter(|dep| filter.package_filter_skip_reason(dep).is_none())
                 .map(|dep| crate::manifest::normalize_python_package_name(&dep.name))
                 .collect();
-            self.prepare_pypi(&mut filter.age_exempt, cutoff, names, false)
-                .await;
+            messages.extend(
+                self.prepare_pypi(&mut filter.age_exempt, cutoff, names, false)
+                    .await,
+            );
         }
-        // 設定を確かめてから通知する。止めたマニフェストについて、採らなかった設定を
-        // 使うような通知を出さない (#167)
-        for notice in ages.unseen_notices(notices) {
-            // 進捗バーの表示中は、バーと混ざらないように出す
-            progress.suspend(|| eprintln!("{notice}"));
-        }
-        let overrides = if info.language == Language::Node
-            && dependencies
-                .iter()
-                .any(|dependency| filter.package_filter_skip_reason(dependency).is_none())
-        {
-            let scope = node.workspaces.directory(&info.path);
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                node.settings.entry(scope.clone())
-            {
-                entry.insert(node.auditor.overrides(&scope).await);
-            }
-            match &node.settings[&scope] {
-                Ok(settings) => Some(settings),
-                Err(message) => {
-                    return Err(OrchestratorError::ManifestParseError {
-                        path: info.path.display().to_string(),
-                        message: format!("could not verify effective pnpm overrides: {message}"),
-                    });
+        messages.extend(notices);
+        let overrides = match &node {
+            Some(scope) => Some(scope.overrides(auditor).await.map_err(|message| {
+                OrchestratorError::ManifestParseError {
+                    path: info.path.display().to_string(),
+                    message: format!("could not verify effective pnpm overrides: {message}"),
                 }
-            }
-        } else {
-            None
+            })?),
+            None => None,
         };
         if filter.min_age.is_some()
             && !filter.age_exempt.github.is_empty()
@@ -1380,8 +1324,7 @@ impl Orchestrator {
                 Language::Rust | Language::Go | Language::Swift | Language::Python
             )
         {
-            progress
-                .suspend(|| eprintln!("Notice: age_exempt.github does not cover this registry"));
+            messages.push("Notice: age_exempt.github does not cover this registry".into());
         }
         // 私設のレジストリやリポジトリから取る依存は、公開レジストリの版で判定しない (#91)。
         let sources = RegistrySources::for_manifest(info, &self.args.path);
@@ -1409,20 +1352,23 @@ impl Orchestrator {
                 _ => None,
             };
             if let Some(source) = source {
+                let rules = &filter.age_exempt;
                 stream::iter(
                     dependencies
                         .iter()
                         .zip(&skips)
                         .filter(|(dep, skip)| skip.is_none() && !dep.is_git()),
                 )
-                .for_each_concurrent(6, |(dep, _)| {
+                .for_each_concurrent(preparation::REQUEST_LIMIT, |(dep, _)| async move {
+                    let _permit = self.preparation.requests.acquire().await.unwrap();
                     crate::registry::owners::prepare(
-                        &filter.age_exempt,
+                        rules,
                         &self.client,
                         &self.crates_io_rate_limit,
                         source,
                         &dep.name,
                     )
+                    .await
                 })
                 .await;
             }
@@ -1466,8 +1412,12 @@ impl Orchestrator {
             if dependencies.iter().zip(&skips).any(|(dep, skip)| {
                 skip.is_none() && !dep.is_git() && judge.should_skip(dep).is_none()
             }) {
-                self.osv_baselines_in(info, &dependencies, &mut node.workspaces)
-                    .await
+                self.osv_baselines_in(
+                    info,
+                    &dependencies,
+                    node.as_ref().map(|scope| scope.directory.as_path()),
+                )
+                .await
             } else {
                 BTreeMap::new()
             };
@@ -1724,7 +1674,7 @@ impl Orchestrator {
         cutoff: chrono::DateTime<chrono::Utc>,
         mut names: BTreeSet<String>,
         install: bool,
-    ) {
+    ) -> Vec<String> {
         use crate::update::Source;
         let verify = !rules.github.is_empty() && rules.limits.is_some();
         let configured = rules
@@ -1746,52 +1696,14 @@ impl Orchestrator {
         }
         let mut results = stream::iter(names)
             .map(|name| self.pypi_metadata(name, cutoff, verify))
-            .buffer_unordered(6);
-        while let Some((name, releases)) = results.next().await {
+            .buffer_unordered(preparation::REQUEST_LIMIT);
+        let mut warnings = Vec::new();
+        while let Some((name, releases, warning)) = results.next().await {
+            warnings.extend(warning);
             rules.pypi.insert(name, releases);
         }
-    }
-
-    async fn pypi_metadata(
-        &self,
-        name: String,
-        cutoff: chrono::DateTime<chrono::Utc>,
-        verify: bool,
-    ) -> (String, Arc<crate::registry::PypiReleases>) {
-        let key = (name.clone(), verify);
-        if let Some(releases) = self.pypi_releases.lock().await.get(&key).cloned() {
-            return (name, releases);
-        }
-        let releases = crate::registry::PypiReleases::fetch(
-            &self.client,
-            &name,
-            cutoff,
-            self.evaluated_at,
-            verify,
-            self.global_config
-                .as_ref()
-                .map(|config| &config.age_exempt.verified),
-        )
-        .await;
-        let releases = if let Some((releases, versions)) = releases {
-            self.versions
-                .cache
-                .lock()
-                .await
-                .insert_if_absent((Language::Python, name.clone()), versions);
-            releases
-        } else {
-            eprintln!(
-                "Warning: PyPI metadata unavailable for {name}. Keeping the normal age cutoff."
-            );
-            Default::default()
-        };
-        let releases = Arc::new(releases);
-        self.pypi_releases
-            .lock()
-            .await
-            .insert(key, releases.clone());
-        (name, releases)
+        warnings.sort();
+        warnings
     }
 
     /// member 内で起動した場合も、cargo が実際に更新する workspace lock を監査する。

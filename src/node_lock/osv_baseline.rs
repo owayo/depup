@@ -99,10 +99,12 @@ pub(crate) fn osv_packages(snapshot: &LockSnapshot) -> Result<BTreeSet<(String, 
     Ok(snapshot.packages.clone())
 }
 
+type SnapshotEntry = std::sync::Arc<tokio::sync::OnceCell<Result<LockSnapshot, String>>>;
+
 /// 更新前の OSV 比較専用。書き込み後の監査には使い回さない。
 #[derive(Default)]
 pub(crate) struct BaselineCache {
-    pnpm: tokio::sync::Mutex<BTreeMap<PathBuf, Result<LockSnapshot, String>>>,
+    pnpm: std::sync::Mutex<BTreeMap<PathBuf, SnapshotEntry>>,
     npm: tokio::sync::Mutex<NpmBaselines>,
 }
 
@@ -196,37 +198,52 @@ impl NpmBaselines {
     }
 }
 
+impl BaselineCache {
+    /// マップを触るのはルート別の待ち合わせ先を得る間だけ。pnpm の実行は別のルートを待たせない。
+    pub(crate) fn entry(&self, directory: &Path) -> SnapshotEntry {
+        self.pnpm
+            .lock()
+            .unwrap()
+            .entry(directory.into())
+            .or_default()
+            .clone()
+    }
+}
+
 pub(crate) async fn osv_direct_baselines(
     manifest: &Path,
     cache: &BaselineCache,
-    workspaces: &mut crate::node_scope::NodeWorkspaces,
+    directory: &Path,
 ) -> BTreeMap<String, (String, String)> {
-    read_direct(manifest, cache, workspaces.directory(manifest))
-        .await
-        .unwrap_or_default()
+    read_direct(manifest, cache, directory, || {
+        resolve_program("pnpm", directory)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 async fn read_direct(
     manifest: &Path,
     cache: &BaselineCache,
-    directory: PathBuf,
+    directory: &Path,
+    pnpm: impl FnOnce() -> PathBuf,
 ) -> Result<BTreeMap<String, (String, String)>, String> {
     let parent = manifest.parent().ok_or("manifest has no directory")?;
     let manager = crate::package_manager::SystemPackageManager::new()
-        .resolve_package_manager(crate::domain::Language::Node, &directory)
+        .resolve_package_manager(crate::domain::Language::Node, directory)
         .map(|(_, manager)| manager);
     if manager == Some("pnpm") && directory.join("pnpm-lock.yaml").is_file() {
         // マニフェストを書き換える前の比較なので、起動時の PATH の pnpm で読む。
-        let mut snapshots = cache.pnpm.lock().await;
-        let entry = match snapshots.entry(directory.clone()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                refresh_snapshot(&directory, &resolve_program("pnpm", &directory))
+        let entry = cache.entry(directory);
+        let snapshot = entry
+            .get_or_init(|| async {
+                refresh_snapshot(directory, &pnpm())
                     .await
-                    .map(|(_, snapshot)| snapshot),
-            ),
-        };
-        let snapshot = entry.as_ref().map_err(Clone::clone)?;
+                    .map(|(_, snapshot)| snapshot)
+            })
+            .await
+            .as_ref()
+            .map_err(Clone::clone)?;
         let importer = parent.canonicalize().map_err(|error| error.to_string())?;
         return Ok(snapshot
             .direct_edges
@@ -290,6 +307,51 @@ fn npm_direct_dependencies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 同時に要求した8件のうち、同じルートの pnpm list は失敗した場合も一度だけ。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pnpm_baseline_requests_share_only_their_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let pnpm = temp.path().join("pnpm");
+        crate::test_support::exec::write_script(
+            &pnpm,
+            "#!/bin/sh\necho \"$1\" >> calls\nsleep 0.03\nexit 1\n",
+            0o755,
+        );
+        for roots in [1, 8] {
+            let cache = BaselineCache::default();
+            let directories: Vec<_> = (0..roots)
+                .map(|index| {
+                    let dir = temp.path().join(format!("{roots}-{index}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+                    std::fs::write(dir.join("package.json"), "{}").unwrap();
+                    dir
+                })
+                .collect();
+            let start = std::time::Instant::now();
+            let (cache, program) = (&cache, &pnpm);
+            stream::iter(directories.iter().cycle().take(8))
+                .for_each_concurrent(4, |dir| async move {
+                    let result =
+                        read_direct(&dir.join("package.json"), cache, dir, || program.clone())
+                            .await;
+                    assert!(result.unwrap_err().contains("pnpm list"));
+                })
+                .await;
+            for dir in directories {
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("calls")).unwrap(),
+                    "list\n"
+                );
+            }
+            eprintln!(
+                "{roots} roots, 8 requests, {roots} pnpm list, elapsed={:?}",
+                start.elapsed()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn missing_pnpm_lock_needs_no_list_for_either_baseline() {
@@ -431,8 +493,11 @@ fi
             let config = crate::config::DepupConfig::from_dir(root).unwrap();
             assert_eq!(config.directories.len(), count);
             let cache = BaselineCache::default();
+            let mut workspaces = crate::node_scope::NodeWorkspaces::default();
             for (i, dir) in config.directories.iter().enumerate() {
-                let result = osv_direct_baselines(&dir.join("package.json"), &cache).await;
+                let manifest = dir.join("package.json");
+                let directory = workspaces.directory(&manifest);
+                let result = osv_direct_baselines(&manifest, &cache, &directory).await;
                 let version = if i % 2 == 0 { "1.1.0" } else { "1.0.0" };
                 assert_eq!(result.len(), 1, "{result:?}");
                 assert_eq!(result["alias"], ("real".into(), version.into()));
@@ -460,21 +525,25 @@ fi
         std::fs::write(&manifest, original).unwrap();
         std::fs::write(&lock, json("1.0.0")).unwrap();
         assert_eq!(
-            osv_direct_baselines(&manifest, &cache).await["alias"].1,
+            osv_direct_baselines(&manifest, &cache, root).await["alias"].1,
             "1.0.0"
         );
         std::fs::write(&lock, json("1.1.0")).unwrap();
         assert_eq!(
-            osv_direct_baselines(&manifest, &cache).await["alias"].1,
+            osv_direct_baselines(&manifest, &cache, root).await["alias"].1,
             "1.1.0"
         );
         std::fs::write(&shrinkwrap, "{").unwrap();
         for _ in 0..2 {
-            assert!(osv_direct_baselines(&manifest, &cache).await.is_empty());
+            assert!(
+                osv_direct_baselines(&manifest, &cache, root)
+                    .await
+                    .is_empty()
+            );
         }
         std::fs::write(&shrinkwrap, json("1.2.0")).unwrap();
         assert_eq!(
-            osv_direct_baselines(&manifest, &cache).await["alias"].1,
+            osv_direct_baselines(&manifest, &cache, root).await["alias"].1,
             "1.2.0"
         );
         std::fs::write(
@@ -483,11 +552,15 @@ fi
         )
         .unwrap();
         for _ in 0..2 {
-            assert!(osv_direct_baselines(&manifest, &cache).await.is_empty());
+            assert!(
+                osv_direct_baselines(&manifest, &cache, root)
+                    .await
+                    .is_empty()
+            );
         }
         std::fs::write(&manifest, original).unwrap();
         assert_eq!(
-            osv_direct_baselines(&manifest, &cache).await["alias"].1,
+            osv_direct_baselines(&manifest, &cache, root).await["alias"].1,
             "1.2.0"
         );
         let npm = cache.npm.lock().await;
@@ -543,12 +616,8 @@ fi
                 "node_modules/alias":{"name":"real","version":"1.4.0","resolved":format!("https://{host}/real/-/real-1.4.0.tgz")}
             }});
             std::fs::write(&path, serde_json::to_vec(&lock).unwrap()).unwrap();
-            let baseline = osv_direct_baselines(
-                &manifest,
-                &BaselineCache::default(),
-                &mut Default::default(),
-            )
-            .await;
+            let baseline =
+                osv_direct_baselines(&manifest, &BaselineCache::default(), temp.path()).await;
             if expected {
                 assert_eq!(baseline["alias"], ("real".into(), "1.4.0".into()));
             } else {
