@@ -74,6 +74,56 @@ fn write_project(directory: &Path) {
 }
 
 #[tokio::test]
+async fn pnpm_detection_osv_and_overrides_use_the_same_membership() {
+    use crate::manifest::workspace_counts;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages: ['apps/b', 'apps/*']\n",
+    )
+    .unwrap();
+    for name in ["a", "b", "c"] {
+        write_project(&root.join("apps").join(name));
+    }
+    let mut args = crate::cli::CliArgs::parse_from(["depup", "--osv", "--dry-run", "--quiet"]);
+    args.path = root.clone();
+    let orchestrator = Orchestrator::new(args).unwrap();
+    assert!(orchestrator.osv_active() && orchestrator.osv_risk_tradeoff_enabled());
+    let auditor = FakeAuditor::default();
+    auditor.override_settings.lock().unwrap().insert(
+        root.clone(),
+        Ok(crate::pnpm_overrides::PnpmOverrides::for_selectors(&[
+            "example",
+        ])),
+    );
+    workspace_counts::take();
+    let mut workspaces = NodeWorkspaces::default();
+    let detection = workspaces.detect(&root);
+    let result = orchestrator
+        .process_detected(
+            &detection.manifests,
+            &mut Progress::new(false),
+            workspaces,
+            &auditor,
+            &crate::cargo_scope::SystemCargoScopeResolver,
+        )
+        .await;
+    assert_eq!(workspace_counts::take().expansions, 1);
+    assert_eq!(*auditor.override_calls.lock().unwrap(), [root.clone()]);
+    assert_eq!(result.summary.total_skips(), 3);
+    assert_eq!(
+        result
+            .summary
+            .by_language(Language::Node)
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>(),
+        ["b", "a", "c"].map(|name| root.join("apps").join(name).join("package.json"))
+    );
+}
+
+#[tokio::test]
 async fn pnpm_overrides_are_cached_per_workspace_and_protect_dry_run_without_age() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -553,7 +603,8 @@ async fn policy_resolution_error_is_a_preflight_failure() {
     );
     let blocked = preflight(
         &result.summary,
-        &ScopeContext {
+        &mut ScopeContext {
+            node: NodeWorkspaces::default(),
             manifests: &detect_manifests(temp.path()),
             cargo: &membership,
         },

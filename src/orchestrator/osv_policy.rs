@@ -88,6 +88,16 @@ impl Orchestrator {
         manifest: &ManifestInfo,
         dependencies: &[Dependency],
     ) -> BTreeMap<String, String> {
+        self.osv_baselines_in(manifest, dependencies, &mut NodeWorkspaces::default())
+            .await
+    }
+
+    pub(super) async fn osv_baselines_in(
+        &self,
+        manifest: &ManifestInfo,
+        dependencies: &[Dependency],
+        workspaces: &mut NodeWorkspaces,
+    ) -> BTreeMap<String, String> {
         let mut result = BTreeMap::new();
         if !self.osv_active() || !self.osv_risk_tradeoff_enabled() {
             return result;
@@ -123,9 +133,12 @@ impl Orchestrator {
                 }
             }
             Language::Node => {
-                let entries =
-                    crate::node_lock::osv_direct_baselines(&manifest.path, &self.node_baselines)
-                        .await;
+                let entries = crate::node_lock::osv_direct_baselines(
+                    &manifest.path,
+                    &self.node_baselines,
+                    workspaces,
+                )
+                .await;
                 for dep in dependencies {
                     if let Some((name, version)) = entries.get(dep.manifest_name())
                         && name == &dep.name

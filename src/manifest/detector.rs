@@ -7,6 +7,7 @@
 
 use super::pnpm_workspace::{self, WorkspaceGlob};
 use crate::domain::Language;
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -67,11 +68,26 @@ pub struct ManifestFile {
 /// pnpm workspace packages / go.work / settings.gradle / version catalog / mise)
 /// から集まり、同じパスが別ソース経由で二重に入ると judge も書き込みも二重に走る。
 /// 追加経路を増やすたびに重複排除を書き忘れないよう、1 箇所へ寄せる。
-fn push_unique_manifest(manifests: &mut Vec<ManifestInfo>, path: PathBuf, language: Language) {
-    if !manifests.iter().any(|m| m.path == path) {
-        manifests.push(ManifestInfo::new(path, language));
+#[derive(Default)]
+struct ManifestList {
+    ordered: Vec<ManifestInfo>,
+    seen: HashSet<PathBuf>,
+}
+
+impl ManifestList {
+    fn push(&mut self, info: ManifestInfo) {
+        #[cfg(test)]
+        workspace_counts::record(|counts| counts.path_checks += 1);
+        if self.seen.insert(info.path.clone()) {
+            self.ordered.push(info);
+        }
     }
 }
+
+fn push_unique_manifest(manifests: &mut ManifestList, path: PathBuf, language: Language) {
+    manifests.push(ManifestInfo::new(path, language));
+}
+
 /// マニフェストの検出の結果と、検出の途中で見つけた設定の問題。
 #[derive(Debug, Default)]
 pub struct ManifestDetection {
@@ -97,7 +113,7 @@ pub fn detect_manifests(dir: &Path) -> Vec<ManifestInfo> {
 /// 4. build.gradle.kts (Kotlin DSL) の存在をチェックして Gradle プロジェクトを検出する
 /// 5. gradle/*.versions.toml の Gradle version catalog を検出する
 pub fn detect_manifests_with_warnings(dir: &Path) -> ManifestDetection {
-    let mut manifests = Vec::new();
+    let mut manifests = ManifestList::default();
     let mut warnings = Vec::new();
 
     // pnpm ワークスペースかどうかを確認する
@@ -143,6 +159,7 @@ pub fn detect_manifests_with_warnings(dir: &Path) -> ManifestDetection {
     if tauri_cargo_path.exists() {
         // ワークスペースメンバー検出で既に追加済みなら、Tauri フラグだけ設定する
         if let Some(existing) = manifests
+            .ordered
             .iter_mut()
             .find(|m| m.language == Language::Rust && m.path == tauri_cargo_path)
         {
@@ -158,22 +175,11 @@ pub fn detect_manifests_with_warnings(dir: &Path) -> ManifestDetection {
     // pnpm-workspace.yaml が存在する場合、pnpm ワークスペースパッケージを確認する。
     // 解釈できない除外のパターンがあれば、外したパッケージを書き換えないよう、メンバーを
     // 1 件も足さずに警告する (ルートの package.json は上で足している、#163)
-    if is_pnpm_workspace {
-        match detect_pnpm_workspace_packages(dir) {
-            Ok(workspace_packages) => {
-                for package_path in workspace_packages {
-                    let package_json_path = package_path.join("package.json");
-                    // ルートの package.json と既出のマニフェストは重複追加しない
-                    if package_json_path.exists() && package_json_path != dir.join("package.json") {
-                        push_unique_manifest(&mut manifests, package_json_path, Language::Node);
-                    }
-                }
-            }
-            Err(error) => warnings.push(format!(
-                "{}: {error}; the workspace packages are not updated",
-                crate::user_path::display(&dir.join("pnpm-workspace.yaml"))
-            )),
-        }
+    if is_pnpm_workspace && let Err(error) = add_pnpm_workspace_manifests(&mut manifests, dir) {
+        warnings.push(format!(
+            "{}: {error}; the workspace packages are not updated",
+            crate::user_path::display(&dir.join("pnpm-workspace.yaml"))
+        ));
     }
 
     // Go workspace (go.work) のメンバーモジュールを確認する。
@@ -204,20 +210,20 @@ pub fn detect_manifests_with_warnings(dir: &Path) -> ManifestDetection {
     for mise_path in detect_mise_manifests(dir) {
         push_unique_manifest(&mut manifests, mise_path, Language::Mise);
     }
-    for manifest in &mut manifests {
+    for manifest in &mut manifests.ordered {
         if manifest.language == Language::Mise {
             manifest.mise_project = Some(dir.to_path_buf());
         }
     }
 
     ManifestDetection {
-        manifests,
+        manifests: manifests.ordered,
         warnings,
     }
 }
 
 /// Cargo workspace の起点を問わず、同じ規則でメンバーを追加する。
-fn add_cargo_workspace_manifests(manifests: &mut Vec<ManifestInfo>, dir: &Path) {
+fn add_cargo_workspace_manifests(manifests: &mut ManifestList, dir: &Path) {
     let Ok(content) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
         return;
     };
@@ -296,7 +302,25 @@ impl fmt::Display for PnpmWorkspaceError {
 /// pnpm のワークスペースの既定の除外 (`**/node_modules/**` と `**/bower_components/**`)
 const PNPM_IGNORED_DIRECTORIES: [&str; 2] = ["node_modules", "bower_components"];
 
-/// pnpm-workspace.yaml をパースしてパッケージディレクトリを返す。
+/// メンバーから起動したときも通常の検出と同じ範囲を使い、他言語は走査しない。
+pub(crate) fn detect_node_manifests(dir: &Path) -> Vec<PathBuf> {
+    let mut manifests = ManifestList::default();
+    let root = dir.join("package.json");
+    if root.exists() {
+        push_unique_manifest(&mut manifests, root, Language::Node);
+    }
+    if dir.join("pnpm-workspace.yaml").exists() {
+        // 警告を出すのは通常の検出時だけ。除外の解釈に失敗すればルートのみ。
+        let _ = add_pnpm_workspace_manifests(&mut manifests, dir);
+    }
+    manifests
+        .ordered
+        .into_iter()
+        .map(|info| info.path)
+        .collect()
+}
+
+/// pnpm-workspace.yaml をパースしてメンバーの package.json を検出順に加える。
 ///
 /// 含めるパターンは `expand_workspace_pattern` が展開できる形 (直接パス・末尾の `/*` など)
 /// だけを展開し、見つけたディレクトリを pnpm と同じ規則で絞る: 含めるパターンに一致すること
@@ -305,7 +329,12 @@ const PNPM_IGNORED_DIRECTORIES: [&str; 2] = ["node_modules", "bower_components"]
 /// 一致させる (pnpm 9 の fast-glob と同じ。外すパッケージが pnpm より少なくならない)。
 ///
 /// 除外のパターンを 1 つでも照合できなければ、途中まで集めたメンバーも返さない。
-fn detect_pnpm_workspace_packages(dir: &Path) -> Result<Vec<PathBuf>, PnpmWorkspaceError> {
+fn add_pnpm_workspace_manifests(
+    manifests: &mut ManifestList,
+    dir: &Path,
+) -> Result<(), PnpmWorkspaceError> {
+    #[cfg(test)]
+    workspace_counts::record(|counts| counts.expansions += 1);
     let workspace_file = dir.join("pnpm-workspace.yaml");
     let content = std::fs::read_to_string(&workspace_file).map_err(PnpmWorkspaceError::Read)?;
     // 先頭の BOM を外さないと 1 行目の `packages:` を見落とし、メンバーを 1 件も見つけない (#159)
@@ -331,7 +360,6 @@ fn detect_pnpm_workspace_packages(dir: &Path) -> Result<Vec<PathBuf>, PnpmWorksp
         }
     }
 
-    let mut packages = Vec::new();
     for pattern in includes {
         // 照合できない含めるパターンは、これまでどおり何も足さない (取りこぼすだけで安全側)
         let Ok(include) = WorkspaceGlob::parse(pattern) else {
@@ -348,13 +376,16 @@ fn detect_pnpm_workspace_packages(dir: &Path) -> Result<Vec<PathBuf>, PnpmWorksp
                 && !exclusions
                     .iter()
                     .any(|exclusion| exclusion.matches(&relative, true));
-            if selected && !packages.contains(&path) {
-                packages.push(path);
+            if selected {
+                let manifest = path.join("package.json");
+                if manifest.exists() {
+                    push_unique_manifest(manifests, manifest, Language::Node);
+                }
             }
         }
     }
 
-    Ok(packages)
+    Ok(())
 }
 
 /// `path` の `dir` からの相対パスを要素の並びで返す。`dir` の外や、UTF-8 でない名前なら `None`。
@@ -426,6 +457,8 @@ fn expand_workspace_pattern(dir: &Path, pattern: &str) -> Vec<PathBuf> {
 /// glob 展開経路には `resolve_project_subdir` の相対パス制約が掛かっていないので、
 /// 展開後の実体パスで防ぐ。
 fn is_within_project(dir: &Path, candidate: &Path) -> bool {
+    #[cfg(test)]
+    workspace_counts::record(|counts| counts.canonicalize += 2);
     let (Ok(canonical_base), Ok(canonical_candidate)) =
         (dir.canonicalize(), candidate.canonicalize())
     else {
@@ -436,6 +469,8 @@ fn is_within_project(dir: &Path, candidate: &Path) -> bool {
 
 /// ベースディレクトリ直下のサブディレクトリを列挙する (順序は名前順で安定)
 fn list_subdirectories(base: &Path) -> Vec<PathBuf> {
+    #[cfg(test)]
+    workspace_counts::record(|counts| counts.read_dir += 1);
     let Ok(entries) = std::fs::read_dir(base) else {
         return Vec::new();
     };
@@ -446,6 +481,33 @@ fn list_subdirectories(base: &Path) -> Vec<PathBuf> {
         .collect();
     dirs.sort();
     dirs
+}
+
+/// テスト対象のスレッドで、展開時と所属判定時の操作を数える。
+#[cfg(test)]
+pub(crate) mod workspace_counts {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Counts {
+        pub expansions: usize,
+        pub read_dir: usize,
+        pub canonicalize: usize,
+        /// 既出パスおよびメンバー集合への照合回数（ハッシュの衝突に左右されない）。
+        pub path_checks: usize,
+    }
+
+    thread_local! { static COUNTS: Cell<Counts> = Cell::default(); }
+
+    pub(crate) fn record(update: impl FnOnce(&mut Counts)) {
+        let mut counts = COUNTS.get();
+        update(&mut counts);
+        COUNTS.set(counts);
+    }
+
+    pub(crate) fn take() -> Counts {
+        COUNTS.take()
+    }
 }
 
 /// Cargo.toml のワークスペースメンバーをパースしてディレクトリを返す。

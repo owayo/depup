@@ -29,9 +29,10 @@ mod osv_policy;
 pub(crate) mod osv_report;
 use crate::manifest::{
     GradleFile, ManifestInfo, ManifestParser, ManifestWriter, MiseSettings, PyprojectTomlParser,
-    RegistryLockEntries, WriteResult, detect_manifests_with_warnings, find_cargo_lock_upward,
-    has_gradle_wrapper_checksum, has_mise_config, parser_for, read_git_entries,
+    RegistryLockEntries, WriteResult, find_cargo_lock_upward, has_gradle_wrapper_checksum,
+    has_mise_config, parser_for, read_git_entries,
 };
+use crate::node_scope::NodeWorkspaces;
 use crate::osv::{OsvCheck, OsvChecker};
 use crate::progress::Progress;
 use crate::registry::{
@@ -180,6 +181,13 @@ pub use crate::cargo_rollback::audit::{
 };
 use crate::registry::versions::SharedVersions;
 pub use crate::registry::versions::VersionCache;
+
+/// OSV の基準版と pnpm の overrides が参照する、書き込み前の解決単位。
+struct NodeChecks<'a, A> {
+    workspaces: NodeWorkspaces,
+    settings: BTreeMap<PathBuf, Result<crate::pnpm_overrides::PnpmOverrides, String>>,
+    auditor: &'a A,
+}
 
 /// パース済みマニフェスト (parse_phase → check_phase の受け渡し用)
 struct ParsedManifest<'a> {
@@ -804,11 +812,12 @@ impl Orchestrator {
 
         // ステップ1: マニフェストファイルを検出
         progress.spinner("Detecting manifest files...");
-        let detection = detect_manifests_with_warnings(&self.args.path);
+        let mut workspaces = NodeWorkspaces::default();
+        let detection = workspaces.detect(&self.args.path);
         progress.finish_and_clear();
         print_detection_warnings(&detection.warnings);
 
-        self.process_manifests(&detection.manifests, &mut progress)
+        self.process_manifests(&detection.manifests, &mut progress, workspaces)
             .await
     }
 
@@ -827,8 +836,9 @@ impl Orchestrator {
         let mut all_manifests: Vec<ManifestInfo> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut workspaces = NodeWorkspaces::default();
         for dir in directories {
-            let detection = detect_manifests_with_warnings(dir);
+            let detection = workspaces.detect(dir);
             for manifest in detection.manifests {
                 let key =
                     std::fs::canonicalize(&manifest.path).unwrap_or_else(|_| manifest.path.clone());
@@ -845,7 +855,8 @@ impl Orchestrator {
         progress.finish_and_clear();
         print_detection_warnings(&warnings);
 
-        self.process_manifests(&all_manifests, &mut progress).await
+        self.process_manifests(&all_manifests, &mut progress, workspaces)
+            .await
     }
 
     /// 検出されたマニフェストを処理: パース、バージョン取得、更新判定、結果書き込み
@@ -853,20 +864,41 @@ impl Orchestrator {
         &self,
         manifests: &[ManifestInfo],
         progress: &mut Progress,
+        workspaces: NodeWorkspaces,
     ) -> OrchestratorResult {
-        self.process_manifests_with_auditor(
+        self.process_detected(
             manifests,
             progress,
+            workspaces,
             &node_preflight::PnpmLockAuditor,
             &crate::cargo_scope::SystemCargoScopeResolver,
         )
         .await
     }
 
+    #[cfg(test)]
     async fn process_manifests_with_auditor(
         &self,
         manifests: &[ManifestInfo],
         progress: &mut Progress,
+        auditor: &impl node_preflight::ExistingLockAuditor,
+        resolver: &impl crate::cargo_scope::CargoScopeResolver,
+    ) -> OrchestratorResult {
+        self.process_detected(
+            manifests,
+            progress,
+            NodeWorkspaces::default(),
+            auditor,
+            resolver,
+        )
+        .await
+    }
+
+    async fn process_detected(
+        &self,
+        manifests: &[ManifestInfo],
+        progress: &mut Progress,
+        workspaces: NodeWorkspaces,
         auditor: &impl node_preflight::ExistingLockAuditor,
         resolver: &impl crate::cargo_scope::CargoScopeResolver,
     ) -> OrchestratorResult {
@@ -917,7 +949,11 @@ impl Orchestrator {
             progress,
             &mut summary,
             &mut errors,
-            auditor,
+            NodeChecks {
+                workspaces,
+                settings: BTreeMap::new(),
+                auditor,
+            },
         )
         .await;
         // Cargo の解決単位 (cargo locate-project) は、直接依存どうしの要求の確認と、
@@ -947,15 +983,16 @@ impl Orchestrator {
         )
         .await;
         let skip = if self.args.install && !self.args.dry_run {
-            let scopes = node_preflight::ScopeContext {
+            let mut scopes = node_preflight::ScopeContext {
                 manifests,
                 cargo: &cargo_membership,
+                node: NodeWorkspaces::default(),
             };
             progress.start(0, "Checking Node lockfiles before install");
             let bar = progress.bar();
             let blocked = node_preflight::preflight(
                 &summary,
-                &scopes,
+                &mut scopes,
                 &errors,
                 self.args.refresh_lock,
                 |dir| self.resolved_age_policy_for_language(dir, Language::Node),
@@ -964,7 +1001,7 @@ impl Orchestrator {
             )
             .await;
             progress.finish_and_clear();
-            node_preflight::block(&mut summary, &mut errors, &scopes, &blocked)
+            node_preflight::block(&mut summary, &mut errors, &mut scopes, &blocked)
         } else {
             BTreeSet::new()
         };
@@ -977,11 +1014,11 @@ impl Orchestrator {
         let mut write_results = self
             .write_phase(&mut summary, progress, &mut errors, &skip, manifests, &pins)
             .await;
+        let mut after_write = NodeWorkspaces::default();
         for write in &mut write_results {
             for sync in &mut write.package_manager_syncs {
                 if sync.to.starts_with("pnpm@") {
-                    sync.pnpm_baseline = pnpm_baselines
-                        .remove(&crate::node_scope::node_resolution_directory(&sync.path));
+                    sync.pnpm_baseline = pnpm_baselines.remove(&after_write.directory(&sync.path));
                 }
             }
         }
@@ -1090,13 +1127,12 @@ impl Orchestrator {
         progress: &mut Progress,
         summary: &mut UpdateSummary,
         errors: &mut Vec<OrchestratorError>,
-        auditor: &impl node_preflight::ExistingLockAuditor,
+        mut node: NodeChecks<'_, impl node_preflight::ExistingLockAuditor>,
     ) {
         let total_deps: usize = parsed.iter().map(|p| p.dependencies.len()).sum();
         progress.start(total_deps as u64, "Checking dependencies");
         let progress_bar = progress.bar();
 
-        let mut pnpm_settings = BTreeMap::new();
         // 出した通知。同じ通知をマニフェストごとに繰り返さない (#108)
         let mut shown_notices = HashSet::new();
         // 別のマニフェストの範囲指定が先に同じ crate の版一覧を取る場合もある。
@@ -1120,10 +1156,9 @@ impl Orchestrator {
                 self.prepare_manifest_check(
                     manifest,
                     progress,
-                    &mut pnpm_settings,
+                    &mut node,
                     &mut shown_notices,
                     &crates_io,
-                    auditor,
                 )
                 .await,
             );
@@ -1277,10 +1312,9 @@ impl Orchestrator {
         &self,
         manifest: ParsedManifest<'a>,
         progress: &mut Progress,
-        pnpm_settings: &mut BTreeMap<PathBuf, Result<crate::pnpm_overrides::PnpmOverrides, String>>,
+        node: &mut NodeChecks<'_, impl node_preflight::ExistingLockAuditor>,
         shown_notices: &mut HashSet<String>,
         crates_io: &Arc<CratesIoAdapter>,
-        auditor: &impl node_preflight::ExistingLockAuditor,
     ) -> Result<PreparedManifest<'a>, OrchestratorError> {
         let ParsedManifest {
             info,
@@ -1288,7 +1322,9 @@ impl Orchestrator {
             skip_reason,
             excluded_owner_keys,
         } = manifest;
-        let osv_baselines = self.osv_baselines(info, &dependencies).await;
+        let osv_baselines = self
+            .osv_baselines_in(info, &dependencies, &mut node.workspaces)
+            .await;
         let dir = info.path.parent().unwrap_or(&self.args.path);
         let (mut filter, policy, notices, age_source) = self
             .manifest_filter_with_source(dir, info.language)
@@ -1321,13 +1357,13 @@ impl Orchestrator {
                 .iter()
                 .any(|dependency| filter.package_filter_skip_reason(dependency).is_none())
         {
-            let scope = crate::node_scope::node_resolution_directory(&info.path);
+            let scope = node.workspaces.directory(&info.path);
             if let std::collections::btree_map::Entry::Vacant(entry) =
-                pnpm_settings.entry(scope.clone())
+                node.settings.entry(scope.clone())
             {
-                entry.insert(auditor.overrides(&scope).await);
+                entry.insert(node.auditor.overrides(&scope).await);
             }
-            match &pnpm_settings[&scope] {
+            match &node.settings[&scope] {
                 Ok(settings) => Some(settings),
                 Err(message) => {
                     return Err(OrchestratorError::ManifestParseError {

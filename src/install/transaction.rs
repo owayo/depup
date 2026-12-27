@@ -5,7 +5,7 @@ use crate::file_snapshot::{
     FileGuard, FileState, resolved_path, save_recovery_copy as backup, write_checked,
 };
 use crate::manifest::{GRADLE_WRAPPER_FILES, GRADLE_WRAPPER_PROPERTIES, detect_manifests};
-use crate::node_scope::node_resolution_directory;
+use crate::node_scope::NodeWorkspaces;
 use crate::orchestrator::OrchestratorResult;
 use crate::package_manager::{InstallResult, InstallScope, PreparedInstall, SystemPackageManager};
 use managers::ResolvedManagers;
@@ -62,6 +62,7 @@ struct Unit {
 /// ジョブの間で使い回す、lock を共有する範囲の探索結果。
 #[derive(Default)]
 struct ResolutionRoots {
+    node: NodeWorkspaces,
     /// Cargo.toml ごとの、共有の Cargo.lock を解決するディレクトリ
     cargo: BTreeMap<PathBuf, Result<PathBuf, String>>,
     /// ディレクトリごとの uv workspace
@@ -431,11 +432,10 @@ impl InstallTransactions {
         }
         if job.language == Language::Node {
             // 変更のないマニフェストも含め、実際の pnpm メンバーを対象にする。
-            for manifest in detect_manifests(&directory).into_iter().filter(|manifest| {
-                manifest.language == Language::Node
-                    && node_resolution_directory(&manifest.path) == directory
-            }) {
-                self.add_path(&mut task, &manifest.path, true);
+            for path in roots.node.manifests(&directory).to_vec() {
+                if roots.node.directory(&path) == directory {
+                    self.add_path(&mut task, &path, true);
+                }
             }
         }
         task

@@ -19,6 +19,7 @@ pub(super) fn plan_jobs(
     orchestrator: &Orchestrator,
     result: &OrchestratorResult,
     node: &[InstallJob],
+    stopped_node_jobs: Vec<InstallJob>,
 ) {
     jobs.retain(|job| !matches!(job.language, Language::Node | Language::Rust));
     jobs.extend(node.iter().map(|job| {
@@ -33,7 +34,7 @@ pub(super) fn plan_jobs(
     }));
     // 事前検査で止めた範囲は `node` に入っていない。再解決はしないが、結果から抜け落ちて
     // 「再解決できる範囲がない」と報告しないよう、止めた理由つきの失敗として残す。
-    jobs.extend(preflight_stopped_node_jobs(orchestrator, result));
+    jobs.extend(stopped_node_jobs);
     let mut roots: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let boundary = orchestrator.rust_lock_boundary();
     let stopped = stopped_cargo_roots(result);
@@ -746,9 +747,10 @@ async fn check_tauri(
             apps.insert(path.parent().unwrap().to_path_buf());
         }
     }
+    let mut workspaces = NodeWorkspaces::default();
     for app in apps {
         let manifest = app.join("src-tauri/Cargo.toml");
-        let node_dir = node_resolution_directory(&app.join("package.json"));
+        let node_dir = workspaces.directory(&app.join("package.json"));
         let owned;
         let node = if let Some(snapshot) =
             snapshots.get(&(node_dir.clone(), Language::Node.to_string()))

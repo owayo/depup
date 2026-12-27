@@ -6,7 +6,9 @@ use crate::domain::{Language, ManifestUpdateResult, UpdateSummary};
 use crate::file_snapshot::resolved_path;
 use crate::manifest::{ManifestInfo, PackageManagerPins, mise_pin_target, mise_project_directory};
 use crate::node_lock::NodeLockAuditResult;
-use crate::node_scope::{node_resolution_directory, node_scopes};
+#[cfg(test)]
+use crate::node_scope::node_resolution_directory;
+use crate::node_scope::{NodeWorkspaces, node_scopes};
 use crate::package_manager::{
     SystemPackageManager, bun_age_arg, pnpm_age_minutes, resolve_program,
 };
@@ -105,6 +107,7 @@ pub(super) async fn pin_baselines(
     skip: &BTreeSet<PathBuf>,
 ) -> BTreeMap<PathBuf, crate::node_lock::PinBaseline> {
     let mut baselines = BTreeMap::new();
+    let mut workspaces = NodeWorkspaces::default();
     for manifest in summary.by_language(Language::Mise) {
         if skip.contains(&manifest.path) {
             continue;
@@ -132,11 +135,11 @@ pub(super) async fn pin_baselines(
             {
                 continue;
             }
-            let directory = node_resolution_directory(&project.join("package.json"));
+            let directory = workspaces.directory(&project.join("package.json"));
             if !baselines.contains_key(&directory)
                 && summary
                     .by_language(Language::Node)
-                    .any(|node| node_resolution_directory(&node.path) == directory)
+                    .any(|node| workspaces.directory(&node.path) == directory)
             {
                 let baseline = crate::node_lock::PinBaseline::read(directory.clone()).await;
                 baselines.insert(directory, baseline);
@@ -147,6 +150,7 @@ pub(super) async fn pin_baselines(
 }
 
 pub(super) struct ScopeContext<'a> {
+    pub node: NodeWorkspaces,
     pub manifests: &'a [ManifestInfo],
     pub cargo: &'a CargoMembership<'a>,
 }
@@ -272,7 +276,7 @@ fn existing_pnpm_lock(directory: &Path) -> Result<bool, String> {
 
 pub(super) async fn preflight(
     summary: &UpdateSummary,
-    scopes: &ScopeContext<'_>,
+    scopes: &mut ScopeContext<'_>,
     errors: &[OrchestratorError],
     refresh_lock: bool,
     policy_for: impl Fn(&Path) -> Result<AgePolicy, String>,
@@ -280,6 +284,11 @@ pub(super) async fn preflight(
     bar: Option<&ProgressBar>,
 ) -> Vec<BlockedScope> {
     let mut inventory = summary.manifests.clone();
+    let mut seen: std::collections::HashSet<_> = summary
+        .manifests
+        .iter()
+        .map(|result| &result.path)
+        .collect();
     for manifest in scopes
         .manifests
         .iter()
@@ -287,7 +296,7 @@ pub(super) async fn preflight(
     {
         // parse・check の失敗は結果に載らない。選択対象の Node プロジェクトが失敗しても範囲に残し、
         // CLI のフラグで除外した言語は再導入しない。
-        if !inventory.iter().any(|result| result.path == manifest.path)
+        if seen.insert(&manifest.path)
             && errors.iter().any(|error| {
                 matches!(error,
                 OrchestratorError::ManifestParseError { path, .. }
@@ -298,7 +307,7 @@ pub(super) async fn preflight(
         }
     }
     let mut blocked = Vec::new();
-    for scope in node_scopes(&inventory, policy_for) {
+    for scope in node_scopes(&mut scopes.node, &inventory, policy_for) {
         if matches!(&scope.policy, Ok(policy) if policy.min_age.is_none())
             || (!refresh_lock
                 && scope.updated.is_empty()
@@ -346,7 +355,7 @@ pub(super) async fn preflight(
 /// 判定失敗や更新なしの Node も、到達できる install に実更新があれば確認する。
 fn has_related_updates(
     summary: &UpdateSummary,
-    scopes: &ScopeContext<'_>,
+    scopes: &mut ScopeContext<'_>,
     node_directory: &Path,
 ) -> bool {
     if !summary
@@ -367,7 +376,7 @@ fn has_related_updates(
 pub(super) fn block(
     summary: &mut UpdateSummary,
     errors: &mut Vec<OrchestratorError>,
-    scopes: &ScopeContext<'_>,
+    scopes: &mut ScopeContext<'_>,
     blocked: &[BlockedScope],
 ) -> BTreeSet<PathBuf> {
     use colored::Colorize as _;
@@ -649,7 +658,7 @@ impl ScopeGraph {
 /// Gate と停止が同じ所属 snapshot と同じ到達規則を見る。
 fn linked_scopes(
     summary: &UpdateSummary,
-    scopes: &ScopeContext<'_>,
+    scopes: &mut ScopeContext<'_>,
     directory: &Path,
 ) -> LinkedScopes {
     let mut linked = LinkedScopes {
@@ -664,7 +673,7 @@ fn linked_scopes(
             let project = tauri_project_directory(manifest, scopes.manifests)?;
             Some((
                 scopes.cargo.identity(&manifest.path).to_path_buf(),
-                node_resolution_directory(&project.join("package.json")),
+                scopes.node.directory(&project.join("package.json")),
             ))
         })
         .collect();
@@ -675,7 +684,7 @@ fn linked_scopes(
                 .iter()
                 .filter(|manifest| {
                     manifest.language == Language::Node
-                        && node_resolution_directory(&manifest.path) == directory
+                        && scopes.node.directory(&manifest.path) == directory
                 })
                 .map(|manifest| manifest.path.clone()),
         );
@@ -712,7 +721,7 @@ fn linked_scopes(
     for manifest in &summary.manifests {
         match manifest.language {
             Language::Node => {
-                let directory = node_resolution_directory(&manifest.path);
+                let directory = scopes.node.directory(&manifest.path);
                 if let Some(cause) = linked.node_directories.get(&directory) {
                     linked.paths.insert(manifest.path.clone());
                     if let Some(reason) = cause {

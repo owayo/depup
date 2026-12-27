@@ -160,16 +160,19 @@ impl NpmBaselines {
 pub(crate) async fn osv_direct_baselines(
     manifest: &Path,
     cache: &BaselineCache,
+    workspaces: &mut crate::node_scope::NodeWorkspaces,
 ) -> BTreeMap<String, (String, String)> {
-    read_direct(manifest, cache).await.unwrap_or_default()
+    read_direct(manifest, cache, workspaces.directory(manifest))
+        .await
+        .unwrap_or_default()
 }
 
 async fn read_direct(
     manifest: &Path,
     cache: &BaselineCache,
+    directory: PathBuf,
 ) -> Result<BTreeMap<String, (String, String)>, String> {
     let parent = manifest.parent().ok_or("manifest has no directory")?;
-    let directory = crate::node_scope::node_resolution_directory(manifest);
     let manager = crate::package_manager::SystemPackageManager::new()
         .resolve_package_manager(crate::domain::Language::Node, &directory)
         .map(|(_, manager)| manager);
@@ -440,7 +443,12 @@ fi
                 "node_modules/alias":{"name":"real","version":"1.4.0","resolved":format!("https://{host}/real/-/real-1.4.0.tgz")}
             }});
             std::fs::write(&path, serde_json::to_vec(&lock).unwrap()).unwrap();
-            let baseline = osv_direct_baselines(&manifest, &BaselineCache::default()).await;
+            let baseline = osv_direct_baselines(
+                &manifest,
+                &BaselineCache::default(),
+                &mut Default::default(),
+            )
+            .await;
             if expected {
                 assert_eq!(baseline["alias"], ("real".into(), "1.4.0".into()));
             } else {
