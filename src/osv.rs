@@ -1241,6 +1241,17 @@ mod tests {
     /// 受けた要求の記録 (「パス 版,版,...」の形)
     type RequestLog = Arc<std::sync::Mutex<Vec<String>>>;
 
+    impl OsvChecker {
+        /// 監査のテストでも本番と同じ送信枠と待ち行列を使う。
+        pub(crate) fn mock_server<F>(delay: Duration, respond: F) -> (Self, RequestLog)
+        where
+            F: Fn(&str, &serde_json::Value) -> (&'static str, String) + Send + Sync + 'static,
+        {
+            let (url, log) = serve_osv_after(delay, respond);
+            (Self::with_api(&url, MAX_CONCURRENT_REQUESTS), log)
+        }
+    }
+
     /// 受けた要求を記録し、`respond` が返す (ステータス行, 本文) を少し遅らせて返すサーバを
     /// 立てる。API の起点と記録を返す。接続ごとにスレッドを分けるので、並列の要求も受ける。
     fn serve_osv<F>(respond: F) -> (String, RequestLog)

@@ -104,23 +104,47 @@ fn lock_path(info: &ManifestInfo, boundary: &Path) -> Option<PathBuf> {
 type Query = (&'static str, String, String);
 
 async fn check(checker: &OsvChecker, versions: BTreeSet<Query>, report: &mut Report) {
-    // 待ち行列の上限を保ちつつ、通常の照会と同じバッチ化とキャッシュを使う。
-    let mut results = stream::iter(versions)
-        .map(|(ecosystem, name, version)| async move {
-            let result = checker.advisories(ecosystem, &name, &version).await;
-            (ecosystem, name, version, result)
-        })
-        .buffered(100);
-    while let Some((ecosystem, package, version, result)) = results.next().await {
+    // 先頭の照会が再試行中でも、ほかの照会を完了順に取り出す (#403)。
+    const MAX_IN_FLIGHT: usize = 100;
+    // 300 件の測定で、1 件ずつ補充すると小さな querybatch が増えた
+    // (measure_lock_audit_batches)。この補充単位は OsvChecker の送信上限とは別に決める。
+    const REFILL_SIZE: usize = 16;
+
+    let mut waiting = versions
+        .into_iter()
+        .enumerate()
+        .map(|(index, query)| async move {
+            let (ecosystem, name, version) = &query;
+            let result = checker.advisories(ecosystem, name, version).await;
+            (index, query, result)
+        });
+    let mut in_flight = stream::FuturesUnordered::new();
+    let mut outcomes = Vec::new();
+    loop {
+        // 残りがすべて入るなら、補充単位に満たなくてもすぐに始める。
+        let room = MAX_IN_FLIGHT - in_flight.len();
+        if room >= REFILL_SIZE || room >= waiting.len() {
+            in_flight.extend(waiting.by_ref().take(room));
+        }
+        let Some((index, query, result)) = in_flight.next().await else {
+            break;
+        };
+        // 空の応答は件数だけにし、所見とエラーだけを元の順に並べる。
+        if let Ok(advisories) = &result {
+            report.checked += 1;
+            if advisories.is_empty() {
+                continue;
+            }
+        }
+        outcomes.push((index, query, result));
+    }
+    outcomes.sort_unstable_by_key(|&(index, _, _)| index);
+    for (_, (ecosystem, package, version), result) in outcomes {
         match result {
             Err(message) => report
                 .errors
                 .push(format!("{ecosystem} {package}@{version}: {message}")),
             Ok(advisories) => {
-                report.checked += 1;
-                if advisories.is_empty() {
-                    continue;
-                }
                 let malware = advisories.iter().any(|a| {
                     a.id.starts_with("MAL-")
                         || a.aliases.iter().any(|alias| alias.starts_with("MAL-"))
@@ -248,6 +272,142 @@ impl Orchestrator {
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::time::Duration;
+
+    fn clear_batch(queries: &[serde_json::Value]) -> String {
+        serde_json::json!({"results": vec![serde_json::json!({}); queries.len()]}).to_string()
+    }
+
+    /// #403: 先頭の応答を返す条件は 101 件目の受信。経過時間で順序を判定しない。
+    #[tokio::test]
+    async fn slow_first_request_does_not_block_the_next_hundred() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='example'\nversion='1.0.0'\n[dependencies]\npkg299='1.0.299'\n",
+        )
+        .unwrap();
+        let mut lock = String::from("version=4\n");
+        for n in 0..300 {
+            lock.push_str(&format!(
+                "[[package]]\nname='pkg{n:03}'\nversion='1.0.{n}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            ));
+        }
+        lock.push_str("dependencies=['pkg000']\n");
+        std::fs::write(dir.join("Cargo.lock"), lock).unwrap();
+
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let (checker, _) = OsvChecker::mock_server(Duration::ZERO, move |_, body| {
+            let queries = body["queries"]
+                .as_array()
+                .map_or(std::slice::from_ref(body), Vec::as_slice);
+            if queries
+                .iter()
+                .any(|query| query["package"]["name"] == "pkg100")
+            {
+                let _ = release.send(());
+            }
+            if queries.len() > 1 {
+                return ("200 OK", clear_batch(queries));
+            }
+            match body["package"]["name"].as_str().unwrap() {
+                "pkg000" => {
+                    // タイムアウトは回帰時にテストを止めるためだけに使う。
+                    if wait
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .is_err()
+                    {
+                        return ("409 Conflict", String::new());
+                    }
+                    (
+                        "200 OK",
+                        serde_json::json!({"vulns": [{
+                            "id": "TEST-0", "modified": "2026-01-01T00:00:00Z",
+                            "affected": [{"package": body["package"],
+                                "ranges": [{"type": "SEMVER", "events": [{"fixed": "1.2.3"}]}]}]
+                        }]})
+                        .to_string(),
+                    )
+                }
+                "pkg001" => ("200 OK", r#"{"vulns":[{"id":"MAL-1"}]}"#.into()),
+                "pkg002" | "pkg003" => ("404 Not Found", String::new()),
+                _ => ("200 OK", "{}".into()),
+            }
+        });
+        let mut app = Orchestrator::new(CliArgs::parse_from([
+            "depup",
+            "--audit-lock",
+            dir.to_str().unwrap(),
+        ]))
+        .unwrap();
+        app.osv_checker = Some(checker);
+        let report = app.audit_locks(&[dir.into()]).await;
+        assert_eq!(report.checked, 298, "{:?}", report.errors);
+        assert_eq!(report.findings.len(), 2);
+        let first = &report.findings[0];
+        assert_eq!(first.package, "pkg000");
+        assert_eq!(first.reported_fixes["TEST-0"], ["1.2.3"]);
+        assert_eq!(first.via, BTreeSet::from(["pkg299@1.0.299".into()]));
+        assert_eq!(report.findings[1].package, "pkg001");
+        assert!(report.findings[1].malware);
+        assert_eq!(
+            report.errors,
+            [
+                "crates.io pkg002@1.0.2: OSV returned status 404 Not Found",
+                "crates.io pkg003@1.0.3: OSV returned status 404 Not Found",
+            ]
+        );
+        assert!(report.failed());
+    }
+
+    /// ローカル OSV のバッチサイズと総時間を変更前後で見比べる手動測定。
+    #[tokio::test]
+    #[ignore = "manual measurement with --ignored --nocapture"]
+    async fn measure_lock_audit_batches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for retry in [false, true] {
+            let fail_once = AtomicBool::new(retry);
+            let (checker, log) =
+                OsvChecker::mock_server(Duration::from_millis(30), move |_, body| {
+                    if let Some(queries) = body["queries"].as_array() {
+                        return ("200 OK", clear_batch(queries));
+                    }
+                    if body["package"]["name"] == "pkg000"
+                        && fail_once.swap(false, Ordering::SeqCst)
+                    {
+                        return ("503 Service Unavailable", String::new());
+                    }
+                    ("200 OK", "{}".into())
+                });
+            let queries = (0..300)
+                .map(|n| ("npm", format!("pkg{n:03}"), format!("1.0.{n}")))
+                .collect();
+            let mut report = Report::default();
+            let start = std::time::Instant::now();
+            check(&checker, queries, &mut report).await;
+            let elapsed = start.elapsed();
+            assert_eq!(report.checked, 300);
+            assert!(!report.failed(), "{:?}", report.errors);
+            let log = log.lock().unwrap();
+            let batches: Vec<_> = log
+                .iter()
+                .filter(|line| line.starts_with("/v1/querybatch "))
+                .map(|line| line.split(',').count())
+                .collect();
+            let single = log.len() - batches.len();
+            assert_eq!(
+                single + batches.iter().sum::<usize>(),
+                300 + usize::from(retry)
+            );
+            println!("retry={retry} singles={single} batches={batches:?} elapsed={elapsed:?}");
+        }
+    }
+
     #[test]
     fn lock_graph_traces_a_transitive_version_back_to_a_direct_crate() {
         let graph = Graph::from_lock_content(
