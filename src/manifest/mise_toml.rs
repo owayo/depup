@@ -24,7 +24,7 @@
 use super::ManifestParser;
 use super::line_utils::{
     opens_unclosed_multiline_string, parse_toml_section_header, split_line_ending,
-    toml_inline_table_end, toml_inline_table_string_value,
+    toml_inline_table_end, toml_inline_table_string_literal, toml_inline_table_string_value,
 };
 use crate::domain::{Dependency, Language};
 use crate::error::ManifestError;
@@ -470,20 +470,28 @@ fn locate_multiline_inline_table(
 ///
 /// `version` を優先し、無ければ `prefix` を対象にする (mise の `tool_options` は
 /// oneOf なので両方が同時に書かれることはない)。複数行の inline table と同じく、
-/// TOML として直下のキーを探す (`toml_inline_table_string_value`)。以前は正規表現で探して
+/// TOML として直下のキーを探す (`toml_inline_table_string_literal`)。以前は正規表現で探して
 /// いたので、`{ "version" = "22.0.0" }` の引用符付きのキーに一致せず、前の文字列が
 /// `version=` で終わると (`postinstall = "echo version="`) 本物の `version` を見落とし、
 /// 報告した更新を書き換えられなかった (#172)。
 fn replace_inline_table_version(value_part: &str, new_version: &str) -> Option<String> {
     let open = value_part.len() - value_part.trim_start().len();
     let end = toml_inline_table_end(value_part, open)?;
-    let (start, value_end) = toml_inline_table_string_value(value_part, open, end, VERSION_KEY)
-        .or_else(|| toml_inline_table_string_value(value_part, open, end, PREFIX_KEY))?;
-    let formatted = format_mise_version(&value_part[start + 1..value_end - 1], new_version);
+    let (start, value_end) =
+        toml_inline_table_string_literal(value_part, open, end, VERSION_KEY)
+            .or_else(|| toml_inline_table_string_literal(value_part, open, end, PREFIX_KEY))?;
+    // この表は 1 行で閉じている。三重引用符の内側だけを置き換える (#380)。
+    let width = if is_multiline_string_value(&value_part[start..]) {
+        3
+    } else {
+        1
+    };
+    let (start, end) = (start + width, value_end - width);
+    let formatted = format_mise_version(&value_part[start..end], new_version);
     Some(format!(
         "{}{formatted}{}",
-        &value_part[..start + 1],
-        &value_part[value_end - 1..]
+        &value_part[..start],
+        &value_part[end..]
     ))
 }
 
@@ -667,6 +675,21 @@ minimum_release_age = "7d"
                 .update_version(content, "shellcheck", "0.11.0")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn inline_table_triple_quotes_preserve_delimiters_and_other_options() {
+        for quote in ["\"\"\"", "'''"] {
+            let content = format!(
+                "[tools]\r\nnode = {{ version = {quote}26.7.0{quote}, os = ['linux'] }} # keep\r\n"
+            );
+            assert_eq!(parse(&content)[0].version(), "26.7.0");
+            let updated = MiseTomlParser
+                .update_version(&content, "node", "26.8.1")
+                .unwrap();
+            assert_eq!(updated, content.replace("26.7.0", "26.8.1"));
+            assert_eq!(parse(&updated)[0].version(), "26.8.1");
+        }
     }
 
     #[test]

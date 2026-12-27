@@ -271,6 +271,17 @@ pub(crate) fn toml_inline_table_string_value(
     end: usize,
     key: &str,
 ) -> Option<(usize, usize)> {
+    let (start, end) = toml_inline_table_string_literal(text, open, end, key)?;
+    (!starts_multiline_string(text, start)).then_some((start, end))
+}
+
+/// 直下のキーの文字列リテラル全体。三重引用符を扱える呼び出し側で使う。
+pub(crate) fn toml_inline_table_string_literal(
+    text: &str,
+    open: usize,
+    end: usize,
+    key: &str,
+) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut expecting_key = false;
@@ -328,7 +339,7 @@ fn is_bare_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
-/// キーの直後 (`after`) の `=` に続く単一行の文字列の値の範囲 (引用符を含む)。
+/// キーの直後 (`after`) の `=` に続く文字列の値の範囲 (引用符を含む)。
 fn string_value_after_key(text: &str, after: usize, end: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let skip_blank = |mut index: usize| {
@@ -343,10 +354,10 @@ fn string_value_after_key(text: &str, after: usize, end: usize) -> Option<(usize
         return None;
     }
     let value = skip_blank(equals + 1);
-    if !matches!(bytes.get(value), Some(b'"' | b'\'')) || starts_multiline_string(text, value) {
+    if !matches!(bytes.get(value), Some(b'"' | b'\'')) {
         return None;
     }
-    let value_end = single_line_string_end(text, value)?;
+    let value_end = toml_string_end(text, value)?;
     (value_end <= end).then_some((value, value_end))
 }
 
