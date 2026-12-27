@@ -1322,9 +1322,6 @@ impl Orchestrator {
             skip_reason,
             excluded_owner_keys,
         } = manifest;
-        let osv_baselines = self
-            .osv_baselines_in(info, &dependencies, &mut node.workspaces)
-            .await;
         let dir = info.path.parent().unwrap_or(&self.args.path);
         let (mut filter, policy, notices, age_source) = self
             .manifest_filter_with_source(ages, dir, info.language)
@@ -1388,23 +1385,18 @@ impl Orchestrator {
         }
         // 私設のレジストリやリポジトリから取る依存は、公開レジストリの版で判定しない (#91)。
         let sources = RegistrySources::for_manifest(info, &self.args.path);
-        let dependencies: Vec<_> = dependencies
-            .into_iter()
+        let skips: Vec<_> = dependencies
+            .iter()
             .map(|dependency| {
-                let skip = filter
-                    .package_filter_skip_reason(&dependency)
-                    .or(skip_reason.clone())
-                    .or(sources.skip_reason(&dependency.name))
+                filter
+                    .package_filter_skip_reason(dependency)
+                    .or_else(|| skip_reason.clone())
+                    .or_else(|| sources.skip_reason(&dependency.name))
                     .or_else(|| {
                         overrides
-                            .and_then(|settings| settings.reason(&dependency))
+                            .and_then(|settings| settings.reason(dependency))
                             .map(SkipReason::PnpmOverride)
-                    });
-                PendingDependency {
-                    osv_baseline: osv_baselines.get(dependency.manifest_name()).cloned(),
-                    skip,
-                    dependency,
-                }
+                    })
             })
             .collect();
         if policy.cutoff().is_some() && !filter.age_exempt.owners.is_empty() {
@@ -1420,15 +1412,16 @@ impl Orchestrator {
                 stream::iter(
                     dependencies
                         .iter()
-                        .filter(|dep| dep.skip.is_none() && dep.dependency.git_source.is_none()),
+                        .zip(&skips)
+                        .filter(|(dep, skip)| skip.is_none() && !dep.is_git()),
                 )
-                .for_each_concurrent(6, |dep| {
+                .for_each_concurrent(6, |(dep, _)| {
                     crate::registry::owners::prepare(
                         &filter.age_exempt,
                         &self.client,
                         &self.crates_io_rate_limit,
                         source,
-                        &dep.dependency.name,
+                        &dep.name,
                     )
                 })
                 .await;
@@ -1467,6 +1460,26 @@ impl Orchestrator {
             })?;
             judge = judge.with_mise_change_limits(limits);
         }
+        // 設定を検証した上で、レジストリの候補を判定し得る宣言がある場合だけ lock を読む。
+        // 更新先が決まる前に基準を用意し、OSV の次候補や Tauri の再判定でも同じ版を使う。
+        let osv_baselines =
+            if dependencies.iter().zip(&skips).any(|(dep, skip)| {
+                skip.is_none() && !dep.is_git() && judge.should_skip(dep).is_none()
+            }) {
+                self.osv_baselines_in(info, &dependencies, &mut node.workspaces)
+                    .await
+            } else {
+                BTreeMap::new()
+            };
+        let dependencies = dependencies
+            .into_iter()
+            .zip(skips)
+            .map(|(dependency, skip)| PendingDependency {
+                osv_baseline: osv_baselines.get(dependency.manifest_name()).cloned(),
+                skip,
+                dependency,
+            })
+            .collect();
         Ok(PreparedManifest {
             age_seconds: policy.min_age.map(|age| age.as_secs()),
             age_source,
