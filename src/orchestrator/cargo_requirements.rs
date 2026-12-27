@@ -16,7 +16,8 @@
 
 mod solver;
 
-use super::{Orchestrator, OrchestratorError, OsvJudgeContext, judge_with_osv};
+use super::osv_selection::judge_with_osv;
+use super::{Orchestrator, OrchestratorError};
 use crate::cargo_scope::{CargoMembership, CargoRoot};
 use crate::domain::{
     CargoRequirementConflict, Dependency, Language, SkipReason, UpdateResult, UpdateSummary,
@@ -544,18 +545,13 @@ impl Alignment<'_> {
                 .cloned()
                 .collect();
             let mut warnings = Vec::new();
-            let result = match (
-                orchestrator.osv_checker.as_ref(),
-                Language::Rust.osv_ecosystem(),
+            let result = match orchestrator.osv_context(
+                dependency,
+                self.bar,
+                baseline.as_deref(),
+                &mut warnings,
             ) {
-                (Some(checker), Some(ecosystem)) => {
-                    let mut osv = OsvJudgeContext {
-                        checker,
-                        ecosystem,
-                        bar: self.bar,
-                        warnings: &mut warnings,
-                        baseline: baseline.as_deref(),
-                    };
+                Some(mut osv) => {
                     match judge_with_osv(
                         orchestrator,
                         self.adapter,
@@ -571,7 +567,7 @@ impl Alignment<'_> {
                         Err(_) => break,
                     }
                 }
-                _ => judge.judge(dependency, &allowed),
+                None => judge.judge(dependency, &allowed),
             };
             let UpdateResult::Update { new_version, .. } = &result else {
                 break;

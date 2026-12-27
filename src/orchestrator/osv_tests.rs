@@ -1,8 +1,17 @@
+use super::super::{
+    FetchedVersions, OrchestratorResult, make_args_with_path, tauri_sync_protected,
+};
 use super::*;
-use crate::domain::{ChangeLevel, OsvBlocked, VersionSpec, VersionSpecKind};
+use crate::cli::CliArgs;
+use crate::domain::{
+    ChangeLevel, Language, ManifestUpdateResult, OsvBlocked, UpdateSummary, VersionSpec,
+    VersionSpecKind,
+};
 use crate::output::{JsonFormatter, OutputFormatter, TextFormatter, Verbosity};
+use crate::update::UpdateFilter;
 use chrono::TimeZone;
 use clap::Parser;
+use std::time::Duration;
 
 struct OfflineRegistry;
 
@@ -43,40 +52,69 @@ fn vulnerable() -> Result<OsvCheck, String> {
     Ok(OsvCheck::Vulnerable(vec!["TEST-ADVISORY".into()]))
 }
 
+/// 通常の更新と同じ経路で照会先を決め、OSV の応答だけをテスト用に差し替える。
+async fn judge_offline(
+    dep: Dependency,
+    filter: UpdateFilter,
+    versions: Vec<VersionInfo>,
+    checker: OsvChecker,
+    baseline: Option<&str>,
+    args: &[&str],
+) -> (UpdateResult, Vec<OrchestratorError>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut orchestrator = Orchestrator::new(make_args_with_path(dir.path(), args)).unwrap();
+    orchestrator.osv_checker = Some(checker);
+    let fetched = FetchedVersions {
+        dep,
+        versions: Arc::new(versions),
+        initial: None,
+        requires_python: None,
+    };
+    let result = orchestrator
+        .judge_fetched(
+            fetched,
+            &OfflineRegistry,
+            &UpdateJudge::with_time(filter, now()),
+            None,
+            baseline.map(str::to_owned),
+        )
+        .await;
+    assert!(result.fetch_error.is_none(), "{:?}", result.outcome);
+    (result.outcome, result.osv_warnings)
+}
+
 async fn run(
     dep: &Dependency,
     filter: UpdateFilter,
     versions: Vec<VersionInfo>,
     responses: &[(&str, Result<OsvCheck, String>)],
 ) -> UpdateResult {
-    let dir = tempfile::TempDir::new().unwrap();
-    let args = CliArgs::parse_from([
-        "depup",
-        "--no-osv",
-        "--no-age",
-        dir.path().to_str().unwrap(),
-    ]);
-    let orchestrator = Orchestrator::new(args).unwrap();
-    let checker = OsvChecker::mock(responses);
-    let mut warnings = Vec::new();
-    let mut context = OsvJudgeContext {
-        checker: &checker,
-        baseline: None,
-        ecosystem: "crates.io",
-        bar: None,
-        warnings: &mut warnings,
-    };
-    judge_with_osv(
-        &orchestrator,
-        &OfflineRegistry,
-        &UpdateJudge::with_time(filter, now()),
-        dep,
+    judge_offline(
+        dep.clone(),
+        filter,
         versions,
+        OsvChecker::mock(responses),
         None,
-        &mut context,
+        &["--no-age"],
     )
     .await
-    .unwrap()
+    .0
+}
+
+async fn run_with_warnings(
+    checker: OsvChecker,
+    baseline: Option<&str>,
+    versions: Vec<VersionInfo>,
+) -> (UpdateResult, Vec<OrchestratorError>) {
+    judge_offline(
+        dependency(),
+        UpdateFilter::new(),
+        versions,
+        checker,
+        baseline,
+        &[],
+    )
+    .await
 }
 
 #[tokio::test]
@@ -351,7 +389,7 @@ async fn exhausted_candidates_keep_diagnostics_when_judge_would_return_another_s
         assert!(diagnostic.current_vulnerable);
         assert_eq!(diagnostic.safe_after_age.as_ref().unwrap().version, "1.0.2");
         assert!(
-            super::tauri_sync_protected(&result),
+            tauri_sync_protected(&result),
             "Tauri synchronization must not reintroduce an OSV-rejected version"
         );
     }
@@ -427,10 +465,6 @@ async fn osv_tradeoff_default_flags_candidate_priority_and_output() {
         (false, Some("1.0.0"), true, false, Some("1.0.1")),
         (false, Some("1.0.0"), false, true, Some("1.0.1")),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut args = CliArgs::parse_from(["depup", "--no-osv", dir.path().to_str().unwrap()]);
-        args.no_osv_risk_tradeoff = disable;
-        let orchestrator = Orchestrator::new(args).unwrap();
         let checker = OsvChecker::mock_advisories(&[
             ("1.0.0", Ok(vec![medium(), retained()])),
             (
@@ -446,33 +480,24 @@ async fn osv_tradeoff_default_flags_candidate_priority_and_output() {
             ("1.0.2", Ok(vec![low(), retained()])),
             ("1.0.3", Ok(vec![])),
         ]);
-        let mut warnings = Vec::new();
-        let mut context = OsvJudgeContext {
-            checker: &checker,
-            ecosystem: "crates.io",
-            bar: None,
-            warnings: &mut warnings,
-            baseline,
-        };
-        let result = judge_with_osv(
-            &orchestrator,
-            &OfflineRegistry,
-            &UpdateJudge::with_time(
-                UpdateFilter::new().with_min_age(Duration::from_secs(7 * 86400)),
-                now(),
-            ),
-            &dependency(),
+        let (result, _) = judge_offline(
+            dependency(),
+            UpdateFilter::new().with_min_age(Duration::from_secs(7 * 86400)),
             vec![
                 version("1.0.0", 40),
                 version("1.0.1", 20),
                 version("1.0.2", 15),
                 version("1.0.3", 1),
             ],
-            None,
-            &mut context,
+            checker,
+            baseline,
+            if disable {
+                &["--no-osv-risk-tradeoff"]
+            } else {
+                &[]
+            },
         )
-        .await
-        .unwrap();
+        .await;
         match expected {
             None => assert!(result.is_skip()),
             Some(expected) => {
@@ -531,13 +556,6 @@ async fn osv_tradeoff_default_flags_candidate_priority_and_output() {
 #[tokio::test]
 async fn an_advisory_free_version_below_the_actual_lock_does_not_displace_a_fix() {
     use crate::osv::{Advisory, Severity};
-    let dir = tempfile::tempdir().unwrap();
-    let orchestrator = Orchestrator::new(CliArgs::parse_from([
-        "depup",
-        "--no-osv",
-        dir.path().to_str().unwrap(),
-    ]))
-    .unwrap();
     let checker = OsvChecker::mock_advisories(&[
         ("1.0.1", Ok(vec![])),
         (
@@ -557,30 +575,17 @@ async fn an_advisory_free_version_below_the_actual_lock_does_not_displace_a_fix(
             }]),
         ),
     ]);
-    let mut warnings = Vec::new();
-    let mut context = OsvJudgeContext {
-        checker: &checker,
-        baseline: Some("1.0.2"),
-        ecosystem: "crates.io",
-        bar: None,
-        warnings: &mut warnings,
-    };
-    let result = judge_with_osv(
-        &orchestrator,
-        &OfflineRegistry,
-        &UpdateJudge::with_time(UpdateFilter::new(), now()),
-        &dependency(),
+    let (result, _) = run_with_warnings(
+        checker,
+        Some("1.0.2"),
         vec![
             version("1.0.0", 40),
             version("1.0.1", 30),
             version("1.0.2", 20),
             version("1.0.3", 10),
         ],
-        None,
-        &mut context,
     )
-    .await
-    .unwrap();
+    .await;
     assert!(
         matches!(result, UpdateResult::Update { new_version, osv_risk_tradeoff: Some(_), osv_checked: false, .. } if new_version == "1.0.3")
     );
@@ -588,13 +593,6 @@ async fn an_advisory_free_version_below_the_actual_lock_does_not_displace_a_fix(
 
 #[tokio::test]
 async fn a_safe_locked_version_still_allows_manifest_lower_bound_updates() {
-    let dir = tempfile::tempdir().unwrap();
-    let orchestrator = Orchestrator::new(CliArgs::parse_from([
-        "depup",
-        "--no-osv",
-        dir.path().to_str().unwrap(),
-    ]))
-    .unwrap();
     for (candidate, responses) in [
         ("1.0.2", vec![("1.0.2", Ok(OsvCheck::Safe))]),
         (
@@ -602,65 +600,16 @@ async fn a_safe_locked_version_still_allows_manifest_lower_bound_updates() {
             vec![("1.0.2", Ok(OsvCheck::Safe)), ("1.0.1", Ok(OsvCheck::Safe))],
         ),
     ] {
-        let checker = OsvChecker::mock(&responses);
-        let mut warnings = Vec::new();
-        let mut context = OsvJudgeContext {
-            checker: &checker,
-            baseline: Some("1.0.2"),
-            ecosystem: "crates.io",
-            bar: None,
-            warnings: &mut warnings,
-        };
-        let result = judge_with_osv(
-            &orchestrator,
-            &OfflineRegistry,
-            &UpdateJudge::with_time(UpdateFilter::new(), now()),
-            &dependency(),
+        let (result, _) = run_with_warnings(
+            OsvChecker::mock(&responses),
+            Some("1.0.2"),
             vec![version("1.0.0", 40), version(candidate, 20)],
-            None,
-            &mut context,
         )
-        .await
-        .unwrap();
+        .await;
         assert!(
             matches!(result, UpdateResult::Update { new_version, osv_checked: true, osv_risk_tradeoff: None, .. } if new_version == candidate)
         );
     }
-}
-
-/// 判定の結果と、判定中に積んだ警告を返す。
-async fn run_with_warnings(
-    checker: &OsvChecker,
-    baseline: Option<&str>,
-    versions: Vec<VersionInfo>,
-) -> (UpdateResult, Vec<OrchestratorError>) {
-    let dir = tempfile::tempdir().unwrap();
-    let orchestrator = Orchestrator::new(CliArgs::parse_from([
-        "depup",
-        "--no-osv",
-        dir.path().to_str().unwrap(),
-    ]))
-    .unwrap();
-    let mut warnings = Vec::new();
-    let mut context = OsvJudgeContext {
-        checker,
-        baseline,
-        ecosystem: "crates.io",
-        bar: None,
-        warnings: &mut warnings,
-    };
-    let result = judge_with_osv(
-        &orchestrator,
-        &OfflineRegistry,
-        &UpdateJudge::with_time(UpdateFilter::new(), now()),
-        &dependency(),
-        versions,
-        None,
-        &mut context,
-    )
-    .await
-    .unwrap();
-    (result, warnings)
 }
 
 #[tokio::test]
@@ -670,7 +619,7 @@ async fn candidate_lookup_failure_after_a_fallback_stops_the_update() {
         ("1.0.1", Err("OSV request failed: timed out".into())),
     ]);
     let (result, warnings) = run_with_warnings(
-        &checker,
+        checker,
         None,
         vec![
             version("1.0.0", 40),
@@ -694,11 +643,34 @@ async fn candidate_lookup_failure_after_a_fallback_stops_the_update() {
     );
 }
 
+#[test]
+fn osv_fallbacks_keep_the_first_hundred_distinct_versions_in_stable_order() {
+    let dep = Dependency::production(
+        "library",
+        VersionSpec::new(VersionSpecKind::Caret, "^1.0.0", "1.0.0"),
+        Language::Rust,
+    );
+    let mut versions: Vec<_> = (1..=120).map(|i| format!("1.0.{i}")).collect();
+    let select = |v: &[String]| osv_fallback_versions(&dep, v.iter().map(String::as_str));
+    let mut expected = versions[20..].to_vec();
+    expected.reverse();
+    assert_eq!(select(&versions), expected);
+    versions.reverse();
+    assert_eq!(select(&versions), expected);
+    // 同順位の別ビルドが 100 件目の境に来たら、入力で先に出た方を選ぶ。
+    versions.rotate_left(53);
+    versions.insert(0, "1.0.21+z".into());
+    versions.insert(1, "1.0.120".into());
+    versions.insert(2, "1.0.21+a".into());
+    expected[99] = "1.0.21+z".into();
+    assert_eq!(select(&versions), expected);
+}
+
 #[tokio::test]
 async fn lookup_failure_on_the_first_candidate_keeps_it_unchecked() {
     let checker = OsvChecker::mock(&[("1.0.1", Err("timed out".into()))]);
     let (result, warnings) = run_with_warnings(
-        &checker,
+        checker,
         None,
         vec![version("1.0.0", 40), version("1.0.1", 20)],
     )
@@ -729,7 +701,7 @@ async fn candidate_lookup_failure_falls_back_to_the_held_trade_off() {
         ),
     ]);
     let (result, warnings) = run_with_warnings(
-        &checker,
+        checker,
         Some("1.0.0"),
         vec![
             version("1.0.0", 40),
@@ -774,7 +746,7 @@ async fn locked_baseline_lookup_failure_warns_once_and_keeps_every_lower_candida
         ("1.0.0", Ok(OsvCheck::Safe)),
     ]);
     let (result, warnings) = run_with_warnings(
-        &checker,
+        checker,
         Some("1.0.3"),
         vec![
             version("1.0.0", 40),

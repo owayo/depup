@@ -27,6 +27,8 @@ src/
   global_config.rs - グローバル設定ファイル (~/.config/depup/config.toml) パーサ
   osv.rs           - OSV.dev API による脆弱性チェック
   orchestrator.rs  - ワークフロー制御 (detect → parse → fetch → judge → write)
+  orchestrator/release_dates.rs - Maven・Swift・Go の候補の公開日を必要な分だけ取得する。DateCheck で初回、先読み結果を使わない再判定、OSV による候補除外後を区別する
+  orchestrator/osv_selection.rs - 通常の更新と Cargo の再選択で使う OSV の候補判定。除外した版と理由を記録し、既知の問題がない版を選べなければ保留した候補か見送りの理由を返す
   orchestrator/github_actions.rs - `--github-actions` 専用の SHA 固定と再更新。プロジェクトの age と明示された更新幅を適用し、`--max-change major` を指定したときだけメジャーをまたぐ。targets.rs が対象のファイル (`.github/workflows/` 直下のワークフロー、ルート直下と `.github/actions/` 以下の `action.yml`・`action.yaml`) を列挙する。リンク・定義の重複・走査の上限超過は、書き換える前に全体を止める。`uses: ./path` の参照先はたどらない (#271)。sites.rs の `Position::value_for_key` がファイルの種類、親の位置、キー名から YAML の更新対象を判定する (ワークフローは jobs.<id>.uses と jobs.<id>.steps[].uses とその中の parallel 配下のステップの uses (#295)、アクション定義は composite action の runs.steps[].uses)
   submodules.rs    - `--submodules` で追跡ブランチの先端、`--submodule-tags` 併用時はリモートの最新の番号付きタグを選ぶ。どちらも親の gitlink と作業ツリーを照合し、fast-forward だけを適用する
   orchestrator/cargo_requirements.rs - 同じ Cargo workspace の直接依存どうしの要求 (完全一致の宣言が取り込む公開版の依存・同じ crate の上限のある宣言) に合わせ、書き込みの前に Rust の更新先を下げるか据え置く (#236)
