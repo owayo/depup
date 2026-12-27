@@ -203,25 +203,17 @@ pub(super) fn is_incompatible_version(version: &str) -> bool {
     version.ends_with("+incompatible")
 }
 
-/// semver 昇順で並べたときに、最初の `+incompatible` の直前へ来る compatible 版を返す。
-///
-/// これが Go の `filterVersions` が go.mod の有無を問い合わせる `lastCompatible`。
-/// `+incompatible` が 1 件も無い場合、および `+incompatible` より前に compatible 版が
-/// 無い場合は `None` を返す (どちらも問い合わせ不要で、後者は `+incompatible` しか
-/// 選択肢が無いのでそのまま残す)。
-fn last_compatible_before_incompatible<'a>(versions: &[&'a str]) -> Option<&'a str> {
-    let mut sorted: Vec<&'a str> = versions.to_vec();
-    sorted.sort_by(|a, b| compare_semver_versions(a, b));
+struct IncompatibleBoundary<'a> {
+    last_compatible: &'a str,
+    keep: Vec<bool>,
+}
 
-    let mut last_compatible: Option<&'a str> = None;
-    for version in sorted {
-        if is_incompatible_version(version) {
-            return last_compatible;
-        }
-        last_compatible = Some(version);
+impl IncompatibleBoundary<'_> {
+    fn apply(self, versions: &mut Vec<&str>) {
+        // @v/list の元の順序は retract の情報源や同順位の選択に使う。
+        let mut keep = self.keep.into_iter();
+        versions.retain(|_| keep.next().expect("one flag per version"));
     }
-
-    None
 }
 
 /// Go 本体の `modload.filterVersions` 相当の `+incompatible` 選別。
@@ -235,44 +227,29 @@ fn last_compatible_before_incompatible<'a>(versions: &[&'a str]) -> Option<&'a s
 /// クライアント側のこの選別が唯一の防波堤になる。
 ///
 /// 規則: semver 昇順で走査し、最初の `+incompatible` に到達した時点で直前の
-/// compatible 版が本物の go.mod を持つなら、そこから先 (昇順なので以降はすべて
-/// `+incompatible`) を候補から落とす。go.mod を持たないなら作者がモジュール以前の
-/// major タグ運用をしているとみなし、`+incompatible` を残す。
-///
-/// `last_compatible_has_go_mod` は [`last_compatible_before_incompatible`] が返した
-/// 版の go.mod 実在フラグ。判定対象が無い (`None`) 場合は `false` を渡す。
-fn filter_incompatible_versions<'a>(
-    versions: &[&'a str],
-    last_compatible_has_go_mod: bool,
-) -> Vec<&'a str> {
-    if !last_compatible_has_go_mod {
-        return versions.to_vec();
+/// compatible 版が本物の go.mod を持つなら、そこから先を候補から落とす。
+/// 問い合わせ先と残す位置を同じ安定ソートで決める。片方の種類しかなければ
+/// go.mod の判定も並べ替えも要らない。
+fn incompatible_boundary<'a>(versions: &[&'a str]) -> Option<IncompatibleBoundary<'a>> {
+    if !versions.iter().any(|v| is_incompatible_version(v))
+        || versions.iter().all(|v| is_incompatible_version(v))
+    {
+        return None;
     }
-
     let mut order: Vec<usize> = (0..versions.len()).collect();
     order.sort_by(|&a, &b| compare_semver_versions(versions[a], versions[b]));
-
-    let mut keep = vec![true; versions.len()];
-    let mut seen_compatible = false;
-    for (position, &index) in order.iter().enumerate() {
-        if !is_incompatible_version(versions[index]) {
-            seen_compatible = true;
-            continue;
-        }
-        // 最初の `+incompatible` に到達。Go はここで走査を打ち切る。
-        if seen_compatible {
-            for &dropped in &order[position..] {
-                keep[dropped] = false;
-            }
-        }
-        break;
-    }
-
-    versions
+    let first = order
         .iter()
-        .zip(keep)
-        .filter_map(|(version, keep)| keep.then_some(*version))
-        .collect()
+        .position(|&i| is_incompatible_version(versions[i]))?;
+    let last_compatible = versions[order[first.checked_sub(1)?]];
+    let mut keep = vec![true; versions.len()];
+    for &i in &order[first..] {
+        keep[i] = false;
+    }
+    Some(IncompatibleBoundary {
+        last_compatible,
+        keep,
+    })
 }
 
 /// プロキシが合成した go.mod (= 本物の go.mod を持たない版) かどうかを判定する。
@@ -465,7 +442,7 @@ impl RegistryAdapter for GoProxyAdapter {
             .get_text(&list_url, module, self.registry_name())
             .await?;
 
-        let version_strings: Vec<&str> = version_list
+        let mut version_strings: Vec<&str> = version_list
             .lines()
             .map(str::trim)
             .filter(|version| !version.is_empty())
@@ -493,26 +470,20 @@ impl RegistryAdapter for GoProxyAdapter {
         // 判定に使う go.mod は、後段の retract 情報源と同じ版になることが多い
         // (どちらも「最も新しい compatible 版」) ので取得結果を控えて使い回す。
         let mut cached_go_mod: Option<(&str, String)> = None;
-        let mut last_compatible_has_go_mod = false;
-        if !prefer_incompatible
-            && let Some(last_compatible) = last_compatible_before_incompatible(&version_strings)
-        {
+        if !prefer_incompatible && let Some(boundary) = incompatible_boundary(&version_strings) {
+            let last_compatible = boundary.last_compatible;
             match self.fetch_go_mod(module, last_compatible).await {
                 Ok(go_mod) => {
-                    last_compatible_has_go_mod = !is_synthesized_go_mod(&go_mod, module);
+                    if !is_synthesized_go_mod(&go_mod, module) {
+                        boundary.apply(&mut version_strings);
+                    }
                     cached_go_mod = Some((last_compatible, go_mod));
                 }
-                Err(_) => {
-                    // 判定材料が取れないときは `+incompatible` を落とす側へ倒す。
-                    // 取りこぼしは「更新なし」として利用者に見えるだけだが、逆側に
-                    // 倒すと 8 年前の `+incompatible` 版へのダウングレードが
-                    // 「更新」として黙って書き込まれる。
-                    last_compatible_has_go_mod = true;
-                }
+                // 判定材料を取れないときは古いタグへの更新を避ける。
+                Err(_) => boundary.apply(&mut version_strings),
             }
         }
-
-        let candidates = filter_incompatible_versions(&version_strings, last_compatible_has_go_mod);
+        let candidates = version_strings;
 
         // retract 情報源は `+incompatible` を落とした後の一覧から選ぶ。フィルタ前から
         // 選ぶと `github.com/libp2p/go-libp2p` では `v6.0.23+incompatible` の
@@ -696,6 +667,50 @@ mod tests {
         );
         assert!(versions.iter().all(|v| v.released_at.is_none()));
         requests.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn synthesized_or_missing_mod_selects_the_expected_retract_source() {
+        for synthesized in [true, false] {
+            let compatible = "GET /example.com/mod/@v/v1.2.0.mod ";
+            let incompatible = "GET /example.com/mod/@v/v2.0.0+incompatible.mod ";
+            let (base, requests) = crate::test_support::http::serve_responses(vec![
+                (
+                    "GET /example.com/mod/@v/list ",
+                    "200 OK\r\n",
+                    "v1.2.0\nv2.0.0+incompatible\nv1.0.0\n",
+                ),
+                if synthesized {
+                    (compatible, "200 OK\r\n", "module example.com/mod\n")
+                } else {
+                    (compatible, "404 Not Found\r\n", "")
+                },
+                (
+                    if synthesized {
+                        incompatible
+                    } else {
+                        compatible
+                    },
+                    "200 OK\r\n",
+                    "module example.com/mod\nretract v1.0.0\n",
+                ),
+            ]);
+            let adapter = GoProxyAdapter::with_base_url(HttpClient::new().unwrap(), &base);
+            let versions = adapter.fetch_versions("example.com/mod").await.unwrap();
+            let mut expected = vec!["v1.2.0"];
+            if synthesized {
+                expected.push("v2.0.0+incompatible");
+            }
+            assert_eq!(
+                versions
+                    .iter()
+                    .map(|v| v.version.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(versions.iter().all(|v| v.released_at.is_none()));
+            requests.join().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -960,6 +975,27 @@ retract (
         );
     }
 
+    fn filter_incompatible_versions<'a>(versions: &[&'a str], has_go_mod: bool) -> Vec<&'a str> {
+        let mut candidates = versions.to_vec();
+        if let Some(boundary) = incompatible_boundary(versions)
+            && has_go_mod
+        {
+            boundary.apply(&mut candidates);
+        }
+        candidates
+    }
+
+    #[test]
+    fn incompatible_boundary_keeps_the_order_of_ties() {
+        let versions = ["v2.0.0", "v1.0.0", "v2.0.0+incompatible", "v2.0.0+later"];
+        let boundary = incompatible_boundary(&versions).unwrap();
+        assert_eq!(boundary.last_compatible, "v2.0.0");
+        let mut candidates = versions.to_vec();
+        boundary.apply(&mut candidates);
+        assert_eq!(candidates, ["v2.0.0", "v1.0.0"]);
+        assert!(incompatible_boundary(&["v2.0.0+incompatible", "v2.0.0"]).is_none());
+    }
+
     /// バグ回帰テスト: `github.com/libp2p/go-libp2p` の実データ。
     /// `@v/list` の最大安定版は 2018 年の `v6.0.23+incompatible` だが、
     /// `v0.49.0` が本物の go.mod を持つため Go は `+incompatible` を全部捨てる。
@@ -974,7 +1010,7 @@ retract (
         ];
 
         assert_eq!(
-            last_compatible_before_incompatible(&versions),
+            incompatible_boundary(&versions).map(|b| b.last_compatible),
             Some("v0.49.0")
         );
         assert_eq!(
@@ -1006,7 +1042,10 @@ retract (
     fn test_filter_incompatible_keeps_incompatible_only_list() {
         let versions = ["v3.0.0+incompatible", "v2.0.0+incompatible"];
 
-        assert_eq!(last_compatible_before_incompatible(&versions), None);
+        assert_eq!(
+            incompatible_boundary(&versions).map(|b| b.last_compatible),
+            None
+        );
         // 判定対象が無いので `false` を渡す運用だが、`true` でも落とさないこと
         assert_eq!(
             filter_incompatible_versions(&versions, false),
@@ -1023,7 +1062,10 @@ retract (
     fn test_filter_incompatible_keeps_compatible_only_list() {
         let versions = ["v1.6.0", "v1.5.3", "v2.0.0-rc.1"];
 
-        assert_eq!(last_compatible_before_incompatible(&versions), None);
+        assert_eq!(
+            incompatible_boundary(&versions).map(|b| b.last_compatible),
+            None
+        );
         assert_eq!(
             filter_incompatible_versions(&versions, true),
             versions.to_vec()
@@ -1037,7 +1079,7 @@ retract (
         let versions = ["v1.6.0", "v1.7.0-rc.1", "v2.0.0+incompatible"];
 
         assert_eq!(
-            last_compatible_before_incompatible(&versions),
+            incompatible_boundary(&versions).map(|b| b.last_compatible),
             Some("v1.7.0-rc.1")
         );
         assert_eq!(
