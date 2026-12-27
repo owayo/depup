@@ -11,6 +11,35 @@ use tokio::sync::{Mutex, Semaphore};
 
 /// バージョン情報のキャッシュ (言語, パッケージ名) をキーとする。
 pub type VersionCache = Arc<Mutex<HashMap<(Language, String), Vec<VersionInfo>>>>;
+/// 版一覧は宣言間で共有する。公開型 VersionCache は従来の値型を保つ。
+pub(crate) type SharedVersions = Arc<Vec<VersionInfo>>;
+
+#[derive(Default)]
+pub(crate) struct VersionLists(HashMap<(Language, String), SharedVersions>);
+
+impl VersionLists {
+    pub(crate) fn insert(
+        &mut self,
+        key: (Language, String),
+        versions: Vec<VersionInfo>,
+    ) -> SharedVersions {
+        let shared = Arc::new(versions);
+        self.0.insert(key, Arc::clone(&shared));
+        shared
+    }
+
+    pub(crate) fn insert_if_absent(&mut self, key: (Language, String), versions: Vec<VersionInfo>) {
+        self.0.entry(key).or_insert_with(|| Arc::new(versions));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, key: &(Language, String)) -> bool {
+        self.0.contains_key(key)
+    }
+}
+
+type SourceAdapters =
+    std::sync::Mutex<HashMap<(Language, String), Arc<dyn RegistryAdapter + Send + Sync>>>;
 type VersionFetchLocks = Arc<Mutex<HashMap<(Language, String), Arc<Mutex<Option<RegistryError>>>>>>;
 /// (言語, パッケージのキャッシュキー, 版) → 公開日 (公開日が無いと分かった版は `None`)
 type ReleaseDates = Mutex<HashMap<(Language, String, String), Option<DateTime<Utc>>>>;
@@ -20,8 +49,10 @@ pub(crate) type PublishedReleases =
 
 /// 通常チェック・同期・lock 監査で同じ取得状態を共有する。
 pub(crate) struct VersionFetcher {
-    pub(crate) cache: VersionCache,
+    pub(crate) cache: Mutex<VersionLists>,
     fetch_locks: VersionFetchLocks,
+    /// 版一覧と同じ実行・取得元の範囲で、版ごとのリポジトリやタグの原綴りも共有する。
+    source_adapters: SourceAdapters,
     /// 解決した公開日。レジストリが公開日を持たないと答えた版 (`None`) も覚え、問い合わせ直さない
     release_dates: ReleaseDates,
     /// crates.io の各版が宣言する依存 (#236)。完全一致の宣言では候補取得時に読めた分を共有し、
@@ -52,8 +83,9 @@ impl VersionFetcher {
 
     pub(crate) fn new(general_concurrency: usize, crates_io_concurrency: usize) -> Self {
         Self {
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: Mutex::default(),
             fetch_locks: Arc::new(Mutex::new(HashMap::new())),
+            source_adapters: SourceAdapters::default(),
             release_dates: Mutex::new(HashMap::new()),
             published: Arc::default(),
             general_semaphore: Semaphore::new(general_concurrency),
@@ -62,12 +94,27 @@ impl VersionFetcher {
         }
     }
 
+    /// Maven と Swift は版一覧を取得したアダプタに公開日の照会先を保持する。
+    /// Maven の scope はライブラリ用・プラグイン用それぞれのリポジトリの順序を含む。
+    pub(crate) fn source_adapter(
+        &self,
+        adapter: impl RegistryAdapter + 'static,
+    ) -> Arc<dyn RegistryAdapter + Send + Sync> {
+        let key = (adapter.language(), adapter.cache_scope());
+        self.source_adapters
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(adapter))
+            .clone()
+    }
+
     /// Go の +incompatible を使っている宣言だけ、通常は外す旧形式のタグも候補にする。
     pub(crate) async fn fetch_for_dependency(
         &self,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         dep: &Dependency,
-    ) -> Result<Vec<VersionInfo>, RegistryError> {
+    ) -> Result<SharedVersions, RegistryError> {
         if dep.language == Language::Go
             && super::go_proxy::is_incompatible_version(&dep.version_spec.raw)
         {
@@ -87,7 +134,7 @@ impl VersionFetcher {
         &self,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
-    ) -> Result<Vec<VersionInfo>, RegistryError> {
+    ) -> Result<SharedVersions, RegistryError> {
         self.fetch_scoped(adapter, package, &[]).await
     }
 
@@ -96,12 +143,12 @@ impl VersionFetcher {
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
         incompatible: &[String],
-    ) -> Result<Vec<VersionInfo>, RegistryError> {
+    ) -> Result<SharedVersions, RegistryError> {
         // mise は現在ディレクトリと native age により一覧自体が変わる。
         // その一覧を別の age スコープへ再利用しない (mise 自身のリモートキャッシュは使える)。
         if adapter.language() == Language::Mise {
             let _permit = self.general_semaphore.acquire().await.unwrap();
-            return adapter.fetch_versions(package).await;
+            return adapter.fetch_versions(package).await.map(Arc::new);
         }
         let mut cache_key = Self::cache_key(adapter, package);
         if !incompatible.is_empty() {
@@ -112,7 +159,7 @@ impl VersionFetcher {
         // まずキャッシュを確認
         {
             let cache = self.cache.lock().await;
-            if let Some(cached) = cache.get(&cache_key) {
+            if let Some(cached) = cache.0.get(&cache_key) {
                 return Ok(cached.clone());
             }
         }
@@ -127,7 +174,7 @@ impl VersionFetcher {
         // キー単位ロックの待機中に先行取得が完了している場合はキャッシュを返す。
         {
             let cache = self.cache.lock().await;
-            if let Some(cached) = cache.get(&cache_key) {
+            if let Some(cached) = cache.0.get(&cache_key) {
                 return Ok(cached.clone());
             }
         }
@@ -156,13 +203,7 @@ impl VersionFetcher {
             *failure = Some(error.clone());
         })?;
 
-        // キャッシュに保存
-        {
-            let mut cache = self.cache.lock().await;
-            cache.insert(cache_key, result.clone());
-        }
-
-        Ok(result)
+        Ok(self.cache.lock().await.insert(cache_key, result))
     }
 
     /// この実行で既に解決した公開日。まだ問い合わせていなければ `None`、
@@ -215,7 +256,7 @@ impl VersionFetcher {
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
         required: &[String],
-    ) -> Result<Vec<VersionInfo>, String> {
+    ) -> Result<SharedVersions, String> {
         let _permit = self
             .crates_io_semaphore
             .acquire()
@@ -225,11 +266,11 @@ impl VersionFetcher {
             .fetch_versions_including(package, required)
             .await
             .map_err(|error| error.to_string())?;
-        self.cache
+        Ok(self
+            .cache
             .lock()
             .await
-            .insert(Self::cache_key(adapter, package), versions.clone());
-        Ok(versions)
+            .insert(Self::cache_key(adapter, package), versions))
     }
 
     /// crates.io の sparse index から、公開済みの各版が宣言する依存を取る (#236)。
@@ -272,8 +313,8 @@ impl VersionFetcher {
         &self,
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
-    ) -> Option<Vec<VersionInfo>> {
+    ) -> Option<SharedVersions> {
         let cache = self.cache.lock().await;
-        cache.get(&Self::cache_key(adapter, package)).cloned()
+        cache.0.get(&Self::cache_key(adapter, package)).cloned()
     }
 }

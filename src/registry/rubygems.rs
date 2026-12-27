@@ -105,7 +105,7 @@ impl RubyGemsAdapter {
             .filter(|(_, release)| release.has_ruby)
             .map(|(number, release)| VersionInfo::with_released_at(number, release.latest))
             .collect();
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
         versions
     }
 }

@@ -394,13 +394,14 @@ pub struct UpdateJudge {
 }
 
 /// [`UpdateJudge::release_date_candidates`] の結果。どちらも age の前の絞り込み
-/// (安定版・範囲の上限・reject) を通った、現在版より新しい版
-pub(crate) struct ReleaseDateCandidates<'a> {
+/// (安定版・範囲の上限・reject) を通った、現在版より新しい版の添字。
+/// 同じ表記の版が複数あっても、公開日を元の要素に書き戻す。
+pub(crate) struct ReleaseDateCandidates {
     /// `--max-change` を超えない版。judge が選ぶ順 (新しい順)
-    pub(crate) within: Vec<&'a VersionInfo>,
+    pub(crate) within: Vec<usize>,
     /// `--max-change` を超える版。現在版に近い順。この中に期間を満たす版があると、
     /// judge は `--max-change` で止まったと報告する
-    pub(crate) beyond: Vec<&'a VersionInfo>,
+    pub(crate) beyond: Vec<usize>,
 }
 
 impl UpdateJudge {
@@ -703,27 +704,38 @@ impl UpdateJudge {
 
     /// age の判定の前に公開日が要る、現在版より新しい候補。公開日を必要になってから取得する
     /// レジストリ (GitHub のタグ) が、judge の判定に要る版の公開日だけを取得するために使う。
-    pub(crate) fn release_date_candidates<'a>(
+    pub(crate) fn release_date_candidates(
         &self,
         dependency: &Dependency,
-        available_versions: &'a [VersionInfo],
-    ) -> ReleaseDateCandidates<'a> {
-        let newer: Vec<_> = self
+        available_versions: &[VersionInfo],
+    ) -> ReleaseDateCandidates {
+        let max_change = self.max_change_for(dependency);
+        let newer = self
             .candidates_before_age(dependency, available_versions)
             .into_iter()
             .filter(|info| {
-                compare_dependency_versions(dependency, &info.version, dependency.version())
-                    == std::cmp::Ordering::Greater
+                compare_dependency_versions(dependency, &info.version, dependency.version()).is_gt()
             })
-            .collect();
-        let mut within =
-            apply_max_change_filter(dependency, &newer, self.max_change_for(dependency));
-        let mut beyond: Vec<_> = newer
-            .into_iter()
-            .filter(|info| !within.iter().any(|kept| std::ptr::eq(*kept, *info)))
-            .collect();
-        within.sort_by(|a, b| compare_candidates(dependency, b, a));
-        beyond.sort_by(|a, b| compare_dependency_versions(dependency, &a.version, &b.version));
+            .map(|info| {
+                available_versions
+                    .element_offset(info)
+                    .expect("candidate borrowed from available_versions")
+            });
+        let (mut within, mut beyond): (Vec<_>, Vec<_>) = match max_change {
+            None => (newer.collect(), Vec::new()),
+            Some(max) => newer
+                .partition(|&index| within_max_change(dependency, &available_versions[index], max)),
+        };
+        within.sort_by(|&a, &b| {
+            compare_candidates(dependency, &available_versions[b], &available_versions[a])
+        });
+        beyond.sort_by(|&a, &b| {
+            compare_dependency_versions(
+                dependency,
+                &available_versions[a].version,
+                &available_versions[b].version,
+            )
+        });
         ReleaseDateCandidates { within, beyond }
     }
 
@@ -777,6 +789,7 @@ impl UpdateJudge {
         self.release_date_candidates(dependency, versions)
             .within
             .into_iter()
+            .map(|index| &versions[index])
             .filter(|info| !self.admits_age(dependency, info))
             .filter(|info| {
                 without_age
@@ -969,6 +982,11 @@ fn apply_rejected_versions<'a>(
 
 /// `--max-change` で許容レベルを超える候補を除外する。
 /// 比較不能 / 同一バージョンの候補は通す。
+fn within_max_change(dependency: &Dependency, candidate: &VersionInfo, max: ChangeLevel) -> bool {
+    ChangeLevel::from_versions(dependency.version(), &candidate.version)
+        .is_none_or(|level| level <= max)
+}
+
 fn apply_max_change_filter<'a>(
     dependency: &Dependency,
     eligible: &[&'a VersionInfo],
@@ -977,14 +995,10 @@ fn apply_max_change_filter<'a>(
     let Some(max) = max_change else {
         return eligible.to_vec();
     };
-    let current = dependency.version();
     eligible
         .iter()
         .copied()
-        .filter(|v| {
-            crate::domain::ChangeLevel::from_versions(current, &v.version)
-                .is_none_or(|level| level <= max)
-        })
+        .filter(|v| within_max_change(dependency, v, max))
         .collect()
 }
 
@@ -2300,8 +2314,10 @@ mod tests {
             .to_vec();
         let names = |judge: &UpdateJudge, dep: &Dependency| -> (Vec<String>, Vec<String>) {
             let candidates = judge.release_date_candidates(dep, &versions);
-            let names = |list: Vec<&VersionInfo>| -> Vec<String> {
-                list.into_iter().map(|info| info.version.clone()).collect()
+            let names = |list: Vec<usize>| -> Vec<String> {
+                list.into_iter()
+                    .map(|index| versions[index].version.clone())
+                    .collect()
             };
             (names(candidates.within), names(candidates.beyond))
         };
@@ -2328,6 +2344,23 @@ mod tests {
         let dep = make_range_dependency("owner/library", "1.0.0..<1.2.0", "1.0.0", Language::Swift);
         let judge = UpdateJudge::new(UpdateFilter::new());
         assert_eq!(names(&judge, &dep), (vec!["1.1.0".into()], vec![]));
+    }
+
+    #[test]
+    fn release_date_candidates_keep_distinct_indices_for_equal_versions() {
+        let dep = make_dependency("example.com/lib", "1.0.0", Language::Go, false);
+        let versions =
+            ["1.2.0", "1.0.1", "1.2.0+build", "1.0.1", "1.1.0", "1.0.0"].map(VersionInfo::undated);
+        let judge = UpdateJudge::new(
+            UpdateFilter::new().with_max_change(crate::domain::ChangeLevel::Patch),
+        );
+        let candidates = judge.release_date_candidates(&dep, &versions);
+        assert_eq!(candidates.within, [1, 3]);
+        assert_eq!(candidates.beyond, [4, 0, 2]);
+        let unrestricted =
+            UpdateJudge::new(UpdateFilter::new()).release_date_candidates(&dep, &versions);
+        assert_eq!(unrestricted.within, [0, 2, 4, 1, 3]);
+        assert!(unrestricted.beyond.is_empty());
     }
 
     #[test]

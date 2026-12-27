@@ -120,7 +120,7 @@ impl CratesIoResponse {
                 versions.push(info);
             }
         }
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
         versions
     }
 }
@@ -308,7 +308,7 @@ fn index_candidates(content: &str, package: &str) -> Option<Vec<VersionInfo>> {
     if releases == 0 {
         return None;
     }
-    versions.sort();
+    VersionInfo::sort_registry_versions(&mut versions);
     Some(versions)
 }
 

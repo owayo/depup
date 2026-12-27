@@ -215,7 +215,7 @@ impl PypiReleases {
                 .collect::<Option<_>>()?;
             releases.insert(version, Release { files, publisher });
         }
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
         Some((Self(releases), versions))
     }
 

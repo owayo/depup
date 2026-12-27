@@ -718,7 +718,7 @@ impl RegistryAdapter for GitHubTagsAdapter {
         );
 
         // バージョンでソート
-        versions.sort();
+        VersionInfo::sort_registry_versions(&mut versions);
         self.source_tags
             .lock()
             .unwrap()
@@ -738,7 +738,7 @@ impl RegistryAdapter for GitHubTagsAdapter {
         self.validate_package_name(package)?;
         let tag = match self.source_tag(package, version) {
             Some(tag) => tag,
-            // 一覧を別のアダプタが取得していた (共有キャッシュ) ので、タグ名を知らない
+            // 版一覧より先に日付だけを照会したときは、タグの原綴りを調べる。
             None => {
                 self.fetch_versions(package).await?;
                 self.source_tag(package, version).ok_or_else(|| {
@@ -1118,8 +1118,53 @@ mod tests {
         handle.join().unwrap();
     }
 
-    /// レート制限や壊れた応答は公開日不明にせず、エラーにする。一覧を別のアダプタが
-    /// 取得していた (共有キャッシュ) 場合は、タグ名を知るために一覧を取り直す。
+    #[tokio::test]
+    async fn manifests_share_swift_tag_spellings_and_ambiguity() {
+        let (api, handle) = crate::test_support::http::serve_responses(vec![
+            (
+                "GET /repos/o/r/tags?per_page=100 ",
+                JSON,
+                r#"[{"name":"v1.0.0"},{"name":"1.1.0"},{"name":"V1.1.0"},{"name":"v2.0.0"}]"#,
+            ),
+            (
+                "GET /repos/o/r/releases/tags/v2.0.0 ",
+                JSON,
+                r#"{"tag_name":"v2.0.0","published_at":"2026-10-20T16:31:06Z"}"#,
+            ),
+            (
+                "GET /repos/o/r/releases/tags/v1.0.0 ",
+                "404 Not Found\r\n",
+                r#"{"message":"Not Found"}"#,
+            ),
+        ]);
+        let fetcher = crate::registry::versions::VersionFetcher::new(2, 1);
+        let first = fetcher.source_adapter(local_adapter(api.clone()));
+        assert_eq!(fetcher.fetch(first.as_ref(), "o/r").await.unwrap().len(), 3);
+        assert!(
+            fetcher
+                .release_date(first.as_ref(), "o/r", "2.0.0")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let second = fetcher.source_adapter(local_adapter(api));
+        assert_eq!(
+            fetcher.fetch(second.as_ref(), "o/r").await.unwrap().len(),
+            3
+        );
+        for version in ["1.1.0", "1.0.0"] {
+            assert!(
+                fetcher
+                    .release_date(second.as_ref(), "o/r", version)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        handle.join().unwrap();
+    }
+
+    /// レート制限や壊れた応答は公開日不明にせず、エラーにする。
     #[tokio::test]
     async fn release_date_failures_are_errors_not_unknown_dates() {
         let (api, handle) = crate::test_support::http::serve_responses(vec![
