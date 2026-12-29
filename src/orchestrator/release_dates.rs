@@ -188,7 +188,6 @@ impl Orchestrator {
 
         // 各周回で新しい候補を1つ解決する。min_age を満たさない候補は
         // 次の周回で除外し、古い候補をフォールバック先として残す。
-        let mut confirmed_limited = false;
         for _ in 0..=versions.len() {
             let target = match judge.judge(dep, &versions) {
                 UpdateResult::Update { new_version, .. } => {
@@ -207,7 +206,7 @@ impl Orchestrator {
                 UpdateResult::Skip {
                     reason: SkipReason::ChangeLevelLimited(max),
                     ..
-                } if !confirmed_limited => {
+                } if judge.age_cutoff().is_some() => {
                     maven_beyond_limit(dep, judge, &versions, max).map(|index| (index, true))
                 }
                 _ => None,
@@ -228,7 +227,7 @@ impl Orchestrator {
             let info = &mut Arc::make_mut(&mut versions)[index];
             info.released_at = Some(date);
             if checking_limit && judge.admits_age(dep, info) {
-                confirmed_limited = true;
+                return Ok(versions);
             }
         }
         Err("could not resolve Maven release dates".to_string())
@@ -254,16 +253,28 @@ fn maven_beyond_limit(
     versions: &[VersionInfo],
     max: ChangeLevel,
 ) -> Option<usize> {
-    let selected = judge
-        .candidates_before_age(dep, versions)
-        .into_iter()
-        .filter(|info| {
-            info.released_at.is_none()
-                && compare_dependency_versions(dep, &info.version, dep.version()).is_gt()
-                && ChangeLevel::from_versions(dep.version(), &info.version)
-                    .is_some_and(|level| level > max)
-        })
-        .max_by(|a, b| compare_dependency_versions(dep, &a.version, &b.version))?;
+    let mut selected: Option<&VersionInfo> = None;
+    for info in judge.candidates_before_age(dep, versions) {
+        if !compare_dependency_versions(dep, &info.version, dep.version()).is_gt()
+            || ChangeLevel::from_versions(dep.version(), &info.version)
+                .is_none_or(|level| level <= max)
+        {
+            continue;
+        }
+        // 制限外の新版が一つでも待機期間を満たせば、他の版の日時は見送り理由に影響しない。
+        if info.released_at.is_some() {
+            if judge.admits_age(dep, info) {
+                return None;
+            }
+        } else if judge.exempts_age(dep, info) {
+            return None;
+        } else if selected.is_none_or(|old| {
+            !compare_dependency_versions(dep, &info.version, &old.version).is_lt()
+        }) {
+            selected = Some(info);
+        }
+    }
+    let selected = selected?;
     versions
         .iter()
         .position(|info| info.version == selected.version)

@@ -3,6 +3,7 @@
 //! `--max-change` フラグで上限を指定するために使う。
 //! 順序は `Patch < Minor < Major`。
 
+use crate::update::{NumericIdentifier, numeric_core};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -48,20 +49,26 @@ impl ChangeLevel {
     /// (例: `"1"` と `"1.0.1"` の差は Patch)。どちらかがパースできない場合や、
     /// 数値部分が完全一致する場合は `None`。
     pub fn from_versions(old: &str, new: &str) -> Option<Self> {
-        let old_p = split_core(old);
-        let new_p = split_core(new);
-        if old_p.is_empty() || new_p.is_empty() {
-            return None;
-        }
-        // 欠落セグメントは 0 として比較する ("1" == "1.0.0")
-        let seg = |parts: &[crate::update::NumericIdentifier], idx: usize| {
-            parts.get(idx).cloned().unwrap_or_default()
-        };
-        if seg(&old_p, 0) != seg(&new_p, 0) {
+        Self::from_core(&Self::core(old)?, new)
+    }
+
+    /// 同じ現在版を複数の候補と比べるときは、先頭 3 要素を一度だけ取り出す。
+    pub(crate) fn core(version: &str) -> Option<[NumericIdentifier; 3]> {
+        let mut parts = numeric_core(version.trim()).into_iter();
+        Some([
+            parts.next()?,
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        ])
+    }
+
+    pub(crate) fn from_core(old: &[NumericIdentifier; 3], new: &str) -> Option<Self> {
+        let new = Self::core(new)?;
+        if old[0] != new[0] {
             Some(ChangeLevel::Major)
-        } else if seg(&old_p, 1) != seg(&new_p, 1) {
+        } else if old[1] != new[1] {
             Some(ChangeLevel::Minor)
-        } else if seg(&old_p, 2) != seg(&new_p, 2) {
+        } else if old[2] != new[2] {
             Some(ChangeLevel::Patch)
         } else {
             None
@@ -73,20 +80,6 @@ impl fmt::Display for ChangeLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.as_str())
     }
-}
-
-/// 比較用の数値コア先頭 3 セグメントを取り出す。
-///
-/// 抽出規則は `compare_versions` と同じ `crate::update::numeric_core` を共用する:
-/// `v` プレフィックス / ビルドメタデータ / エポック / プレリリースを除き、
-/// 各セグメントは先頭の数値プレフィックスのみを取る (例: `"0rc1"` → 0)。
-/// 数値が全く無いセグメント (qualifier 等) 以降は無視するため、
-/// 非数値セグメントを読み飛ばして詰めることによる位置ずれ比較は起きない。
-fn split_core(s: &str) -> Vec<crate::update::NumericIdentifier> {
-    crate::update::numeric_core(s.trim())
-        .into_iter()
-        .take(3)
-        .collect()
 }
 
 #[cfg(test)]

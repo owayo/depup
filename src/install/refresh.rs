@@ -388,10 +388,11 @@ async fn run_with(
         progress.spinner(&format!("Resolving {} lock refresh", command.language));
         runner(command)
     });
-    let rust_plan = plan.rust_audit_plan(orchestrator, result);
+    // 再解決はジョブごとに lock を検証する。通常 install 用の欠落判定や基準版の複製は不要。
+    let rust_locks = RustLockGroups::collect(orchestrator, result).locks;
     let age_check = RefreshAgeCheck {
         verifier,
-        rust_plan: &rust_plan,
+        rust_locks: &rust_locks,
         verbose: args.verbose,
     };
     for job in &jobs {
@@ -560,7 +561,7 @@ async fn read_refresh_baseline(
 /// 再解決した lock の版が age を満たすかを、ジョブごとに確かめる。
 struct RefreshAgeCheck<'a, V> {
     verifier: &'a V,
-    rust_plan: &'a RustAuditPlan,
+    rust_locks: &'a BTreeMap<PathBuf, RustLockGroup>,
     verbose: bool,
 }
 
@@ -600,10 +601,8 @@ impl<V: Verification> RefreshAgeCheck<'_, V> {
                 });
         let empty = PreferredVersions::new();
         let preferred = self
-            .rust_plan
-            .locks
-            .iter()
-            .find(|lock| lock.directory == job.directory)
+            .rust_locks
+            .get(&job.directory)
             .map_or(&empty, |lock| &lock.preferred);
         let git_baseline = before
             .cargo_external

@@ -196,15 +196,23 @@ fn lock_policy_includes_siblings_when_started_inside_a_member() {
     assert!(policy.exemptions.is_empty());
 }
 
-fn result_with_update(path: PathBuf, language: Language) -> OrchestratorResult {
+fn updated_manifest(path: PathBuf, language: Language) -> ManifestUpdateResult {
     let spec = VersionSpec::new(VersionSpecKind::Caret, "1.0.0", "1.0.0");
     let dep = Dependency::production("pkg", spec, language);
     let mut manifest = ManifestUpdateResult::new(path, language);
     manifest.add_result(UpdateResult::update(dep, "2.0.0"));
+    manifest
+}
 
+fn result_with_update(path: PathBuf, language: Language) -> OrchestratorResult {
+    result_with_manifests([updated_manifest(path, language)])
+}
+
+fn result_with_manifests(
+    manifests: impl IntoIterator<Item = ManifestUpdateResult>,
+) -> OrchestratorResult {
     let mut summary = UpdateSummary::new(false);
-    summary.add_manifest(manifest);
-
+    summary.manifests.extend(manifests);
     OrchestratorResult {
         summary,
         write_results: Vec::new(),
@@ -232,9 +240,90 @@ fn test_build_install_map_uses_nested_monorepo_dir() {
     let install_map = build_install_map(&result, &dirs, &root, &mut NodeWorkspaces::default());
 
     assert_eq!(install_map.len(), 1);
-    assert_eq!(install_map[0].0, app);
-    assert_eq!(install_map[0].1, vec![Language::Node]);
+    assert_eq!(install_map[&app].len(), 1);
+    assert_eq!(install_map[&app][0].language, Language::Node);
 }
+
+#[test]
+fn independent_python_projects_resolve_each_install_directory_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join(".depup"), "").unwrap();
+    let mut args = CliArgs::parse_from(["depup", "--no-age"]);
+    args.path = root.into();
+    let orchestrator = Orchestrator::new(args).unwrap();
+    let dirs: Vec<_> = (0..50)
+        .map(|index| root.join(format!("project-{index:02}")))
+        .collect();
+    let mut result = result_with_manifests(dirs.iter().rev().map(|directory| {
+        std::fs::create_dir(directory).unwrap();
+        let path = directory.join("pyproject.toml");
+        std::fs::write(&path, "[project]\ndependencies = ['pkg>=1.0.0']\n").unwrap();
+        updated_manifest(path, Language::Python)
+    }));
+    // ジョブのない言語は所属を調べない。
+    result.summary.add_manifest(ManifestUpdateResult::new(
+        root.join("Gemfile"),
+        Language::Ruby,
+    ));
+
+    INSTALL_DIRECTORY_CALLS.set(0);
+    let plan = InstallPlan::new(&orchestrator, &result, &Some(dirs.clone()), root);
+    assert_eq!(INSTALL_DIRECTORY_CALLS.get(), dirs.len());
+    assert_eq!(plan.jobs.len(), dirs.len());
+    for (job, directory) in plan.jobs.iter().zip(&dirs) {
+        assert_eq!(&job.directory, directory);
+        assert_eq!(job.language, Language::Python);
+        assert_eq!(job.manifests, [directory.join("pyproject.toml")]);
+    }
+}
+
+#[test]
+fn uv_install_groups_keep_unchanged_members_in_summary_order_and_excludes_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join(".depup"), "").unwrap();
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[tool.uv.workspace]\nmembers = ['packages/*']\nexclude = ['packages/excluded']\n",
+    )
+    .unwrap();
+    let dirs = ["z", "excluded", "a", "b"].map(|name| root.join("packages").join(name));
+    let [first, excluded, changed, last] = dirs.each_ref().map(|directory| {
+        std::fs::create_dir_all(directory).unwrap();
+        let path = directory.join("pyproject.toml");
+        std::fs::write(&path, "[project]\n").unwrap();
+        path
+    });
+    let result = result_with_manifests([
+        ManifestUpdateResult::new(&first, Language::Python),
+        updated_manifest(excluded.clone(), Language::Python),
+        updated_manifest(root.join("go.mod"), Language::Go),
+        updated_manifest(changed.clone(), Language::Python),
+        ManifestUpdateResult::new(&last, Language::Python),
+    ]);
+
+    INSTALL_DIRECTORY_CALLS.set(0);
+    let jobs = build_install_map(
+        &result,
+        &Some(dirs.to_vec()),
+        root,
+        &mut NodeWorkspaces::default(),
+    );
+    assert_eq!(
+        INSTALL_DIRECTORY_CALLS.get(),
+        result.summary.manifests.len()
+    );
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[root].len(), 2);
+    assert_eq!(jobs[root][0].language, Language::Go);
+    assert_eq!(jobs[root][0].manifests, [root.join("go.mod")]);
+    assert_eq!(jobs[root][1].language, Language::Python);
+    assert_eq!(jobs[root][1].manifests, [first, changed, last]);
+    assert_eq!(jobs[&dirs[1]].len(), 1);
+    assert_eq!(jobs[&dirs[1]][0].manifests, [excluded]);
+}
+
 fn write_lock(directory: &Path, version: &str) {
     std::fs::write(directory.join("Cargo.lock"), format!(
         "version = 4\n[[package]]\nname = 'pkg'\nversion = '{version}'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\n"
@@ -295,6 +384,47 @@ fn audit_does_not_treat_an_unwritten_update_as_displayed() {
     assert_eq!(audit.locks[0].baseline["pkg"], vec!["1.0.0"]);
     assert!(!audit.locks[0].preferred.contains_key("pkg"));
     assert!(audit.mismatch_reports().is_empty());
+}
+
+#[test]
+fn missing_locks_resolve_each_scoped_manifest_once_even_on_error() {
+    let job = |directory: &str, language, scope| InstallJob {
+        directory: directory.into(),
+        language,
+        scope,
+        manifests: vec![],
+        policy: Err("unused".into()),
+    };
+    let jobs = [
+        job("a", Language::Rust, Ok(InstallScope::CargoFull)),
+        job("b", Language::Rust, Ok(InstallScope::CargoWorkspace)),
+        job("full", Language::Rust, Ok(InstallScope::Full)),
+        job("node", Language::Node, Ok(InstallScope::Full)),
+        job("blocked", Language::Rust, Err("stopped".into())),
+    ];
+    let dirs = ["b/member", "full/sub", "unknown", "node", "blocked"].map(PathBuf::from);
+    let mut calls = Vec::new();
+    let missing = missing_rust_locks(dirs.to_vec(), &jobs, |manifest| {
+        let parent = manifest.parent().unwrap();
+        calls.push(parent.to_owned());
+        if parent == dirs[0] {
+            Ok("b".into())
+        } else if parent == dirs[2] {
+            Err("unknown workspace".into())
+        } else {
+            Ok(parent.to_owned())
+        }
+    });
+    assert_eq!(missing, dirs[..2]);
+    assert_eq!(
+        calls,
+        [
+            dirs[0].clone(),
+            dirs[2].clone(),
+            dirs[3].clone(),
+            dirs[4].clone()
+        ]
+    );
 }
 
 #[test]

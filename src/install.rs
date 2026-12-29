@@ -13,7 +13,7 @@ use crate::node_scope::{NodeWorkspaces, node_scopes};
 use crate::orchestrator::{Orchestrator, OrchestratorResult};
 use crate::package_manager::InstallScope;
 use crate::update::AgePolicy;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// install が lockfile を作る前に、選択に使った元の印を表示する。
@@ -120,38 +120,28 @@ impl InstallPlan {
             .iter()
             .map(|job| (&job.directory, job))
             .collect();
-        let mut jobs: Vec<_> =
+        let mut jobs = Vec::new();
+        for (directory, groups) in
             build_install_map(result, monorepo_dirs, default_path, &mut workspaces)
-                .into_iter()
-                .flat_map(|(directory, languages)| {
-                    let node_by_dir = &node_by_dir;
-                    languages.into_iter().map(move |language| {
-                        if language == Language::Node {
-                            return node_by_dir[&directory].clone();
-                        }
-                        InstallJob {
-                            policy: install_age_policy(orchestrator, result, &directory, language),
-                            directory: directory.clone(),
-                            language,
-                            scope: Ok(InstallScope::Full),
-                            manifests: result
-                                .summary
-                                .manifests
-                                .iter()
-                                .filter(|manifest| {
-                                    manifest.language == language
-                                        && install_directory(
-                                            manifest,
-                                            monorepo_dirs.as_deref(),
-                                            default_path,
-                                        ) == directory
-                                })
-                                .map(|manifest| manifest.path.clone())
-                                .collect(),
-                        }
-                    })
-                })
-                .collect();
+        {
+            for InstallGroup {
+                language,
+                manifests,
+            } in groups
+            {
+                if language == Language::Node {
+                    jobs.push(node_by_dir[&directory].clone());
+                    continue;
+                }
+                jobs.push(InstallJob {
+                    policy: install_age_policy(orchestrator, result, &directory, language),
+                    directory: directory.clone(),
+                    language,
+                    scope: Ok(InstallScope::Full),
+                    manifests,
+                });
+            }
+        }
         if orchestrator.refresh_lock_requested() {
             refresh::plan_jobs(&mut jobs, orchestrator, result, &node_audits, stopped);
         } else {
@@ -229,30 +219,44 @@ impl InstallPlan {
                 manifests: group.manifests,
             })
             .collect();
+        let boundary = orchestrator.rust_lock_boundary();
         RustAuditPlan {
             locks,
-            missing_lock_dirs: groups
-                .missing_lock_dirs
-                .into_iter()
-                .filter(|directory| {
-                    self.jobs.iter().any(|job| {
-                        if job.language != Language::Rust {
-                            return false;
-                        }
-                        match &job.scope {
-                            Ok(InstallScope::Full) => directory.starts_with(&job.directory),
-                            Ok(_) => crate::cargo_scope::rust_resolution_directory(
-                                &directory.join("Cargo.toml"),
-                                &orchestrator.rust_lock_boundary(),
-                            )
-                            .is_ok_and(|root| root == job.directory),
-                            Err(_) => false,
-                        }
-                    })
-                })
-                .collect(),
+            missing_lock_dirs: missing_rust_locks(
+                groups.missing_lock_dirs,
+                &self.jobs,
+                |manifest| crate::cargo_scope::rust_resolution_directory(manifest, &boundary),
+            ),
         }
     }
+}
+
+/// install 後の所属を、lock が見当たらないディレクトリごとに一度だけ確認する。
+/// Full は配下全体を監査するので、Cargo に所属を聞く必要がない。
+fn missing_rust_locks(
+    mut dirs: Vec<PathBuf>,
+    jobs: &[InstallJob],
+    mut resolve: impl FnMut(&Path) -> Result<PathBuf, String>,
+) -> Vec<PathBuf> {
+    if dirs.is_empty() {
+        return dirs;
+    }
+    let mut full = BTreeSet::new();
+    let mut scoped = BTreeSet::new();
+    for job in jobs.iter().filter(|job| job.language == Language::Rust) {
+        match &job.scope {
+            Ok(InstallScope::Full) => full.insert(job.directory.as_path()),
+            Ok(_) => scoped.insert(job.directory.as_path()),
+            Err(_) => continue,
+        };
+    }
+    dirs.retain(|dir| {
+        dir.ancestors().any(|parent| full.contains(parent))
+            || (!scoped.is_empty()
+                && resolve(&dir.join("Cargo.toml"))
+                    .is_ok_and(|root| scoped.contains(root.as_path())))
+    });
+    dirs
 }
 
 /// 共有 Cargo.lock ごとの制約・install 前の版・表示した更新先。
@@ -530,12 +534,19 @@ fn node_jobs(
     .partition(|job| job.scope.is_ok())
 }
 
+#[cfg(test)]
+thread_local! {
+    static INSTALL_DIRECTORY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// ジョブ作成と復元用ファイルの対応付けで同じ解決単位を使う。
 fn install_directory(
     manifest: &crate::domain::ManifestUpdateResult,
     dirs: Option<&[PathBuf]>,
     default_path: &Path,
 ) -> PathBuf {
+    #[cfg(test)]
+    INSTALL_DIRECTORY_CALLS.set(INSTALL_DIRECTORY_CALLS.get() + 1);
     let parent = manifest.path.parent().unwrap_or(default_path);
     match manifest.language {
         // go mod tidy は go.work のディレクトリではなく各モジュールで実行する。
@@ -588,35 +599,67 @@ fn install_directory(
     )
 }
 
+struct InstallGroup {
+    language: Language,
+    manifests: Vec<PathBuf>,
+}
+
 fn build_install_map(
     result: &OrchestratorResult,
     monorepo_dirs: &Option<Vec<PathBuf>>,
     default_path: &Path,
     workspaces: &mut NodeWorkspaces,
-) -> Vec<(PathBuf, Vec<Language>)> {
-    let mut dir_langs: HashMap<PathBuf, Vec<Language>> = HashMap::new();
+) -> BTreeMap<PathBuf, Vec<InstallGroup>> {
+    let synced: HashSet<_> = result
+        .write_results
+        .iter()
+        .filter(|write| !write.package_manager_syncs.is_empty())
+        .map(|write| &write.path)
+        .collect();
+    let mut jobs: BTreeMap<PathBuf, Vec<InstallGroup>> = BTreeMap::new();
+    let mut active_languages = HashSet::new();
+    let mut assignments = Vec::new();
+    let resolve = |manifest| install_directory(manifest, monorepo_dirs.as_deref(), default_path);
+
+    // 実行先はパス順、同じ場所の言語は最初の更新順。更新のないメンバーは順序に影響させない。
     for manifest in &result.summary.manifests {
-        if !manifest.has_updates()
-            && !result
-                .write_results
-                .iter()
-                .any(|write| write.path == manifest.path && !write.package_manager_syncs.is_empty())
-        {
+        let language = manifest.language;
+        if !manifest.has_updates() && !synced.contains(&manifest.path) {
+            assignments.push((manifest, None));
             continue;
         }
-        let directory = if manifest.language == Language::Node {
+        let directory = if language == Language::Node {
             workspaces.directory(&manifest.path)
         } else {
-            install_directory(manifest, monorepo_dirs.as_deref(), default_path)
+            active_languages.insert(language);
+            let directory = resolve(manifest);
+            assignments.push((manifest, Some(directory.clone())));
+            directory
         };
-        let languages = dir_langs.entry(directory).or_default();
-        if !languages.contains(&manifest.language) {
-            languages.push(manifest.language);
+        let groups = jobs.entry(directory).or_default();
+        if !groups.iter().any(|group| group.language == language) {
+            groups.push(InstallGroup {
+                language,
+                manifests: Vec::new(),
+            });
         }
     }
-    let mut map: Vec<_> = dir_langs.into_iter().collect();
-    map.sort_by(|(left, _), (right, _)| left.cmp(right));
-    map
+
+    // 復元対象は未更新のメンバーも含めて summary 順。Node は node_jobs の所属を使う。
+    for (manifest, directory) in assignments {
+        if !active_languages.contains(&manifest.language) {
+            continue;
+        }
+        let directory = directory.unwrap_or_else(|| resolve(manifest));
+        if let Some(groups) = jobs.get_mut(&directory)
+            && let Some(group) = groups
+                .iter_mut()
+                .find(|group| group.language == manifest.language)
+        {
+            group.manifests.push(manifest.path.clone());
+        }
+    }
+    jobs
 }
 
 #[cfg(test)]

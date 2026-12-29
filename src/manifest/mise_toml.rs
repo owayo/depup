@@ -23,12 +23,15 @@
 
 use super::ManifestParser;
 use super::line_utils::{
-    opens_unclosed_multiline_string, parse_toml_section_header, split_line_ending,
-    toml_inline_table_end, toml_inline_table_string_literal, toml_inline_table_string_value,
+    assignment_value_offset, parse_assignment_key_path, parse_toml_section_header,
+    quoted_value_span, scan_toml_line_outside_strings, split_line_ending, split_toml_key_path,
+    toml_inline_table_end, toml_inline_table_string_literal,
 };
 use crate::domain::{Dependency, Language};
 use crate::error::ManifestError;
 use crate::parser::{MiseVersionParser, VersionParser, format_mise_version};
+use std::collections::HashMap;
+use std::ops::Range;
 
 /// ツール定義を置く TOML セクション名
 const TOOLS_SECTION: &str = "tools";
@@ -71,77 +74,6 @@ fn extract_version_value(value: &toml::Value) -> Option<String> {
     }
 }
 
-/// 行頭が `key` / `"key"` / `'key'` であればその長さを返す。
-///
-/// 直後は空白 / `=` / `.` のいずれかでなければならない
-/// (`node` が `node_extra` のような別キーへ前方一致しないようにする。
-/// `.` を許すのは dotted key (`node.version = "..."`) を続けて読むため)。
-fn match_key_len(text: &str, key: &str) -> Option<usize> {
-    let candidates = [key.to_string(), format!("\"{key}\""), format!("'{key}'")];
-    candidates.iter().find_map(|candidate| {
-        let after = text.strip_prefix(candidate.as_str())?;
-        after
-            .starts_with(|c: char| c.is_whitespace() || c == '=' || c == '.')
-            .then_some(candidate.len())
-    })
-}
-
-/// 行がツールキーの定義行かどうかを判定し、値部分の開始位置を返す。
-///
-/// 受け付ける形:
-/// - `node = "26.7.0"` (生キー)
-/// - `"npm:prettier" = "3.9.6"` (クォート付きキー。`:` や `.` を含む名前は必須)
-/// - `node.version = "26.7.0"` （ドット付きキー）
-///
-/// dotted key は toml クレートが inline table と同じ構造へ畳むため、parse 側は
-/// 依存として surface する。書き換え側が対応していないと「更新あり」と報告した
-/// 後に書き込みが失敗して report/apply が矛盾する (Cargo.toml と同じ経路)。
-fn tool_key_value_start(line: &str, tool: &str) -> Option<usize> {
-    let mut pos = line.len() - line.trim_start().len();
-    pos += match_key_len(&line[pos..], tool)?;
-
-    // dotted key (`node.version = "..."`) なら `.version` まで読み進める
-    let after_key = &line[pos..];
-    let ws = after_key.len() - after_key.trim_start().len();
-    if line[pos + ws..].starts_with('.') {
-        pos += ws + 1;
-        let after_dot = &line[pos..];
-        pos += after_dot.len() - after_dot.trim_start().len();
-        pos += match_key_len(&line[pos..], VERSION_KEY)?;
-    }
-
-    let rest = &line[pos..];
-    let eq_offset = rest.find('=')?;
-    // キーと `=` の間に空白以外があれば別の構文
-    if !rest[..eq_offset].chars().all(char::is_whitespace) {
-        return None;
-    }
-    Some(pos + eq_offset + 1)
-}
-
-/// トップレベルの dotted key (`tools.node = "26.7.0"`) を照合し、値部分の開始位置を返す。
-///
-/// `tools.node = "..."` は `[tools]` + `node = "..."` と等価な有効 TOML で、parse
-/// (toml クレート) は依存として surface する。セクションヘッダ行しか見ていないと
-/// 「更新あり」と報告した後に必ず書き込みが失敗する (Cargo.toml で既に塞いだのと
-/// 同じ経路)。`tools."npm:prettier" = "..."` / `tools.node.version = "..."` も対象。
-fn tools_dotted_key_value_start(line: &str, tool: &str) -> Option<usize> {
-    let mut pos = line.len() - line.trim_start().len();
-    pos += match_key_len(&line[pos..], TOOLS_SECTION)?;
-
-    // `tools` と `.` の間の空白を読み飛ばす (`tools . node` も有効な TOML)
-    let after_key = &line[pos..];
-    pos += after_key.len() - after_key.trim_start().len();
-    if !line[pos..].starts_with('.') {
-        return None;
-    }
-    pos += 1;
-    let after_dot = &line[pos..];
-    pos += after_dot.len() - after_dot.trim_start().len();
-
-    Some(pos + tool_key_value_start(&line[pos..], tool)?)
-}
-
 /// 値部分がマルチライン文字列リテラル (`"""..."""` / `'''...'''`) かどうか。
 ///
 /// `node = """26.7.0"""` は TOML として valid だが、区切りが 3 文字あるため
@@ -152,146 +84,121 @@ fn is_multiline_string_value(value_part: &str) -> bool {
     body.starts_with("\"\"\"") || body.starts_with("'''")
 }
 
-/// `[tools]` に属するバージョン値の位置
-struct ToolValue<'a> {
-    /// `content.split_inclusive('\n')` での行番号
-    line_index: usize,
-    /// 行内での値部分 (`=` の右側) の開始バイト位置
-    value_start: usize,
-    /// 値部分 (`=` の右側。行末コメント込み)
-    value_part: &'a str,
-    /// inline table (`{ version = "..." }`) を許す位置かどうか
-    allow_inline_table: bool,
+#[cfg(test)]
+thread_local! {
+    static LINES_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// ツールのバージョン値が書かれている位置を探す。
-///
-/// parse (報告) と update (書き込み) で同じ locator を共有することで、
-/// 「報告したのに書き込めない」形が原理的に生まれないようにする。
-/// 見つからない書き方 (トップレベルの inline table `tools = { node = "20" }` や
-/// エスケープ付きキー) は parse 側でも依存として surface しない。
-fn locate_tool_value<'a>(content: &'a str, tool: &str) -> Option<ToolValue<'a>> {
-    let mut current_section: Option<Vec<String>> = None;
-    let mut multiline: Option<&'static str> = None;
-    // `[tools.<tool>]` 配下に `version` が無い場合の代替 (`prefix = "26"`)
-    let mut prefix_fallback: Option<ToolValue<'a>> = None;
+/// 見出しや代入を開始できる行と、その先頭のバイト位置。inline table なら終端も返す。
+/// 配列・inline table・複数行文字列の途中にある行は別のツール宣言として読まない。
+fn declaration_lines(content: &str) -> impl Iterator<Item = (usize, &str, Option<usize>)> {
+    let mut offset = 0;
+    let mut skip_until = 0;
+    let mut depth = 0usize;
+    let mut multiline: Option<&str> = None;
+    content.split_inclusive('\n').filter_map(move |raw| {
+        #[cfg(test)]
+        LINES_SCANNED.set(LINES_SCANNED.get() + 1);
+        let start = offset;
+        offset += raw.len();
+        if start < skip_until {
+            return None;
+        }
+        let (line, _) = split_line_ending(raw);
+        let continued = multiline.is_some() || depth > 0;
+        // 表の先頭行で複数行文字列が始まる場合も、表全体の終端を先に確かめる。
+        if !continued
+            && line.contains('{')
+            && let Some(open) = assignment_value_offset(line)
+            && let Some(end) = toml_inline_table_end(content, start + open)
+        {
+            skip_until = end;
+            return Some((start, line, Some(end)));
+        }
+        let syntax = match multiline {
+            Some(delim) => line.split_once(delim)?.1,
+            None => line,
+        };
+        multiline = scan_toml_line_outside_strings(syntax, |_, ch| match ch {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        });
+        (!continued).then_some((start, line, None))
+    })
+}
 
-    for (line_index, raw_line) in content.split_inclusive('\n').enumerate() {
-        let (line, _) = split_line_ending(raw_line);
+/// 直下の version を優先し、無ければ prefix を使う。三重引用符は表全体が
+/// 1 行で閉じる場合だけ、その内側を書き換えられる (#98, #172, #380)。
+fn inline_version_span(
+    content: &str,
+    open: usize,
+    end: usize,
+    line_end: usize,
+) -> Option<Range<usize>> {
+    let (start, value_end) = toml_inline_table_string_literal(content, open, end, VERSION_KEY)
+        .or_else(|| toml_inline_table_string_literal(content, open, end, PREFIX_KEY))?;
+    let width = if is_multiline_string_value(&content[start..]) {
+        if end > line_end {
+            return None;
+        }
+        3
+    } else {
+        1
+    };
+    Some(start + width..value_end - width)
+}
 
-        // マルチライン文字列の内側は TOML 構文として解釈しない
-        if let Some(delim) = multiline {
-            if line.contains(delim) {
-                multiline = None;
+/// ツールごとに引用符の内側のバイト範囲を記録する。報告と書き込みで同じ表を使い、
+/// 書き換えられない version も None として残して prefix への代替を防ぐ (#430)。
+fn locate_tool_values(content: &str) -> HashMap<String, Option<Range<usize>>> {
+    let mut values = HashMap::new();
+    let mut section = Some(Vec::new());
+
+    for (start, line, inline_end) in declaration_lines(content) {
+        if let Some(header) = parse_toml_section_header(line) {
+            section = split_toml_key_path(header);
+            continue;
+        }
+        let Some((keys, offset)) = parse_assignment_key_path(line) else {
+            continue;
+        };
+        let (name, field) = match (section.as_deref(), keys.as_slice()) {
+            // tools.node = ... または [tools] の node = ...
+            (Some([]), [root, name]) | (Some([root]), [name]) if root == TOOLS_SECTION => {
+                (name, None)
             }
-            continue;
-        }
-        if let Some(delim) = opens_unclosed_multiline_string(line) {
-            multiline = Some(delim);
-            continue;
-        }
-
-        if let Some(section) = parse_toml_section_header(line) {
-            current_section = Some(split_section_key(section));
-            continue;
-        }
-
-        let locate = |value_start: usize, allow_inline_table: bool| ToolValue {
-            line_index,
-            value_start,
-            value_part: &line[value_start..],
-            allow_inline_table,
+            // dotted key と [tools.node] の version = ...
+            (Some([]), [root, name, key])
+            | (Some([root]), [name, key])
+            | (Some([root, name]), [key])
+                if root == TOOLS_SECTION && key == VERSION_KEY =>
+            {
+                (name, Some(VERSION_KEY))
+            }
+            (Some([root, name]), [key]) if root == TOOLS_SECTION && key == PREFIX_KEY => {
+                (name, Some(PREFIX_KEY))
+            }
+            _ => continue,
         };
 
-        match current_section.as_deref() {
-            // `[tools]` 直下: `<tool> = <value>` / `<tool>.version = <value>`
-            Some([section]) if section == TOOLS_SECTION => {
-                if let Some(value_start) = tool_key_value_start(line, tool) {
-                    return Some(locate(value_start, true));
-                }
-            }
-            // `[tools.<tool>]` 配下: `version = <value>` (無ければ `prefix = <value>`)
-            Some([section, name]) if section == TOOLS_SECTION && name == tool => {
-                if let Some(value_start) = tool_key_value_start(line, VERSION_KEY) {
-                    return Some(locate(value_start, false));
-                }
-                if prefix_fallback.is_none()
-                    && let Some(value_start) = tool_key_value_start(line, PREFIX_KEY)
-                {
-                    prefix_fallback = Some(locate(value_start, false));
-                }
-            }
-            // セクションヘッダより前のトップレベル dotted key: `tools.<tool> = <value>`
-            None => {
-                if let Some(value_start) = tools_dotted_key_value_start(line, tool) {
-                    return Some(locate(value_start, true));
-                }
-            }
-            _ => {}
+        let value = &line[offset..];
+        let span = if field.is_none()
+            && let Some(end) = inline_end
+        {
+            inline_version_span(content, start + offset, end, start + line.len())
+        } else if is_multiline_string_value(value) {
+            None
+        } else {
+            quoted_value_span(line, offset).map(|(a, b)| start + a..start + b)
+        };
+        if field == Some(PREFIX_KEY) {
+            values.entry(name.clone()).or_insert(span);
+        } else {
+            values.insert(name.clone(), span);
         }
     }
-
-    prefix_fallback
-}
-
-/// TOML のセクションキー (`tools."npm:prettier"`) をセグメントへ分解し、
-/// クォートを剥がす。
-///
-/// `:` や `.` を含むツール名はテーブルヘッダでクォートが必須
-/// (`[tools."npm:prettier"]`) なので、素朴な文字列比較では一致しない。
-fn split_section_key(key: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-
-    for ch in key.chars() {
-        match quote {
-            Some(q) => {
-                if ch == q {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            None => match ch {
-                '"' | '\'' => quote = Some(ch),
-                '.' => {
-                    segments.push(std::mem::take(&mut current).trim().to_string());
-                }
-                _ => current.push(ch),
-            },
-        }
-    }
-    segments.push(current.trim().to_string());
-    segments
-}
-
-/// 値部分の文字列リテラルを新しいバージョンへ置き換える。
-///
-/// 引用符の種別 (`"` / `'`) と行末コメントを保持する。
-/// 値が単一行の文字列リテラルでない (配列・inline table・数値・マルチライン
-/// 文字列) 場合は `None`。
-fn replace_string_value(value_part: &str, new_version: &str) -> Option<String> {
-    // `node = """26.7.0"""` は 3 文字区切りなので、終端を 1 文字目のクォートで
-    // 探すと `node = "26.8.1""26.7.0"""` のような壊れた TOML になる。触らない。
-    if is_multiline_string_value(value_part) {
-        return None;
-    }
-
-    let leading_len = value_part.len() - value_part.trim_start().len();
-    let (leading, body) = value_part.split_at(leading_len);
-    let quote = body.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let closing = body[1..].find(quote)? + 1;
-    // 元の表記からベンダー接頭辞・`prefix:` セレクタ・セグメント数を復元する
-    let formatted = format_mise_version(&body[1..closing], new_version);
-    Some(format!(
-        "{}{}{}{}{}",
-        leading,
-        quote,
-        formatted,
-        quote,
-        &body[closing + 1..]
-    ))
+    values
 }
 
 impl ManifestParser for MiseTomlParser {
@@ -306,11 +213,12 @@ impl ManifestParser for MiseTomlParser {
             return Ok(Vec::new());
         };
 
+        let locations = locate_tool_values(content);
         let parser = MiseVersionParser;
         let mut dependencies = Vec::new();
         for (name, value) in tools {
             let name = name.trim();
-            if name.is_empty() {
+            if name.is_empty() || !matches!(locations.get(name), Some(Some(_))) {
                 continue;
             }
             let Some(version_str) = extract_version_value(value) else {
@@ -321,23 +229,6 @@ impl ManifestParser for MiseTomlParser {
                 // latest / lts / ref: / path: / sub-N: などバージョンでない指定
                 continue;
             };
-            // 書き換え位置を writer と同じ locator で確認してから報告する。
-            // トップレベルの inline table (`tools = { node = "20" }`) のように
-            // 値の位置を特定できない書き方は、報告しても書き込みが必ず失敗する
-            // ため依存として surface しない (report/apply の整合)。
-            let Some(location) = locate_tool_value(content, name) else {
-                continue;
-            };
-            // マルチライン文字列で書かれた値は安全に書き戻せないので同じく除外する。
-            // 複数行の inline table も、書き換え先の文字列が無ければ同じ (#98)。
-            if is_multiline_string_value(location.value_part)
-                || matches!(
-                    locate_multiline_inline_table(content, &location),
-                    Some(MultilineInlineTable::Unwritable)
-                )
-            {
-                continue;
-            }
             dependencies.push(Dependency::production(name, spec, Language::Mise));
         }
 
@@ -362,137 +253,21 @@ impl ManifestParser for MiseTomlParser {
             message,
         };
 
-        // 書き換え位置は parse と共有する locator で決める。`[tasks]` 等の
-        // マルチライン文字列に紛れた `[tools]` / `node = "..."` を掴まない。
-        let location = locate_tool_value(content, package)
-            .ok_or_else(|| error(format!("tool '{package}' not found in [tools] section")))?;
-
-        match locate_multiline_inline_table(content, &location) {
-            Some(MultilineInlineTable::Version(value_start, value_end)) => {
-                let formatted =
-                    format_mise_version(&content[value_start + 1..value_end - 1], new_version);
-                let quote = &content[value_start..value_start + 1];
-                return Ok(format!(
-                    "{}{quote}{formatted}{quote}{}",
-                    &content[..value_start],
-                    &content[value_end..]
-                ));
-            }
-            Some(MultilineInlineTable::Unwritable) => {
-                return Err(error(format!(
+        let span = locate_tool_values(content)
+            .remove(package)
+            .ok_or_else(|| error(format!("tool '{package}' not found in [tools] section")))?
+            .ok_or_else(|| {
+                error(format!(
                     "tool '{package}' version is not a single-line string in [tools] section"
-                )));
-            }
-            None => {}
-        }
-
-        let mut result = String::with_capacity(content.len());
-        let mut updated = false;
-
-        for (line_index, raw_line) in content.split_inclusive('\n').enumerate() {
-            if line_index == location.line_index {
-                let (line, line_ending) = split_line_ending(raw_line);
-                let (head, value_part) = line.split_at(location.value_start);
-                // inline table (`java = { version = "...", ... }`) は version /
-                // prefix フィールドだけを差し替えて他のオプションを保持する
-                let replaced = replace_string_value(value_part, new_version).or_else(|| {
-                    (location.allow_inline_table && value_part.trim_start().starts_with('{'))
-                        .then(|| replace_inline_table_version(value_part, new_version))
-                        .flatten()
-                });
-                if let Some(replaced) = replaced {
-                    result.push_str(head);
-                    result.push_str(&replaced);
-                    result.push_str(line_ending);
-                    updated = true;
-                    continue;
-                }
-            }
-
-            result.push_str(raw_line);
-        }
-
-        if !updated {
-            // 配列やマルチライン文字列など、安全に書き換えられない値の形
-            return Err(error(format!(
-                "tool '{package}' version is not a single-line string in [tools] section"
-            )));
-        }
-
-        Ok(result)
+                ))
+            })?;
+        let formatted = format_mise_version(&content[span.clone()], new_version);
+        Ok(format!(
+            "{}{formatted}{}",
+            &content[..span.start],
+            &content[span.end..]
+        ))
     }
-}
-
-/// 値が閉じないまま次の行へ続く inline table (`shellcheck = {\n  version = "0.10.0",\n}`) の
-/// 書き換え先
-enum MultilineInlineTable {
-    /// 直下の `version` (なければ `prefix`) の単一行の文字列の、`content` の中の範囲 (引用符を含む)
-    Version(usize, usize),
-    /// 書き換えられる文字列がない (値が複数行の文字列など) か、閉じる `}` が見つからない
-    Unwritable,
-}
-
-/// `location` の値が複数行の inline table なら、その書き換え先。値が 1 行で閉じるか、
-/// inline table でなければ `None` (行の中で書き換える)。parse (toml クレート) は複数行の
-/// inline table もツールとして読むので、parse と書き換えがこの判定を共有し、書き換えられない
-/// 形は報告もしない (#98)。
-fn locate_multiline_inline_table(
-    content: &str,
-    location: &ToolValue<'_>,
-) -> Option<MultilineInlineTable> {
-    let value = location.value_part.trim_start();
-    if !location.allow_inline_table || !value.starts_with('{') {
-        return None;
-    }
-    let line_start: usize = content
-        .split_inclusive('\n')
-        .take(location.line_index)
-        .map(str::len)
-        .sum();
-    let open = line_start + location.value_start + (location.value_part.len() - value.len());
-    let Some(end) = toml_inline_table_end(content, open) else {
-        return Some(MultilineInlineTable::Unwritable);
-    };
-    // `value_part` は改行の前の行の終わりまで
-    if end <= line_start + location.value_start + location.value_part.len() {
-        return None;
-    }
-    Some(
-        toml_inline_table_string_value(content, open, end, VERSION_KEY)
-            .or_else(|| toml_inline_table_string_value(content, open, end, PREFIX_KEY))
-            .map_or(MultilineInlineTable::Unwritable, |(start, end)| {
-                MultilineInlineTable::Version(start, end)
-            }),
-    )
-}
-
-/// 1 行の inline table のバージョンフィールドだけを置換する (他のオプションは保持)。
-///
-/// `version` を優先し、無ければ `prefix` を対象にする (mise の `tool_options` は
-/// oneOf なので両方が同時に書かれることはない)。複数行の inline table と同じく、
-/// TOML として直下のキーを探す (`toml_inline_table_string_literal`)。以前は正規表現で探して
-/// いたので、`{ "version" = "22.0.0" }` の引用符付きのキーに一致せず、前の文字列が
-/// `version=` で終わると (`postinstall = "echo version="`) 本物の `version` を見落とし、
-/// 報告した更新を書き換えられなかった (#172)。
-fn replace_inline_table_version(value_part: &str, new_version: &str) -> Option<String> {
-    let open = value_part.len() - value_part.trim_start().len();
-    let end = toml_inline_table_end(value_part, open)?;
-    let (start, value_end) =
-        toml_inline_table_string_literal(value_part, open, end, VERSION_KEY)
-            .or_else(|| toml_inline_table_string_literal(value_part, open, end, PREFIX_KEY))?;
-    // この表は 1 行で閉じている。三重引用符の内側だけを置き換える (#380)。
-    let width = if is_multiline_string_value(&value_part[start..]) {
-        3
-    } else {
-        1
-    };
-    let (start, end) = (start + width, value_end - width);
-    let formatted = format_mise_version(&value_part[start..end], new_version);
-    Some(format!(
-        "{}{formatted}{}",
-        &value_part[..start],
-        &value_part[end..]
-    ))
 }
 
 #[cfg(test)]
@@ -525,6 +300,97 @@ mod tests {
     }
     fn parse(content: &str) -> Vec<Dependency> {
         MiseTomlParser.parse(content).unwrap()
+    }
+
+    #[test]
+    fn parse_scans_each_line_once_for_all_tools() {
+        use std::fmt::Write;
+
+        for count in [10, 100, 500] {
+            let mut content = String::from("[tools]\n");
+            for i in (0..count).rev() {
+                writeln!(content, "tool{i:04} = \"1.0.{i}\"").unwrap();
+            }
+            let before = LINES_SCANNED.get();
+            let deps = parse(&content);
+            assert_eq!(LINES_SCANNED.get() - before, count + 1);
+            assert_eq!(deps.len(), count);
+            for (i, dep) in deps.iter().enumerate() {
+                assert_eq!(dep.name, format!("tool{i:04}"));
+                assert_eq!(dep.version(), format!("1.0.{i}"));
+            }
+        }
+    }
+
+    #[test]
+    fn only_declared_tools_are_updated_across_mixed_forms() {
+        let content = concat!(
+            "# 使用ツール\r\n",
+            "\"tools\" . 'npm:pkg.name' . \"version\" = '1.2.3' # keep\r\n",
+            "tools.go = { postinstall = '''\r\n",
+            "[tools.node]\r\n",
+            "version = '9.9.9'\r\n",
+            "''',\r\n",
+            "    prefix = '1', \"version\" = '1.23.4',\r\n",
+            "}\r\n",
+            "[tools.node]\r\n",
+            "prefix = '22'\r\n",
+            "version = '22.1.0' # current\r\n",
+            "[tools.python]\r\n",
+            "version = '3.12.4'\r\n",
+            "prefix = '3.12'",
+        );
+        let deps = parse(content);
+        let expected = [
+            ("go", "1.23.4"),
+            ("node", "22.1.0"),
+            ("npm:pkg.name", "1.2.3"),
+            ("python", "3.12.4"),
+        ];
+        assert_eq!(deps.len(), expected.len());
+        for (dep, (name, old)) in deps.iter().zip(expected) {
+            assert_eq!(dep.name, name);
+            assert_eq!(dep.version(), old);
+            let updated = MiseTomlParser
+                .update_version(content, name, "27.2.1")
+                .unwrap();
+            assert_eq!(updated, content.replace(old, "27.2.1"));
+        }
+    }
+
+    #[test]
+    fn a_quoted_dot_is_part_of_the_tool_name() {
+        let content = concat!(
+            "[tools]\n",
+            "node.version = '22.1.0'\n",
+            "extra = {\n",
+            "  version = '2.3.4',\n",
+            "  node = '9.9.9',\n",
+            "}\n",
+            "'node.version' = '1.2.3' # literal",
+        );
+        assert_eq!(parse(content).len(), 3);
+        for (name, old) in [("node", "22.1.0"), ("node.version", "1.2.3")] {
+            let updated = MiseTomlParser
+                .update_version(content, name, "27.1.0")
+                .unwrap();
+            assert_eq!(updated, content.replace(old, "27.1.0"));
+        }
+    }
+
+    #[test]
+    fn unwritable_version_does_not_fall_back_to_prefix() {
+        for content in [
+            "[tools.node]\nprefix = '22'\nversion = '''22.1.0'''\n",
+            "[tools]\nnode = {\n prefix = '22',\n version = '''22.1.0''',\n}\n",
+        ] {
+            assert!(parse(content).is_empty());
+            assert!(
+                MiseTomlParser
+                    .update_version(content, "node", "23.0.0")
+                    .is_err()
+            );
+        }
     }
 
     /// 回帰テスト (#172): 1 行の inline table でも、引用符付きの `version` のキーと、前の文字列が

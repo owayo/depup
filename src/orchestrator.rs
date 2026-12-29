@@ -1382,6 +1382,10 @@ impl Orchestrator {
         } else if info.language == Language::Swift {
             self.versions
                 .source_adapter(GitHubTagsAdapter::new(self.client.clone()))
+        } else if info.language == Language::Go {
+            // 一覧取得時に読んだ .mod の Last-Modified は別の go.mod の age 判定にも使う。
+            self.versions
+                .source_adapter(GoProxyAdapter::new(self.client.clone()))
         } else {
             Arc::from(self.get_adapter(info.language))
         };
@@ -3715,6 +3719,40 @@ mod tests {
         let orchestrator = Orchestrator::new(args).unwrap();
         let adapter = orchestrator.get_adapter(Language::Go);
         assert_eq!(adapter.language(), Language::Go);
+    }
+
+    #[tokio::test]
+    async fn go_manifests_are_prepared_with_the_same_proxy_adapter() {
+        let root = TempDir::new().unwrap();
+        let manifests = ["a", "b"].map(|name| {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("go.mod");
+            fs::write(
+                &path,
+                format!("module example.com/{name}\nrequire example.com/mod v1.0.0\n"),
+            )
+            .unwrap();
+            ManifestInfo::new(path, Language::Go)
+        });
+        let orchestrator =
+            Orchestrator::new(make_args_with_path(root.path(), &["--go", "--no-osv"])).unwrap();
+        let mut progress = Progress::new(false);
+        let mut errors = Vec::new();
+        let parsed = orchestrator.parse_phase(&manifests, &mut progress, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let auditor = node_preflight::PnpmLockAuditor(&orchestrator.npm);
+        let prepared = orchestrator
+            .prepare_manifests(
+                parsed,
+                &progress,
+                NodeChecks::new(NodeWorkspaces::default(), &auditor),
+            )
+            .await;
+        let [Ok(first), Ok(second)] = prepared.as_slice() else {
+            panic!("expected two prepared Go manifests");
+        };
+        assert!(Arc::ptr_eq(&first.adapter, &second.adapter));
     }
 
     #[test]

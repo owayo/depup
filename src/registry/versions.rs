@@ -5,6 +5,7 @@ use crate::domain::{Dependency, Language};
 use crate::error::RegistryError;
 use crate::update::VersionInfo;
 use chrono::{DateTime, Utc};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
@@ -73,11 +74,20 @@ impl VersionFetcher {
         adapter: &(dyn RegistryAdapter + Send + Sync),
         package: &str,
     ) -> (Language, String) {
+        // 取得時には原綴りを渡し、キーだけを NuGet の登録 URL と PyPI の事前取得に合わせる。
+        let language = adapter.language();
+        let package: Cow<'_, str> = match language {
+            Language::NuGet => package.to_ascii_lowercase().into(),
+            Language::Python if super::is_valid_pypi_package_name(package) => {
+                crate::manifest::normalize_python_package_name(package).into()
+            }
+            _ => package.into(),
+        };
         let scope = adapter.cache_scope();
         if scope.is_empty() {
-            (adapter.language(), package.to_string())
+            (language, package.into_owned())
         } else {
-            (adapter.language(), format!("{scope}\0{package}"))
+            (language, format!("{scope}\0{package}"))
         }
     }
 
@@ -316,5 +326,98 @@ impl VersionFetcher {
     ) -> Option<SharedVersions> {
         let cache = self.cache.lock().await;
         cache.0.get(&Self::cache_key(adapter, package)).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CountingAdapter {
+        language: Language,
+        scope: &'static str,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CountingAdapter {
+        fn new(language: Language) -> Self {
+            Self {
+                language,
+                scope: "",
+                calls: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RegistryAdapter for CountingAdapter {
+        fn language(&self) -> Language {
+            self.language
+        }
+
+        fn registry_name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn cache_scope(&self) -> String {
+            self.scope.to_owned()
+        }
+
+        async fn fetch_versions(&self, package: &str) -> Result<Vec<VersionInfo>, RegistryError> {
+            self.calls.lock().unwrap().push(package.to_owned());
+            tokio::task::yield_now().await;
+            Ok(vec![VersionInfo::undated("1.0.0")])
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_aliases_share_one_fetch_per_language_and_scope() {
+        let fetcher = VersionFetcher::new(2, 1);
+        for (language, alias, distinct) in [
+            (Language::NuGet, "Foo-Bar", "foo_bar"),
+            (Language::Python, "Foo._-Bar", "foobar"),
+        ] {
+            let mut adapter = CountingAdapter::new(language);
+            adapter.scope = "Feed";
+            let (first, second) = tokio::join!(
+                biased;
+                fetcher.fetch(&adapter, alias),
+                fetcher.fetch(&adapter, "foo-bar"),
+            );
+            let versions = first.unwrap();
+            assert!(Arc::ptr_eq(&versions, &second.unwrap()));
+            let cached = fetcher.cached(&adapter, "FOO-BAR").await.unwrap();
+            assert!(Arc::ptr_eq(&versions, &cached));
+            assert_eq!(adapter.calls.lock().unwrap().as_slice(), [alias]);
+            assert!(fetcher.cached(&adapter, distinct).await.is_none());
+            adapter.scope = "feed";
+            assert!(fetcher.cached(&adapter, alias).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn pypi_alias_reuses_prefetched_versions() {
+        let fetcher = VersionFetcher::new(2, 1);
+        let adapter = CountingAdapter::new(Language::Python);
+        fetcher.cache.lock().await.insert_if_absent(
+            (Language::Python, "foo-bar".into()),
+            vec![VersionInfo::undated("2.0.0")],
+        );
+        let versions = fetcher.fetch(&adapter, "Foo_Bar").await.unwrap();
+        assert_eq!(versions[0].version, "2.0.0");
+        assert!(adapter.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_names_and_case_sensitive_packages_keep_distinct_keys() {
+        for (language, package) in [
+            (Language::Python, "_Foo.Bar"),
+            // Kelvin 記号を Unicode の小文字化で ASCII の k に変えると、package と混ざる。
+            (Language::NuGet, "pac\u{212A}age"),
+            (Language::Go, "example.org/Foo"),
+        ] {
+            let adapter = CountingAdapter::new(language);
+            assert_eq!(VersionFetcher::cache_key(&adapter, package).1, package);
+        }
     }
 }

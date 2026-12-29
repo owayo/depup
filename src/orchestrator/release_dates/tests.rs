@@ -771,6 +771,46 @@ async fn swift_release_dates_are_fetched_newest_first_until_one_passes_age() {
 }
 
 #[tokio::test]
+async fn limited_maven_releases_need_no_date_when_the_reason_is_known() {
+    let dir = TempDir::new().unwrap();
+    let now = chrono::Utc::now();
+    let dep = Dependency::production(
+        "example:library",
+        crate::domain::VersionSpec::new(VersionSpecKind::Exact, "1.0.0", "1.0.0"),
+        Language::Java,
+    );
+    for age_enabled in [false, true] {
+        let orchestrator = Orchestrator::new(make_args_with_path(dir.path(), &["--java"])).unwrap();
+        let adapter = DatedMavenAdapter {
+            calls: AtomicUsize::new(0),
+            now,
+        };
+        let mut filter = UpdateFilter::new()
+            .with_include_pinned(true)
+            .with_max_change(ChangeLevel::Minor);
+        let mut versions = ["1.0.0", "2.0.0", "3.0.0"].map(VersionInfo::undated);
+        if age_enabled {
+            // 再判定時は、確認済みの 2.0.0 だけで更新幅による見送りが確定する。
+            filter = filter.with_min_age(Duration::from_secs(7 * 86400));
+            versions[1].released_at = Some(now - chrono::Duration::days(30));
+        }
+        let judge = UpdateJudge::with_time(filter, now);
+        let resolved = orchestrator
+            .resolve_java_release_dates(&dep, &adapter, &judge, versions.to_vec())
+            .await
+            .unwrap();
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            judge.judge(&dep, &resolved),
+            UpdateResult::Skip {
+                reason: SkipReason::ChangeLevelLimited(ChangeLevel::Minor),
+                ..
+            }
+        ));
+    }
+}
+
+#[tokio::test]
 async fn young_maven_major_does_not_trigger_max_change_warning() {
     let dir = TempDir::new().unwrap();
     let orchestrator = Orchestrator::new(make_args_with_path(dir.path(), &["--java"])).unwrap();

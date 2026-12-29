@@ -425,6 +425,15 @@ impl RegistryAdapter for GoProxyAdapter {
         "Go Proxy"
     }
 
+    fn cache_scope(&self) -> String {
+        // 標準の proxy は従来どおりモジュール名だけで一覧と公開日を引く。
+        if self.base_url == GO_PROXY_URL {
+            String::new()
+        } else {
+            self.base_url.clone()
+        }
+    }
+
     async fn fetch_versions(&self, module: &str) -> Result<Vec<VersionInfo>, RegistryError> {
         self.fetch_versions_including(module, &[]).await
     }
@@ -563,6 +572,75 @@ impl RegistryAdapter for GoProxyAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manifests_share_go_mod_dates_only_within_one_proxy_and_run() {
+        use crate::registry::versions::VersionFetcher;
+        use crate::test_support::http::serve_responses;
+
+        let list = (
+            "GET /example.com/mod/@v/list ",
+            "200 OK\r\n",
+            "v1.0.0\nv1.1.0\nv1.2.0\nv2.0.0+incompatible\n",
+        );
+        let go_mod = |headers| {
+            (
+                "GET /example.com/mod/@v/v1.2.0.mod ",
+                headers,
+                "module example.com/mod\nretract v1.1.0\n",
+            )
+        };
+        let (proxy, requests) = serve_responses(vec![
+            list,
+            go_mod("200 OK\r\nLast-Modified: Fri, 02 Jan 2026 00:00:00 GMT\r\n"),
+            (
+                "GET /example.com/mod/@v/v1.2.0.info ",
+                "200 OK\r\n",
+                r#"{"Version":"v1.2.0","Time":"2026-01-01T00:00:00Z"}"#,
+            ),
+            // 次の実行では同じ proxy から一覧を取り直す。日時がなければ .info も不要。
+            list,
+            go_mod("200 OK\r\n"),
+        ]);
+        let (other_proxy, other_requests) = serve_responses(vec![list, go_mod("200 OK\r\n")]);
+        let run = VersionFetcher::new(2, 1);
+        let next_run = VersionFetcher::new(2, 1);
+        let client = HttpClient::new().unwrap();
+        for (fetcher, base, expected) in [
+            (&run, &proxy, Some("2026-01-02T00:00:00Z")),
+            (&run, &other_proxy, None),
+            (&next_run, &proxy, None),
+        ] {
+            let manifest =
+                || fetcher.source_adapter(GoProxyAdapter::with_base_url(client.clone(), base));
+            let first = manifest();
+            let versions = fetcher
+                .fetch(first.as_ref(), "example.com/mod")
+                .await
+                .unwrap();
+            assert_eq!(
+                versions
+                    .iter()
+                    .map(|v| v.version.as_str())
+                    .collect::<Vec<_>>(),
+                ["v1.0.0", "v1.2.0"]
+            );
+            // 一覧を取得した go.mod とは別の go.mod が初めて候補の公開日を確かめる。
+            let second = manifest();
+            let cached = fetcher
+                .fetch(second.as_ref(), "example.com/mod")
+                .await
+                .unwrap();
+            assert!(std::sync::Arc::ptr_eq(&versions, &cached));
+            let date = fetcher
+                .release_date(second.as_ref(), "example.com/mod", "v1.2.0")
+                .await
+                .unwrap();
+            assert_eq!(date, expected.map(|d| d.parse::<DateTime<Utc>>().unwrap()));
+        }
+        requests.join().unwrap();
+        other_requests.join().unwrap();
+    }
 
     #[tokio::test]
     async fn incompatible_requirement_keeps_legacy_tags_but_honors_retractions() {
