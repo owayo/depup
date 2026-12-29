@@ -212,27 +212,43 @@ static EXT_BLOCK_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*ext\
 // configuration 名と依存座標の間に挟まる宣言ラッパ。
 // BOM は `implementation platform('g:a:1.0')` / `implementation(platform("g:a:1.0"))` と
 // 書くのが Gradle の標準で、これを取りこぼすと推移依存のバージョンを一括決定する
-// 宣言だけが無言で更新対象外になる (書き戻し側は行頭アンカーが無いため既に対応済み)。
+// 宣言だけが無言で更新対象外になる。
 const DEP_WRAPPER: &str = r"(?:(?:enforcedPlatform|platform|testFixtures)\s*\(\s*)?";
+
+// 宣言の読み取りと書き換えで座標の構文を共有する。座標は正規表現に埋め込まず、
+// group と artifact のキャプチャを照合し、version の範囲だけを書き換える (#431)。
+const MAP_COORDINATE: &str = r#"group\s*[:=]\s*['"](?P<group>[^'"]+)['"]\s*,\s*name\s*[:=]\s*['"](?P<artifact>[^'"]+)['"]\s*,\s*version\s*[:=]\s*"#;
+const MAP_LITERAL: &str = r#"['"](?P<version>[^'"]+)['"]"#;
+const STRING_COORDINATE: &str = r#"['"](?P<group>[^:'"]+):(?P<artifact>[^:'"]+):(?P<version>[^:'"@]+)(?::[^'"]+)?(?:@[^'"]+)?['"]"#;
 
 // map 記法依存: implementation group: 'x', name: 'y', version: 'z'
 // implementation(group: 'x', name: 'y', version: 'z') も処理
-// 非後方参照パターンを使用 (シングル/ダブルクォート両対応)
+// 変数名も読むが、直接書き換えるのは引用符付きの値だけ。
 static DEP_MAP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"^\s*(\w+)\s*[\(\s]+{DEP_WRAPPER}group\s*[:=]\s*['"]([^'"]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"]+)['"]\s*,\s*version\s*[:=]\s*['"]?([^'",\)\s]+)['"]?"#,
+        r#"^\s*(\w+)\s*[\(\s]+{DEP_WRAPPER}{MAP_COORDINATE}['"]?([^'",\)\s]+)['"]?"#,
+    ))
+    .unwrap()
+});
+static DEP_MAP_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^\s*(\w+)\s*[\(\s]+{DEP_WRAPPER}{MAP_COORDINATE}{MAP_LITERAL}"
     ))
     .unwrap()
 });
 
 // 文字列記法依存: implementation 'group:name:version'
-// 非後方参照パターンを使用 (シングル/ダブルクォート両対応)
 static DEP_STRING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"^\s*(\w+)\s*[\(\s]*{DEP_WRAPPER}['"]([^:'"]+):([^:'"]+):([^:'"@]+)(?::[^'"]+)?(?:@[^'"]+)?['"]"#,
+        r"^\s*(\w+)\s*[\(\s]*{DEP_WRAPPER}{STRING_COORDINATE}"
     ))
     .unwrap()
 });
+
+// 固定宣言は 1 行に複数並ぶことがあるため、行頭の configuration 名を求めない。
+static PINNED_MAP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("{MAP_COORDINATE}{MAP_LITERAL}")).unwrap());
+static PINNED_STRING: LazyLock<Regex> = LazyLock::new(|| Regex::new(STRING_COORDINATE).unwrap());
 
 // 変数展開あり文字列記法: implementation "group:name:$version"
 // 参照名は `${Versions.retrofit}` / `${rootProject.ext.springVersion}` のように
@@ -418,128 +434,82 @@ fn strip_gradle_comment_lines(content: &str) -> Vec<String> {
 /// force と constraints を古いまま残していた (#162)。`resolutionStrategy { force ... }` のような
 /// 1 行の形も拾うよう、行頭は求めない。
 fn sync_pinned_declarations(
-    content: &str,
+    mut content: String,
+    non_dependency_lines: &[bool],
     package: &str,
     new_version: &str,
-) -> Result<String, ManifestError> {
-    let Some((group, artifact)) = package.split_once(':') else {
-        return Ok(content.to_string());
-    };
-    let (escaped_group, escaped_artifact) = (regex::escape(group), regex::escape(artifact));
-    let version_parser = get_parser(Language::Java);
-    let format_updated = |current_version: &str| -> Option<String> {
-        version_parser
-            .parse(current_version)
-            .and_then(|spec| spec.try_format_updated(new_version))
-    };
-    let stripped_lines = strip_gradle_comment_lines(content);
-    let active_lines: Vec<&str> = stripped_lines.iter().map(String::as_str).collect();
-    let non_dependency_lines = non_dependency_block_mask(&active_lines);
-    let outside_dependencies =
-        |index: usize| non_dependency_lines.get(index).copied().unwrap_or(false);
+) -> String {
+    if !non_dependency_lines.contains(&true) {
+        return content;
+    }
 
-    // map 記法: group: 'x', name: 'y', version: 'z' (シングル/ダブルクォート両対応)
-    let map_re = declaration_regex(
-        &format!(
-            r#"(group\s*[:=]\s*['"]{escaped_group}['"]\s*,\s*name\s*[:=]\s*['"]{escaped_artifact}['"]\s*,\s*version\s*[:=]\s*)(['"])([^'"]+)['"]"#
-        ),
-        package,
-    )?;
-    // 文字列記法: 'group:artifact:version' (classifier / extension の後置きを保つ)
-    let string_re = declaration_regex(
-        &format!(
-            r#"(['"]){escaped_group}:{escaped_artifact}:([^:'"@]+)((?::[^'"]+)?(?:@[^'"]+)?)['"]"#
-        ),
-        package,
-    )?;
-    let (result, _) = replace_all_active_gradle_matches(
-        content,
-        &map_re,
-        outside_dependencies,
-        |caps: &regex::Captures| {
-            let current_version = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-            format_updated(current_version).map(|updated_version| {
-                format!("{}{}{updated_version}{}", &caps[1], &caps[2], &caps[2])
-            })
-        },
-    );
-    let (result, _) = replace_all_active_gradle_matches(
-        &result,
-        &string_re,
-        outside_dependencies,
-        |caps: &regex::Captures| {
-            let quote = &caps[1];
-            let current_version = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-            format_updated(current_version).map(|updated_version| {
-                format!("{quote}{group}:{artifact}:{updated_version}{suffix}{quote}")
-            })
-        },
-    );
-    Ok(result)
+    for re in [&*PINNED_MAP, &*PINNED_STRING] {
+        // 同じ行の map と文字列を順に処理するときは、先の置換でバイト位置が変わり得る。
+        let stripped_lines = strip_gradle_comment_lines(&content);
+        if let Some(updated) = replace_declaration_versions(
+            &content,
+            &stripped_lines,
+            re,
+            |index| non_dependency_lines.get(index).copied().unwrap_or(false),
+            package,
+            new_version,
+        ) {
+            content = updated;
+        }
+    }
+    content
 }
 
-/// 座標入りの宣言の正規表現を組み立てる (座標は呼び出し側で `regex::escape` 済み)。
-fn declaration_regex(pattern: &str, package: &str) -> Result<Regex, ManifestError> {
-    Regex::new(pattern).map_err(|e| ManifestError::InvalidVersionSpec {
-        path: PathBuf::from("build.gradle"),
-        spec: package.to_string(),
-        message: format!("invalid regex pattern: {}", e),
-    })
-}
-
-/// コメントの外にある `re` の一致を、`select` が真になる行 (0 始まりの番号) だけ書き換える。
-fn replace_all_active_gradle_matches<F>(
+/// 選択した行にある同一座標の各宣言を、それぞれの旧版の書式で更新する。
+/// コメントを空白にした行で検出し、版のバイト範囲だけを元の本文で差し替える。
+fn replace_declaration_versions(
     content: &str,
+    stripped_lines: &[String],
     re: &Regex,
     select: impl Fn(usize) -> bool,
-    mut replacement: F,
-) -> (String, bool)
-where
-    F: FnMut(&regex::Captures) -> Option<String>,
-{
+    package: &str,
+    new_version: &str,
+) -> Option<String> {
+    let (group, artifact) = package.split_once(':')?;
+    let parser = get_parser(Language::Java);
     let mut output = String::new();
-    let mut updated = false;
-    let mut in_block_comment = false;
+    let mut last_end = 0;
+    let mut offset = 0;
 
-    for (index, segment) in content.split_inclusive('\n').enumerate() {
-        let (line, newline) = split_line_ending(segment);
-
-        // 書き換えない行でも、ブロックコメントの状態は引き継ぐ。
-        let active_line = strip_gradle_comments_from_line(line, &mut in_block_comment);
+    for (index, (segment, line)) in content
+        .split_inclusive('\n')
+        .zip(stripped_lines)
+        .enumerate()
+    {
+        let line_start = offset;
+        offset += segment.len();
         if !select(index) {
-            output.push_str(segment);
             continue;
         }
-        let mut rebuilt = String::new();
-        let mut last_end = 0usize;
-
-        // 同一座標の複数宣言 (compileOnly + annotationProcessor 等) を全て更新するため、
-        // アクティブ行の全マッチを出現ごとに自身の旧値から整形して置換する。
-        // コメント除去はバイト位置を保つため、マッチ位置を元の行へそのまま適用できる。
-        for caps in re.captures_iter(&active_line) {
-            let Some(whole) = caps.get(0) else {
+        for caps in re.captures_iter(line) {
+            if &caps["group"] != group || &caps["artifact"] != artifact {
+                continue;
+            }
+            let Some(version) = caps.name("version") else {
                 continue;
             };
-            let Some(new_match) = replacement(&caps) else {
+            let Some(updated) = parser
+                .parse(version.as_str())
+                .and_then(|spec| spec.try_format_updated(new_version))
+            else {
                 continue;
             };
-            rebuilt.push_str(&line[last_end..whole.start()]);
-            rebuilt.push_str(&new_match);
-            last_end = whole.end();
-            updated = true;
-        }
-
-        if last_end > 0 {
-            rebuilt.push_str(&line[last_end..]);
-            rebuilt.push_str(newline);
-            output.push_str(&rebuilt);
-        } else {
-            output.push_str(segment);
+            output.push_str(&content[last_end..line_start + version.start()]);
+            output.push_str(&updated);
+            last_end = line_start + version.end();
         }
     }
 
-    (output, updated)
+    if last_end == 0 {
+        return None;
+    }
+    output.push_str(&content[last_end..]);
+    Some(output)
 }
 
 /// 変数定義キャプチャ (グループ 1=名前, グループ 2=値) を検証して変数表へ登録する。
@@ -1179,17 +1149,26 @@ impl ManifestParser for GradleParser {
             }
         }
 
-        // 変数経由の場合は変数定義を更新し、同じ座標の force と constraints の固定版も合わせる (#162)
-        if let Some(var_name) = variable_for_package
+        let updated = if let Some(var_name) = variable_for_package
             && let Some(var_def) = variables.get(&var_name)
         {
-            let updated =
-                self.update_variable_definition(content, &var_name, var_def, new_version)?;
-            return sync_pinned_declarations(&updated, package, new_version);
-        }
-
-        // それ以外は依存行の直接バージョンを更新
-        self.update_direct_version(content, package, new_version)
+            self.update_variable_definition(content, &var_name, var_def, new_version)?
+        } else {
+            self.update_direct_version(
+                content,
+                &stripped_lines,
+                &non_dependency_lines,
+                package,
+                new_version,
+            )?
+        };
+        // どの記法でも、同じ座標の force と constraints の固定版を合わせる (#93, #162)。
+        Ok(sync_pinned_declarations(
+            updated,
+            &non_dependency_lines,
+            package,
+            new_version,
+        ))
     }
 }
 
@@ -1243,100 +1222,38 @@ impl GradleParser {
     fn update_direct_version(
         &self,
         content: &str,
+        stripped_lines: &[String],
+        non_dependency_lines: &[bool],
         package: &str,
         new_version: &str,
     ) -> Result<String, ManifestError> {
-        let parts: Vec<&str> = package.split(':').collect();
-        if parts.len() != 2 {
+        let Some((group, artifact)) = package
+            .split_once(':')
+            .filter(|(_, name)| !name.contains(':'))
+        else {
             return Err(ManifestError::InvalidVersionSpec {
                 path: PathBuf::from("build.gradle"),
                 spec: package.to_string(),
                 message: "invalid package format, expected 'group:artifact'".to_string(),
             });
-        }
-        let (group, artifact) = (parts[0], parts[1]);
-        let escaped_group = regex::escape(group);
-        let escaped_artifact = regex::escape(artifact);
-        let version_parser = get_parser(Language::Java);
-        let format_updated = |current_version: &str| -> Option<String> {
-            version_parser
-                .parse(current_version)
-                .and_then(|spec| spec.try_format_updated(new_version))
-        };
-        // 先に、parse が報告した依存の宣言 (依存以外のブロックの外) を書き換える。依存以外の
-        // ブロック (`constraints` / `resolutionStrategy` など) の同じ座標の宣言は、その後で
-        // 追随させる。以前はファイル全体の最初の記法の一致で終わり、`constraints` の行だけを
-        // 変えて、報告した rich version や別の記法の宣言に届かなかった (#93)。
-        let stripped_lines = strip_gradle_comment_lines(content);
-        let active_lines: Vec<&str> = stripped_lines.iter().map(String::as_str).collect();
-        let non_dependency_lines = non_dependency_block_mask(&active_lines);
-        let in_dependencies =
-            |index: usize| !non_dependency_lines.get(index).copied().unwrap_or(false);
-
-        // map 記法: group: 'x', name: 'y', version: 'z' (1 = 版の前まで、2 = 引用符、3 = 版)
-        let replace_map = |caps: &regex::Captures| {
-            let prefix = &caps[1];
-            let quote = &caps[2];
-            let current_version = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-            format_updated(current_version)
-                .map(|updated_version| format!("{}{}{}{}", prefix, quote, updated_version, quote))
         };
 
-        // 報告した宣言は、parse (`DEP_MAP` / `DEP_STRING`) と同じく行頭の configuration 名
-        // (とラッパ) から始まるものだけを map 記法 → 文字列記法 → rich version の順に探す。
-        // 以前は行頭を求めない正規表現で探したので、parse が読まない複数行の map 記法の値の行に
-        // 当たってそれを書き換え、文字列記法を試さずに終わって報告した宣言を残していた (#161)。
-        let map_declaration_re = declaration_regex(
-            &format!(
-                r#"^(\s*\w+\s*[\(\s]+{DEP_WRAPPER}group\s*[:=]\s*['"]{escaped_group}['"]\s*,\s*name\s*[:=]\s*['"]{escaped_artifact}['"]\s*,\s*version\s*[:=]\s*)(['"])([^'"]+)['"]"#
-            ),
-            package,
-        )?;
-        let string_declaration_re = declaration_regex(
-            &format!(
-                r#"^(\s*\w+\s*[\(\s]*{DEP_WRAPPER})(['"]){escaped_group}:{escaped_artifact}:([^:'"@]+)((?::[^'"]+)?(?:@[^'"]+)?)['"]"#
-            ),
-            package,
-        )?;
-        let replace_string_declaration = |caps: &regex::Captures| {
-            let lead = &caps[1];
-            let quote = &caps[2];
-            let current_version = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-            let suffix = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-            format_updated(current_version).map(|updated_version| {
-                format!("{lead}{quote}{group}:{artifact}:{updated_version}{suffix}{quote}")
-            })
-        };
-        let (map_result, map_updated) = replace_all_active_gradle_matches(
-            content,
-            &map_declaration_re,
-            in_dependencies,
-            replace_map,
-        );
-        let result = if map_updated {
-            map_result
-        } else {
-            let (string_result, string_updated) = replace_all_active_gradle_matches(
+        // parse と同じく行頭の configuration 名 (とラッパ) から始まる宣言を探す (#161)。
+        // 固定宣言にはまだ触れず、map → 文字列 → rich version の順を保つ (#93)。
+        for re in [&*DEP_MAP_LITERAL, &*DEP_STRING] {
+            if let Some(updated) = replace_declaration_versions(
                 content,
-                &string_declaration_re,
-                in_dependencies,
-                replace_string_declaration,
-            );
-            if string_updated {
-                string_result
-            } else if let Some(result) =
-                self.update_rich_version_block(content, group, artifact, new_version)?
-            {
-                result
-            } else {
-                return Err(ManifestError::InvalidVersionSpec {
-                    path: PathBuf::from("build.gradle"),
-                    spec: package.to_string(),
-                    message: "dependency not found or version could not be updated".to_string(),
-                });
+                stripped_lines,
+                re,
+                |index| !non_dependency_lines[index],
+                package,
+                new_version,
+            ) {
+                return Ok(updated);
             }
-        };
-        sync_pinned_declarations(&result, package, new_version)
+        }
+        self.update_rich_version_block(content, group, artifact, new_version)?
+            .ok_or_else(|| not_found("build.gradle", package))
     }
 
     /// rich version ブロック内の更新対象宣言を書き換える
@@ -1497,6 +1414,68 @@ mod tests {
 
     fn parse(content: &str) -> Result<Vec<Dependency>, ManifestError> {
         GradleParser.parse(content)
+    }
+
+    /// #431: 正規表現を異なる座標で使い回しても、版の範囲だけが変わる。
+    #[test]
+    fn direct_updates_match_exact_coordinates_and_preserve_inline_comments() {
+        let content = concat!(
+            "dependencies {\r\n",
+            "    implementation 'orgXexample:lib:1.0'\r\n",
+            "    implementation 'org.example:lib-extra:1.0'\r\n",
+            "    /* 理由 */ implementation(platform(/* BOM */ \"org.example:lib:1.0:tests@zip\")) // org.example:lib:1.0\r\n",
+            "    api group: 'org.example', name: 'lib2', version: '1.0'\r\n",
+            "    api group: 'orgXexample', name: 'lib2', version: '1.0'\r\n",
+            "    api group: 'org.example', name: 'lib20', version: '1.0'\r\n",
+            "    testImplementation(testFixtures(group = \"org.example\", /* 注記 */ name = \"lib2\", version = \"1.0\"))\r\n",
+            "}",
+        );
+        let updated = GradleParser
+            .update_version(content, "org.example:lib", "10.0.1")
+            .unwrap();
+        let expected = content.replace("lib:1.0:tests", "lib:10.0.1:tests");
+        assert_eq!(updated, expected);
+        let updated = GradleParser
+            .update_version(&updated, "org.example:lib2", "2.0")
+            .unwrap();
+        assert_eq!(
+            updated,
+            expected
+                .replace(
+                    "group: 'org.example', name: 'lib2', version: '1.0'",
+                    "group: 'org.example', name: 'lib2', version: '2.0'",
+                )
+                .replace("version = \"1.0\"", "version = \"2.0\"")
+        );
+    }
+
+    /// #431: 先の更新で版の長さが変わっても、同じ行の後続の固定宣言を更新する。
+    #[test]
+    fn pins_on_one_line_keep_other_coordinates_comments_and_suffixes() {
+        let content = concat!(
+            "implementation 'g:lib:1.0'\n",
+            "constraints { implementation group: 'g', /* 維持 */ name: 'lib', version: '1.0'; ",
+            "api 'g:lib:1.0!!'; api 'g:lib2:1.0'; api 'gg:lib:1.0'; ",
+            "api group: 'g', name: 'lib2', version: '1.0'; ",
+            "api group: 'g', name: 'lib', version: '1.0' }\r\n",
+            "resolutionStrategy { force 'g:lib:1.0:tests@zip', 'g:lib2:1.0', \"g:lib:1.0@aar\" } ",
+            "/* force 'g:lib:1.0' */\n",
+        );
+        let updated = GradleParser
+            .update_version(content, "g:lib", "20.3.1")
+            .unwrap();
+        assert_eq!(
+            updated,
+            concat!(
+                "implementation 'g:lib:20.3.1'\n",
+                "constraints { implementation group: 'g', /* 維持 */ name: 'lib', version: '20.3.1'; ",
+                "api 'g:lib:20.3.1!!'; api 'g:lib2:1.0'; api 'gg:lib:1.0'; ",
+                "api group: 'g', name: 'lib2', version: '1.0'; ",
+                "api group: 'g', name: 'lib', version: '20.3.1' }\r\n",
+                "resolutionStrategy { force 'g:lib:20.3.1:tests@zip', 'g:lib2:1.0', \"g:lib:20.3.1@aar\" } ",
+                "/* force 'g:lib:1.0' */\n",
+            )
+        );
     }
 
     /// Issue #93: 同じ依存の `constraints` / `resolutionStrategy` の宣言と、依存の宣言があるとき、
