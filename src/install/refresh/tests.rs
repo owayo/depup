@@ -1558,13 +1558,9 @@ async fn a_rejected_audit_receipt_is_recorded_before_the_lock_is_restored() {
         rollback: Some("1.1.0".into()),
         ..Default::default()
     };
-    let rust_plan = RustAuditPlan {
-        locks: Vec::new(),
-        missing_lock_dirs: Vec::new(),
-    };
     let check = RefreshAgeCheck {
         verifier: &verifier,
-        rust_plan: &rust_plan,
+        rust_locks: &BTreeMap::new(),
         verbose: false,
     };
     let mut failures = Vec::new();
