@@ -92,6 +92,14 @@ mise exec -- cargo run --release --locked --example manifest_update_bench -- 100
 
 `apply_updates` が一時ファイルを読み込んでから保存するまでの時間と、メモリの確保回数・要求バイト数を同時に記録し、出力全体を照合します。CSV の `scans` は、依存一覧の解析と、編集位置を探すために文書全体を調べた回数の合計です。
 
+## 解析・書き換え・版の選択・インストール計画の性能計測
+
+```bash
+mise exec -- cargo run --locked --release --example phase_bench
+```
+
+各処理の結果を検証してから時間を測ります。対象は mise のツール一覧の解析、Gradle の末尾の依存の更新、更新幅の指定を変えた Node の版の選択、独立した Python プロジェクトのインストール計画です。計測中にプロジェクトのファイルを読むのは Python だけです。ビルドやテストを同時に実行せず、変更前後の実行順を入れ替えて比べてください。[測定記録と生データ](../benchmarks/phase-costs/README.ja.md)も参照してください。
+
 ## crates.io の取得の性能計測
 
 crates.io から版の一覧を取る時間を含め、CLI 全体の所要時間を測れます。結果はネットワークとレジストリの状態に左右されるため、変更前と変更後の release ビルドを交互に実行して比べます。

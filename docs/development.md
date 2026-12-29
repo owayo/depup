@@ -92,6 +92,14 @@ In `writer` mode, the first argument sets the number of dependencies per file an
 
 The benchmark times `apply_updates` from reading a temporary file through saving it, counts allocations and requested bytes during that call, and checks the entire output. The CSV column `scans` counts the initial dependency parse and each document scan used to locate edits.
 
+## Local benchmarks for parsing, updates, version selection, and install planning
+
+```bash
+mise exec -- cargo run --locked --release --example phase_bench
+```
+
+The example checks each result before timing it. It parses a mise tool list, updates the last Gradle dependency, selects a Node version under three change limits, and builds an install plan for independent Python projects. Only the Python case reads project files during timing. Run the two builds in alternating order with no concurrent builds or tests. See the [measurements and raw samples](../benchmarks/phase-costs/README.md).
+
 ## crates.io Fetch Benchmark
 
 This measures the whole CLI run, including fetching version lists from crates.io. Results depend on the network and the registry, so build release binaries before and after a change and run them alternately.
