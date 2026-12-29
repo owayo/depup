@@ -424,13 +424,20 @@ impl UpdateJudge {
         self
     }
 
-    fn max_change_for(&self, dependency: &Dependency) -> Option<ChangeLevel> {
-        if dependency.language == Language::Mise
-            && let Some(&level) = self.mise_change_limits.get(&dependency.name)
-        {
-            return Some(level);
-        }
-        self.filter.max_change
+    fn max_change_for(&self, dependency: &Dependency) -> Option<ChangeLimit> {
+        let limit = match dependency.language {
+            Language::Mise => self
+                .mise_change_limits
+                .get(&dependency.name)
+                .copied()
+                .or(self.filter.max_change),
+            _ => self.filter.max_change,
+        };
+        // major ならどの更新幅も通る。mise のツール別設定を優先した後で判定する。
+        Some(ChangeLimit {
+            max: limit.filter(|&max| max != ChangeLevel::Major)?,
+            current: ChangeLevel::core(dependency.version())?,
+        })
     }
 
     /// 依存関係を処理対象にすべきか確認する
@@ -470,8 +477,8 @@ impl UpdateJudge {
     /// 内部では候補を段階的に絞り込む:
     ///   1. `should_skip` (前段の言語/パッケージ/pinned フィルタ)
     ///   2. プレリリース除外 (`stable_candidates`)
-    ///   3. age 制約 (`apply_age_filter`)
-    ///   4. Range 上限 (`apply_range_upper_bound`)
+    ///   3. Range 上限・除外指定など (`candidates_before_age`)
+    ///   4. age 制約 (`apply_age_filter`)
     ///   5. `--max-change` 上限 (`apply_max_change_filter`)
     ///   6. ダウングレード防止と更新可否確定 (`select_latest_candidate`)
     pub fn judge(
@@ -533,14 +540,12 @@ impl UpdateJudge {
             retain_compatible_python_versions(dependency, requirement, &mut before_age);
         }
         let max_change = self.max_change_for(dependency);
-        let age_enabled = self
-            .filter
-            .min_age
-            .and_then(|age| crate::domain::cutoff_from(self.now, age))
-            .is_some();
-        let unknown_newer = if age_enabled && !allow_undated {
-            apply_max_change_filter(dependency, &before_age, max_change)
-                .into_iter()
+        let cutoff = self.age_cutoff();
+        // ここで更新幅を調べるのは、公開日不明で age を通らない版だけ。
+        let unknown_newer = if cutoff.is_some() && !allow_undated {
+            before_age
+                .iter()
+                .copied()
                 .filter(|v| {
                     v.released_at.is_none()
                         && self
@@ -548,11 +553,11 @@ impl UpdateJudge {
                             .age_exempt
                             .exemption(dependency.language, &dependency.name, v)
                             .is_none()
+                        && max_change.as_ref().is_none_or(|limit| limit.allows(v))
                         && compare_dependency_versions(dependency, &v.version, dependency.version())
                             == std::cmp::Ordering::Greater
                 })
                 .max_by(|a, b| compare_dependency_versions(dependency, &a.version, &b.version))
-                .map(|v| v.version.clone())
         } else {
             None
         };
@@ -560,13 +565,13 @@ impl UpdateJudge {
             compare_dependency_versions(dependency, &info.version, dependency.version())
                 == std::cmp::Ordering::Greater
         });
-        let eligible = self.apply_age_filter(dependency, before_age, allow_undated);
+        let mut allowed = self.apply_age_filter(dependency, before_age, allow_undated);
 
-        if eligible.is_empty() {
-            if let Some(version) = unknown_newer {
+        if allowed.is_empty() {
+            if let Some(info) = unknown_newer {
                 return UpdateResult::skip(
                     dependency.clone(),
-                    SkipReason::ReleaseDateUnknown(version),
+                    SkipReason::ReleaseDateUnknown(info.version.clone()),
                 );
             }
             if !has_newer_before_age && self.current_is_too_recent(dependency, current) {
@@ -579,37 +584,10 @@ impl UpdateJudge {
             return UpdateResult::skip(dependency.clone(), SkipReason::NoSuitableVersion);
         }
 
-        let allowed = apply_max_change_filter(dependency, &eligible, max_change);
-        let result = if allowed.is_empty() {
-            // 全候補が max_change で除外された。除外された候補の中に現在版より新しい
-            // ものが存在する場合のみ ChangeLevelLimited とし、新しい候補がそもそも
-            // 無い場合は AlreadyLatest として扱う (max_change が原因ではないため)。
-            let current = dependency.version();
-            let has_newer_excluded = eligible.iter().any(|v| {
-                compare_dependency_versions(dependency, &v.version, current)
-                    == std::cmp::Ordering::Greater
-            });
-            if let (true, Some(max)) = (has_newer_excluded, max_change) {
-                return UpdateResult::skip(dependency.clone(), SkipReason::ChangeLevelLimited(max));
-            }
-            UpdateResult::skip_already_latest_with_optional_date(
-                dependency.clone(),
-                current_released_at,
-            )
-        } else {
-            select_latest_candidate(
-                dependency,
-                &eligible,
-                &allowed,
-                max_change,
-                current_released_at,
-            )
-        };
+        let excluded = apply_max_change_filter(dependency, &mut allowed, max_change);
+        let result = select_latest_candidate(dependency, &allowed, excluded, current_released_at);
         let exemption = match &result {
-            UpdateResult::Update { new_version, .. } => self
-                .filter
-                .min_age
-                .and_then(|age| crate::domain::cutoff_from(self.now, age))
+            UpdateResult::Update { new_version, .. } => cutoff
                 .and_then(|cutoff| {
                     allowed
                         .iter()
@@ -630,10 +608,10 @@ impl UpdateJudge {
                 ..
             }
         ) {
-            if let Some(version) = unknown_newer {
+            if let Some(info) = unknown_newer {
                 return UpdateResult::skip(
                     dependency.clone(),
-                    SkipReason::ReleaseDateUnknown(version),
+                    SkipReason::ReleaseDateUnknown(info.version.clone()),
                 );
             }
             if self.current_is_too_recent(dependency, current) {
@@ -723,12 +701,10 @@ impl UpdateJudge {
             });
         let (mut within, mut beyond): (Vec<_>, Vec<_>) = match max_change {
             None => (newer.collect(), Vec::new()),
-            Some(max) => newer
-                .partition(|&index| within_max_change(dependency, &available_versions[index], max)),
+            Some(limit) => newer.partition(|&index| limit.allows(&available_versions[index])),
         };
-        within.sort_by(|&a, &b| {
-            compare_candidates(dependency, &available_versions[b], &available_versions[a])
-        });
+        let compare = candidate_order(dependency);
+        within.sort_by(|&a, &b| compare(&available_versions[b], &available_versions[a]));
         beyond.sort_by(|&a, &b| {
             compare_dependency_versions(
                 dependency,
@@ -980,26 +956,37 @@ fn apply_rejected_versions<'a>(
         .collect()
 }
 
-/// `--max-change` で許容レベルを超える候補を除外する。
-/// 比較不能 / 同一バージョンの候補は通す。
-fn within_max_change(dependency: &Dependency, candidate: &VersionInfo, max: ChangeLevel) -> bool {
-    ChangeLevel::from_versions(dependency.version(), &candidate.version)
-        .is_none_or(|level| level <= max)
+/// `--max-change` の上限と、候補間で共有する現在版の数値コア。
+struct ChangeLimit {
+    max: ChangeLevel,
+    current: [NumericIdentifier; 3],
 }
 
-fn apply_max_change_filter<'a>(
+impl ChangeLimit {
+    /// 比較不能・同一バージョンの候補は通す。
+    fn allows(&self, candidate: &VersionInfo) -> bool {
+        ChangeLevel::from_core(&self.current, &candidate.version)
+            .is_none_or(|level| level <= self.max)
+    }
+}
+
+/// age を通った候補をその場で絞り、現在版より新しい版を除外した場合だけ上限を返す。
+fn apply_max_change_filter(
     dependency: &Dependency,
-    eligible: &[&'a VersionInfo],
-    max_change: Option<crate::domain::ChangeLevel>,
-) -> Vec<&'a VersionInfo> {
-    let Some(max) = max_change else {
-        return eligible.to_vec();
-    };
-    eligible
-        .iter()
-        .copied()
-        .filter(|v| within_max_change(dependency, v, max))
-        .collect()
+    candidates: &mut Vec<&VersionInfo>,
+    max_change: Option<ChangeLimit>,
+) -> Option<ChangeLevel> {
+    let limit = max_change?;
+    let mut excluded_newer = false;
+    candidates.retain(|v| {
+        if limit.allows(v) {
+            return true;
+        }
+        excluded_newer = excluded_newer
+            || compare_dependency_versions(dependency, &v.version, dependency.version()).is_gt();
+        false
+    });
+    excluded_newer.then_some(limit.max)
 }
 
 /// mise の候補バージョンを、現在版と同じベンダー接頭辞のものだけに絞り、
@@ -1216,51 +1203,53 @@ pub(crate) fn current_version_info<'a>(
     aliases.next().is_none().then_some(first)
 }
 
-fn compare_candidates(
+/// 現在版がプレリリースかどうかは、候補の比較を始める前に一度だけ調べる。
+fn candidate_order(
     dependency: &Dependency,
-    a: &VersionInfo,
-    b: &VersionInfo,
-) -> std::cmp::Ordering {
-    let compare = |x: &str, y: &str| compare_dependency_versions(dependency, x, y);
-    let stable_upgrade = |v: &VersionInfo| {
-        compare(&v.version, dependency.version()).is_gt()
-            && !is_language_prerelease(dependency.language, &v.version)
-    };
-    if is_language_prerelease(dependency.language, dependency.version()) {
+) -> impl Fn(&VersionInfo, &VersionInfo) -> std::cmp::Ordering + '_ {
+    let prefer_stable = is_language_prerelease(dependency.language, dependency.version());
+    move |a, b| {
+        let compare = |x: &str, y: &str| compare_dependency_versions(dependency, x, y);
+        if !prefer_stable {
+            return compare(&a.version, &b.version);
+        }
+        let stable_upgrade = |v: &VersionInfo| {
+            compare(&v.version, dependency.version()).is_gt()
+                && !is_language_prerelease(dependency.language, &v.version)
+        };
         stable_upgrade(a)
             .cmp(&stable_upgrade(b))
             .then_with(|| compare(&a.version, &b.version))
-    } else {
-        compare(&a.version, &b.version)
     }
 }
 
 /// 最新候補を選び、ダウングレード防止・更新先制約フォーマット可否を判定して結果を返す。
 fn select_latest_candidate(
     dependency: &Dependency,
-    eligible: &[&VersionInfo],
     allowed: &[&VersionInfo],
-    max_change: Option<crate::domain::ChangeLevel>,
+    excluded: Option<ChangeLevel>,
     current_released_at: Option<DateTime<Utc>>,
 ) -> UpdateResult {
+    // 許された版がない場合も、表記が変わらない場合 (4.x に対する 5.0.0 など、#106) も、
+    // 上限で現在版より新しい版を除外したときだけ ChangeLevelLimited と報告する。
+    let unchanged = || match excluded {
+        Some(max) => UpdateResult::skip(dependency.clone(), SkipReason::ChangeLevelLimited(max)),
+        None => UpdateResult::skip_already_latest_with_optional_date(
+            dependency.clone(),
+            current_released_at,
+        ),
+    };
     // 現在版より新しい安定版を優先し、なければ次のプレリリースも候補に残す。
-    let latest = allowed
-        .iter()
-        .max_by(|a, b| compare_candidates(dependency, a, b))
-        .unwrap();
+    let compare = candidate_order(dependency);
+    let Some(latest) = allowed.iter().max_by(|a, b| compare(a, b)) else {
+        return unchanged();
+    };
 
     // 現在版が最新以上ならダウングレードを防いでスキップする
     if compare_dependency_versions(dependency, dependency.version(), &latest.version)
         != std::cmp::Ordering::Less
     {
-        // max_change で除外された「より新しい候補」が存在すれば ChangeLevelLimited
-        if let Some(max) = excluded_by_max_change(dependency, eligible, max_change) {
-            return UpdateResult::skip(dependency.clone(), SkipReason::ChangeLevelLimited(max));
-        }
-        return UpdateResult::skip_already_latest_with_optional_date(
-            dependency.clone(),
-            current_released_at,
-        );
+        return unchanged();
     }
 
     // 更新先の文字列表現を安全に組み立てられない制約は更新対象にしない。
@@ -1278,39 +1267,11 @@ fn select_latest_candidate(
     // 書き換え結果が現在の raw と同一なら、マニフェスト上は何も変わらない
     // phantom update (例: Wildcard `1.x` の範囲内に最新版がある場合)。
     // writer が no-op なのに毎回「更新あり」と報告し続けないよう AlreadyLatest にする。
-    // ただし `--max-change` で除外した新しい版があれば、それが書き換えを止めた理由なので
-    // ChangeLevelLimited と報告する (`4.x` に対する 5.0.0 など、#106)。
     if formatted == dependency.version_spec.raw {
-        if let Some(max) = excluded_by_max_change(dependency, eligible, max_change) {
-            return UpdateResult::skip(dependency.clone(), SkipReason::ChangeLevelLimited(max));
-        }
-        return UpdateResult::skip_already_latest_with_optional_date(
-            dependency.clone(),
-            current_released_at,
-        );
+        return unchanged();
     }
 
     UpdateResult::update_with_optional_date(dependency.clone(), &latest.version, latest.released_at)
-}
-
-/// `--max-change` で除外した、現在版より新しい候補があれば、その上限 (`ChangeLevelLimited` で
-/// 報告する)。なければ `None`。
-fn excluded_by_max_change(
-    dependency: &Dependency,
-    eligible: &[&VersionInfo],
-    max_change: Option<crate::domain::ChangeLevel>,
-) -> Option<crate::domain::ChangeLevel> {
-    let max = max_change?;
-    let current = dependency.version();
-    eligible
-        .iter()
-        .any(|v| {
-            compare_dependency_versions(dependency, &v.version, current)
-                == std::cmp::Ordering::Greater
-                && crate::domain::ChangeLevel::from_versions(current, &v.version)
-                    .is_some_and(|level| level > max)
-        })
-        .then_some(max)
 }
 
 #[cfg(test)]
@@ -2022,6 +1983,80 @@ mod tests {
         assert!(
             matches!(judge.judge(&dep, &[older, current, newer]), UpdateResult::Skip { reason: SkipReason::CurrentVersionTooRecent, released_at: Some(actual), .. } if actual == date)
         );
+    }
+
+    #[test]
+    fn dated_patches_select_the_same_latest_version_with_or_without_a_limit() {
+        let now = fixed_time();
+        let dep = make_dependency("library", "1.0.0", Language::Node, false);
+        let versions: Vec<_> = (0..1000)
+            .map(|n| VersionInfo::new(format!("1.0.{n}"), now - chrono::Duration::days(14)))
+            .collect();
+        for max in [None, Some(ChangeLevel::Major), Some(ChangeLevel::Patch)] {
+            let mut filter = UpdateFilter::new().with_min_age(Duration::from_secs(7 * 86400));
+            filter.max_change = max;
+            let judge = UpdateJudge::with_time(filter, now);
+            assert_eq!(
+                judge.max_change_for(&dep).is_some(),
+                max == Some(ChangeLevel::Patch)
+            );
+            assert!(matches!(
+                judge.judge(&dep, &versions),
+                UpdateResult::Update { new_version, .. } if new_version == "1.0.999"
+            ));
+        }
+    }
+
+    #[test]
+    fn unknown_dates_only_count_within_the_limit_and_without_an_exemption() {
+        let now = fixed_time();
+        let dep = make_dependency("library", "1.0.0", Language::Rust, false);
+        let mut filter = UpdateFilter::new()
+            .with_min_age(Duration::from_secs(7 * 86400))
+            .with_max_change(ChangeLevel::Patch);
+        filter.age_exempt.github = vec!["example-dev".into()];
+        let judge = UpdateJudge::with_time(filter, now);
+        let mut versions = vec![VersionInfo::undated("2.0.0")];
+        assert!(matches!(
+            judge.judge(&dep, &versions),
+            UpdateResult::Skip {
+                reason: SkipReason::NoSuitableVersion,
+                ..
+            }
+        ));
+        versions.push(VersionInfo::new("1.0.0", now - chrono::Duration::days(14)));
+        assert!(matches!(
+            judge.judge(&dep, &versions),
+            UpdateResult::Skip {
+                reason: SkipReason::AlreadyLatest,
+                ..
+            }
+        ));
+        versions.extend(["1.0.2", "1.0.1", "1.0.3-rc.1"].map(VersionInfo::undated));
+        assert!(matches!(
+            judge.judge(&dep, &versions),
+            UpdateResult::Skip { reason: SkipReason::ReleaseDateUnknown(version), .. }
+                if version == "1.0.2"
+        ));
+
+        // 免除された 2.0.0 は age を通るので、更新幅の上限による見送りになる。
+        let publisher = PublisherEvidence::GithubUser {
+            login: "example-dev".into(),
+        };
+        versions[0].publisher = publisher.clone();
+        assert!(matches!(
+            judge.judge(&dep, &versions),
+            UpdateResult::Skip {
+                reason: SkipReason::ChangeLevelLimited(ChangeLevel::Patch),
+                ..
+            }
+        ));
+        versions[3].publisher = publisher;
+        assert!(matches!(
+            judge.judge(&dep, &versions),
+            UpdateResult::Update { new_version, released_at: None, age_exemption: Some(_), .. }
+                if new_version == "1.0.1"
+        ));
     }
 
     #[test]
@@ -4627,11 +4662,14 @@ mod tests {
     #[test]
     fn project_change_limit_only_applies_to_the_named_mise_tool() {
         let filter = UpdateFilter::new().with_max_change(ChangeLevel::Minor);
-        let judge = UpdateJudge::new(filter)
-            .with_mise_change_limits(BTreeMap::from([("python".into(), ChangeLevel::Patch)]));
+        let judge = UpdateJudge::new(filter).with_mise_change_limits(BTreeMap::from([
+            ("python".into(), ChangeLevel::Patch),
+            ("node".into(), ChangeLevel::Major),
+        ]));
         let versions = ["3.14.10", "3.14.12", "3.15.0", "4.0.0"].map(VersionInfo::undated);
         for (dep, expected) in [
             (make_mise_dependency("python", "3.14.10"), "3.14.12"),
+            (make_mise_dependency("node", "3.14.10"), "4.0.0"),
             (make_mise_dependency("uv", "3.14.10"), "3.15.0"),
             (
                 make_dependency("python", "3.14.10", Language::Python, false),
