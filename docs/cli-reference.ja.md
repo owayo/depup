@@ -70,11 +70,17 @@ depup --exclude react
 # 同じパッケージを exclude に指定しても only が優先される
 depup --only lodash --exclude lodash
 
-# 公開から 2 週間以上経過したバージョンにのみ更新
+# 待機期間を 2 週間に設定（プロジェクトの指定がそれより長ければそちらを優先）
 depup --age 2w
+
+# Node.js の依存関係のみ更新
+depup --node
 
 # Python と Rust のみ更新
 depup --python --rust
+
+# Python の dev グループにある httpx だけを更新
+depup --python-group dependency-groups.dev --only httpx
 
 # client のオプション依存にある httpx のパッチ更新をプレビュー
 depup --python-group project.optional-dependencies.client --only httpx --max-change patch -n
@@ -87,6 +93,9 @@ depup --swift
 
 # mise（mise.toml / .tool-versions）のツールバージョンのみ更新
 depup --mise
+
+# GitHub Actions で待機期間を満たすメジャー更新も許可
+depup --github-actions --max-change major
 
 # CI/CD 向けに JSON で出力
 depup --json
@@ -108,9 +117,12 @@ depup --cd ./projects/myapp -n
 
 ### テキスト出力（デフォルト）
 
-- `🔧` は開発依存（devDependencies など）を示します。
-- 公開日時が分かる場合は `(yyyy/mm/dd HH:MM)` 形式、不明な場合は `(release date unknown)` と表示します。
-- 変更の種類は `[major]` / `[minor]` / `[patch]` で示します。
+| 表示 | 意味 |
+|---|---|
+| `🔧` | 開発依存（devDependencies など） |
+| `(yyyy/mm/dd HH:MM)` または `(release date unknown)` | 公開日時、または日時が不明であること |
+| `[major]` / `[minor]` / `[patch]` | 変更の種類 |
+
 - `✓ OSV` は、OSV に既知の脆弱性がない版に付きます。脆弱性が残る候補には付かず、通常表示では修正・新規・残存の件数と、既知の脆弱性が残る旨を示します。`--verbose` では脆弱性IDと重大度も表示します。取り消した候補は、復元が完了した場合に限り `candidate not applied`（未適用）と示し、復元未完了ならインストール状態は未確認と表示します。JSON の `osv_risk_tradeoff` には `baseline_versions`、`candidate_versions`、`fixed`、`introduced`、`retained` を残し、問題ごとの `ids` と `severity` も保持します。通常の `↳ OSV:` 行は除外した候補の件数を示し、`--verbose` の `↳ OSV skipped:` 行では版と脆弱性IDを表示します。
 - OSV で更新可能な版をすべて除外した場合、理由は `no eligible update without known vulnerabilities` です。通常出力にもマニフェストの比較基準の脆弱性を示し、age 待ちの安全な版を確認できた場合は、その版と待機終了日時を付けます。JSON には `--verbose` がなくても該当のスキップを出し、理由を `known_vulnerabilities`、詳細を `osv` オブジェクトに記録します。Cargo の age 差し戻しでも、最終 lockfile に残った差し戻し先に脆弱性があれば通知します。これらの通知で終了コードは変わりません。
 - Cargo の workspace の要求が、depup が最初に選んだ版を外した場合は、更新の行の後に `↳ Cargo requirements exclude <VERSION> (<REQUIREMENTS>)` と表示します。`<REQUIREMENTS>` は衝突した要求を `;` で区切った一覧です。この理由で今の版に据え置いた依存は、`--verbose` がなくても `<NAME> remains at <VERSION>: Cargo requirements exclude ...` と示します。JSON では、該当する更新に `candidate` と `requirements` を持つ `cargo_requirement` オブジェクトを付け、据え置いた依存は `--verbose` がなくても理由 `cargo_requirement` で `skips` に出します。[直接依存どうしの要求](ecosystems.ja.md#直接依存どうしの要求)を参照してください。
@@ -222,11 +234,11 @@ depup --diff
 
 最終 OSV lock 検証で、変更されたパッケージに実行前の脆弱版と新しく入った安全な版が共存するときは、更新を保持して終了コード 2 にします。警告には影響する実行前の版だけを示し、pnpm／Cargo の `--install --refresh-lock` による再解決を案内します。許可された重大度の入れ替えや候補照会の警告は従来どおり終了コードを変えません。JSON の `errors` 配列にも警告文を残します。
 
-取得の問題のうち、次の 3 つは終了コードを変えません。
-
-- Cargo の git 依存で `git ls-remote` が失敗した場合（その依存はスキップします）
-- 使えるバージョンをレジストリが 1 つも返さない場合（`fetch failed: no versions available`）
-- `mise` コマンドがない場合（mise の設定ファイルを警告付きで読み飛ばします）
+| 終了コードを変えない状況 | depup の動作 |
+|---|---|
+| Cargo の git 依存で `git ls-remote` が失敗した | その依存をスキップします |
+| レジストリが使えるバージョンを 1 つも返さなかった | `fetch failed: no versions available` と表示します |
+| `mise` コマンドがない | 警告を表示して mise の設定ファイルを読み飛ばします |
 
 「更新がある」ことを示す専用の終了コードはないため、CI で結果を調べるには `--json` を使ってください。
 

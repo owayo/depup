@@ -1,6 +1,6 @@
 # Development
 
-[README](../README.md)
+[README](../README.md) · [Design decisions (in Japanese)](adr/README.md) · [Report a vulnerability](../SECURITY.md)
 
 ## Setup and checks
 
@@ -35,7 +35,11 @@ The [JSON](../benchmarks/json-manifest/README.md) and [Cargo](../benchmarks/carg
 
 ## Checks and CI
 
-The CI quality job runs `make setup` and `make ci` on Linux and macOS, so running `make ci` locally performs the same checks: formatting, clippy, and the full test suite. On Windows, the CI build job runs `cargo test --locked` directly. The build job also builds the six release targets, because a dry run of the release workflow does not build anything.
+CI runs on pushes to `main` and pull requests targeting `main`. It skips changes confined to `docs/**`, `README.md`, and `README.*.md`. To run the checks on any branch, open **Actions → CI → Run workflow**.
+
+The Ubuntu `quality` job runs `make setup` and `make ci`. Running `make ci` locally checks formatting, runs Clippy, and runs the full test suite, just as it does on Ubuntu.
+
+Once the checks pass, the `build` job builds all six release targets. The macOS runner [runs the same checks and builds the Apple Silicon binary in a single job](adr/0002-macos-ci.md). The Windows runner runs `cargo test --locked --no-fail-fast` before building. A release dry run skips these builds.
 
 Both CI jobs cache Cargo dependencies and build artifacts with `cache-bin: false`. Restoring `~/.cargo/bin` can overwrite the rustup executable used by mise and cause macOS to terminate it with SIGKILL.
 
@@ -121,7 +125,7 @@ Checking dependencies with the default age and the OSV check is measured with `b
 
 Releases are published from GitHub Actions: open **Actions > Release > Run workflow**.
 
-Try it with **dry_run** checked first. A dry run only computes and prints the next version; it does not commit, tag, build, create a GitHub Release, update the Homebrew tap, or submit to winget.
+Try it with **dry_run** checked first. The workflow computes the next version, checks for an existing tag, and shows the proposed changes to `Cargo.toml` and `Cargo.lock`. It skips the commit, tag, build, publication, and distribution steps.
 
 Versions use the `yy.m.counter` format (for example `26.9.100`). The counter starts at 100 each month and goes up by one with each release in that month. The month is taken in Japan Standard Time.
 
@@ -132,5 +136,7 @@ A run without dry_run:
 3. Updates the Homebrew tap ([owayo/homebrew-depup](https://github.com/owayo/homebrew-depup)) when the GitHub App for the tap is configured
 4. Submits the new version to winget-pkgs when a winget token is configured and `owayo.depup` is already registered there; otherwise this step is skipped
 5. Writes the result of each job to the summary of the run
+
+[Deployments](https://github.com/owayo/depup/deployments) records the **Homebrew** and **WinGet** jobs. Check the run summary for skipped steps and the [WinGet manifests](https://github.com/microsoft/winget-pkgs/tree/master/manifests/o/owayo/depup) to see which submissions have merged.
 
 If a job after the version bump fails, use **Re-run failed jobs** on the same run. **Re-run all jobs** starts again from the version bump and stops because the tag already exists.

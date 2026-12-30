@@ -79,17 +79,17 @@ Add `--install` to run each project's package manager and audit the resolved ver
 | <img src="https://img.shields.io/badge/-777BB4?logo=php&logoColor=white" height="16" alt="PHP logo" aria-hidden="true"> PHP | composer.json | Packagist | composer.lock |
 | <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16" alt="OpenJDK logo" aria-hidden="true"> Java | build.gradle, build.gradle.kts, gradle/*.versions.toml (settings.gradle subprojects auto-detected) | Maven Central | gradle.lockfile |
 | <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16" alt="Swift logo" aria-hidden="true"> Swift | Package.swift | GitHub Tags | Package.resolved |
-| <img src="https://img.shields.io/badge/-004880?logo=nuget&logoColor=white" height="16" alt="" aria-hidden="true"> NuGet | Directory.Packages.props, *.csproj, *.fsproj, *.vbproj, *.vcxproj, packages.config | nuget.org | No restore |
+| <img src="https://img.shields.io/badge/-004880?logo=nuget&amp;logoColor=white" height="16" alt="NuGet logo" aria-hidden="true"> NuGet | `Directory.Packages.props`, `*.csproj`, `*.fsproj`, `*.vbproj`, `*.vcxproj`, `packages.config` | nuget.org | No restore |
 | <img src="docs/images/badge-mise-icon.svg" height="16" alt="mise logo" aria-hidden="true"> mise | mise.toml, .mise.toml, .config/mise/config.toml, .tool-versions, etc. | `mise ls-remote` | mise.lock |
 | <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16" alt="GitHub Actions logo" aria-hidden="true"> GitHub Actions | `.github/workflows/*.yml`, `*.yaml`, and `action.yml`, `action.yaml` in the root and under `.github/actions/` | GitHub API, Docker Hub API | — |
 
 ## Requirements
 
-Release binaries are available for macOS (Apple Silicon), Linux (x86_64, ARM64), and Windows (x64).
+Release binaries are available for macOS (Apple Silicon), Linux (x86_64, ARM64), and Windows (x64). depup needs network access to query public registries and the OSV.dev API.
 
-- **mise**: At runtime, only needed to update mise tool versions (version lists come from `mise ls-remote`). Without it, depup ignores mise config files, warns once, and continues with the other languages
-- **Package managers**: `--install` runs the package manager of each project (npm, pnpm, uv, Cargo, Bundler, Composer, Gradle, and so on), so it must be installed; a package manager that is not installed counts as a failed install
-- **Network access**: Versions are looked up in the public registries, and the vulnerability check queries the OSV.dev API
+For `--install`, install each project's package manager (npm, pnpm, uv, Cargo, Bundler, Composer, Gradle, or another supported manager). If a manager is missing, depup reports a failed install for that project.
+
+Updating mise tools requires `mise ls-remote`. If mise is missing, depup warns once, skips mise manifests, and continues with the other languages.
 
 See the [development guide](docs/development.md) for build and test instructions.
 
@@ -155,42 +155,23 @@ depup [OPTIONS] [PATH]
 `PATH` is the directory to process (defaults to the current directory). depup updates every supported language it finds there unless you limit it with a language flag such as `--node` or `--python`.
 
 ```bash
-# Preview all updates (dry run)
+# Preview updates without writing files
 depup -n
 
-# Update Node.js dependencies only
-depup --node
-
-# Update httpx only in the Python dev group
-depup --python-group dependency-groups.dev --only httpx
-
-# Update only lodash and typescript
-depup --only lodash --only typescript
-
-# Exclude react from updates
-depup --exclude react
-
-# Request a two-week cooldown when the project sets none
-depup --age 2w
-
-# Preview and apply GitHub Actions pins
-depup --github-actions --dry-run --diff
-depup --github-actions
-
-# Allow major updates that meet the same cooldown
-depup --github-actions --max-change major
-
-# Update and show diff
+# Apply updates and show the diff
 depup --diff
-
-# Update, then run the package manager install (npm install, etc.)
-depup --node --install
-
-# JSON output for CI/CD
-depup --json
 ```
 
-Output for a Python project and for a Tauri project:
+GitHub Actions pins require a separate run. Preview the changes, then apply them if the diff looks right.
+
+```bash
+depup --github-actions --dry-run --diff
+depup --github-actions
+```
+
+See the [CLI examples](docs/cli-reference.md#examples) for more ways to select packages and set a cooldown.
+
+The following examples show output for Python and Tauri projects.
 
 <table>
   <tr>
@@ -254,6 +235,7 @@ Updates allowed under these conditions report fixed vulnerabilities, new vulnera
 - [When a Dependency Is Not Updated](docs/usage.md#when-a-dependency-is-not-updated): the skip reasons that `--verbose` lists
 - [Command-Line Reference](docs/cli-reference.md): all options, the text / JSON / diff output, and the exit codes
 - [Ecosystems and Monorepos](docs/ecosystems.md): Python dependency groups, npm version ranges, workspaces, Tauri, and supported declarations
+- [Report a vulnerability in depup privately](SECURITY.md)
 
 ## Configuration
 
@@ -267,7 +249,7 @@ Run `depup --audit-lock` to check current Cargo, npm and pnpm dependencies, incl
 | Project limits | `.depup.toml` | Narrow age exemptions by source, package and optional version. Set per-tool mise update limits. |
 | Monorepo directories | `.depup` at the project root | Additional directories to process |
 | Cooldown for all languages | pnpm's `minimumReleaseAge` (`minimum-release-age` in `.npmrc`), Bun's `minimumReleaseAge`, and mise's `[settings].minimum_release_age` | Use the longest of the user and inherited project cooldowns for each manifest |
-| [Additional package manager limits](docs/configuration.md#package-manager-release-cutoffs) | Cargo, npm, Yarn and pip cutoffs, uv's `exclude-newer` and mise's global, local, and per-tool `minimum_release_age` | Apply stricter cutoffs to the relevant language or tool during candidate selection and installation |
+| [Additional package manager limits](docs/usage.md#additional-package-manager-constraints) | Cargo, npm, Yarn and pip cutoffs, uv's `exclude-newer` and mise's global, local, and per-tool `minimum_release_age` | Apply stricter cutoffs to the relevant language or tool during candidate selection and installation |
 
 Shared installs and Cargo workspace locks use the strictest applicable member policy, including members with no updates. See [Age Filter](docs/usage.md#age-filter) and [Transitive Dependencies](docs/usage.md#transitive-dependencies-and-the-age-filter) for details.
 

@@ -1,6 +1,6 @@
 # 開発
 
-[README](../README.ja.md)
+[README](../README.ja.md) · [設計判断の記録](adr/README.md) · [脆弱性の報告](../SECURITY.md#脆弱性の報告)
 
 ## 準備と検査
 
@@ -35,13 +35,17 @@ make ci      # CI と同じ検査 (書き換えない)
 
 ## 検査と CI
 
-CI の quality ジョブは、Linux と macOS で `make setup` と `make ci` を実行します。手元の `make ci` も同じ検査です。整形の確認、clippy、全テストを行います。Windows では、CI の build ジョブが `cargo test --locked` を直接実行します。リリースのワークフローは dry_run では何もビルドしないため、配布する 6 つのターゲットのビルドも CI の build ジョブで確かめています。
+CI は `main` への push と `main` に向けたプルリクエストで動きます。変更が `docs/**`、`README.md`、`README.*.md` に限られる場合は省略します。任意のブランチで検査するには **Actions → CI → Run workflow** を開いてください。
+
+Ubuntu の `quality` ジョブは `make setup` と `make ci` を実行します。手元の `make ci` と同じく、整形を確認し、Clippy と全テストを実行します。
+
+検査に通ると、`build` ジョブで配布用の 6 ターゲットをビルドします。macOS では [Ubuntu と同じ検査と Apple Silicon 向けのビルドを 1 ジョブにまとめます](adr/0002-macos-ci.md)。Windows ではビルドの前に `cargo test --locked --no-fail-fast` を実行します。リリースの試行ではビルドを省きます。
 
 両方の CI ジョブで `cache-bin: false` を指定し、Cargo の依存とビルド結果をキャッシュします。`~/.cargo/bin` を復元すると mise が使う rustup を上書きし、macOS で SIGKILL されることがあるため、ここは対象から外しています。
 
 mise を使わずに `PATH` 上のツールで動かす場合は `SYSTEM_TOOLS=1` を付けてください。その場合、版が CI と一致する保証はありません。
 
-Windows では、レシピが POSIX シェルを使うため `make` のターゲットを Git Bash で実行します。PowerShell から固定ツールチェーンで同じ検査を行う場合は、次のコマンドを使います。
+Windows では、レシピが POSIX シェルを使うため `make` のターゲットを Git Bash で実行します。PowerShell から同じツールチェーンで検査するには、次のコマンドを使います。
 
 ```powershell
 mise install
@@ -121,7 +125,7 @@ npm と PyPI の取得は `benchmarks/http-compression/measure.sh` で同じよ�
 
 リリースは GitHub Actions から行います。**Actions > Release > Run workflow** を開いて実行してください。
 
-最初は **dry_run** にチェックを入れて試せます。dry_run では次の版を計算して表示するだけで、コミット、タグ付け、ビルド、GitHub Release の作成、Homebrew tap の更新、winget への提出はどれも行いません。
+最初は **dry_run** にチェックを入れて試せます。次の版を計算し、同じタグがないかを確認して、`Cargo.toml` と `Cargo.lock` の変更案を表示します。コミット、タグ付け、ビルド、公開、配布は行いません。
 
 版は `yy.m.counter` の形式です（例: `26.9.100`）。counter は毎月 100 から始まり、その月のリリースごとに 1 ずつ増えます。月の区切りは日本時間で判定します。
 
@@ -132,5 +136,7 @@ dry_run を付けずに実行すると、次の順に処理します。
 3. tap 用の GitHub App が設定されていれば、Homebrew tap（[owayo/homebrew-depup](https://github.com/owayo/homebrew-depup)）を更新します
 4. winget のトークンが設定され、`owayo.depup` が winget-pkgs に登録済みであれば、新しい版を winget-pkgs に提出します。条件を満たさないときは、この手順を飛ばします
 5. 各ジョブの結果を、実行のサマリーに書き出します
+
+[Deployments](https://github.com/owayo/depup/deployments) に **Homebrew** と **WinGet** のジョブの実行履歴が残ります。どの手順を飛ばしたかは実行のサマリーで、提出した版がマージされたかは [WinGet のマニフェスト一覧](https://github.com/microsoft/winget-pkgs/tree/master/manifests/o/owayo/depup)で確認できます。
 
 版を上げたあとのジョブが失敗したときは、同じ実行の **Re-run failed jobs** でやり直します。**Re-run all jobs** を使うと版の計算からやり直すことになり、タグがすでにあるため途中で止まります。

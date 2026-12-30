@@ -79,17 +79,17 @@ Node.js や Python、Rust、NuGet など、複数言語のマニフェストを 
 | <img src="https://img.shields.io/badge/-777BB4?logo=php&logoColor=white" height="16" alt="PHP のロゴ" aria-hidden="true"> PHP | composer.json | Packagist | composer.lock |
 | <img src="https://img.shields.io/badge/-ED8B00?logo=openjdk&logoColor=white" height="16" alt="OpenJDK のロゴ" aria-hidden="true"> Java | build.gradle、build.gradle.kts、gradle/*.versions.toml（settings.gradle のサブプロジェクトも自動検出） | Maven Central | gradle.lockfile |
 | <img src="https://img.shields.io/badge/-F05138?logo=swift&logoColor=white" height="16" alt="Swift のロゴ" aria-hidden="true"> Swift | Package.swift | GitHub Tags | Package.resolved |
-| <img src="https://img.shields.io/badge/-004880?logo=nuget&logoColor=white" height="16" alt="" aria-hidden="true"> NuGet | Directory.Packages.props, *.csproj, *.fsproj, *.vbproj, *.vcxproj, packages.config | nuget.org | 復元なし |
+| <img src="https://img.shields.io/badge/-004880?logo=nuget&amp;logoColor=white" height="16" alt="NuGet のロゴ" aria-hidden="true"> NuGet | `Directory.Packages.props`、`*.csproj`、`*.fsproj`、`*.vbproj`、`*.vcxproj`、`packages.config` | nuget.org | 復元なし |
 | <img src="docs/images/badge-mise-icon.svg" height="16" alt="mise のロゴ" aria-hidden="true"> mise | mise.toml、.mise.toml、.config/mise/config.toml、.tool-versions など | `mise ls-remote` | mise.lock |
 | <img src="https://img.shields.io/badge/-2088FF?logo=githubactions&amp;logoColor=white" height="16" alt="GitHub Actions のロゴ" aria-hidden="true"> GitHub Actions | `.github/workflows/*.yml`、`*.yaml`、ルート直下と `.github/actions/` 以下の `action.yml`、`action.yaml` | GitHub API、Docker Hub API | — |
 
 ## 動作環境
 
-配布対象は macOS (Apple Silicon)、Linux (x86_64, ARM64)、Windows (x64) です。
+配布対象は macOS (Apple Silicon)、Linux (x86_64, ARM64)、Windows (x64) です。公開レジストリからのバージョン取得と OSV.dev の API への照会にはネットワーク接続が必要です。
 
-- **mise**: 実行時には、mise のツールバージョンを更新する場合にのみ必要です（バージョン一覧を `mise ls-remote` から取得するため）。mise がない環境では mise の設定ファイルを読み飛ばし、警告を 1 回表示して他の言語の更新を続けます。
-- **パッケージマネージャー**: `--install` は各プロジェクトのパッケージマネージャー（npm、pnpm、uv、Cargo、Bundler、Composer、Gradle など）を実行するため、それらが入っている必要があります。入っていないパッケージマネージャーは install の失敗として扱います。
-- **ネットワーク接続**: バージョンは公開レジストリから取得し、脆弱性チェックでは OSV.dev の API に問い合わせます。
+`--install` を使う場合は、各プロジェクトのパッケージマネージャー（npm、pnpm、uv、Cargo、Bundler、Composer、Gradle など）を用意してください。見つからない場合、depup はそのプロジェクトのインストール失敗を報告します。
+
+mise のツールを更新するときは `mise ls-remote` でバージョン一覧を取得します。mise がない環境では警告を 1 回表示し、mise の設定ファイルを読み飛ばして他の言語の更新を続けます。
 
 ビルドとテストの手順は[開発ガイド](docs/development.ja.md)にあります。
 
@@ -155,40 +155,21 @@ depup [OPTIONS] [PATH]
 `PATH` には処理するディレクトリを指定します（省略時はカレントディレクトリ）。`--node` や `--python` のような言語のオプションで絞らない限り、そこで見つかった対応言語をすべて更新します。
 
 ```bash
-# すべての更新内容をプレビュー（ドライラン）
+# ファイルを書き換えずに更新内容を確認する
 depup -n
 
-# Node.js の依存関係のみ更新
-depup --node
+# 更新を適用し、差分を表示する
+depup --diff
+```
 
-# Python の dev グループにある httpx だけを更新
-depup --python-group dependency-groups.dev --only httpx
+GitHub Actions の固定・更新は別に実行します。最初のコマンドで差分を確認し、問題がなければ次のコマンドで適用します。
 
-# lodash と typescript のみ更新
-depup --only lodash --only typescript
-
-# react を更新対象から除外
-depup --exclude react
-
-# プロジェクトに待機期間の指定がなければ 2 週間に設定
-depup --age 2w
-
-# GitHub Actions のコミット SHA とイメージのダイジェストを確認してから固定・更新
+```bash
 depup --github-actions --dry-run --diff
 depup --github-actions
-
-# 待機期間を満たすメジャー更新も許可
-depup --github-actions --max-change major
-
-# diff を表示して更新
-depup --diff
-
-# 更新後に npm install などを実行
-depup --node --install
-
-# CI/CD 向けに JSON で出力
-depup --json
 ```
+
+[CLI の使用例](docs/cli-reference.ja.md#使用例)では、更新対象の絞り込みや待機期間の指定も紹介しています。
 
 Python のプロジェクトと Tauri のプロジェクトでの出力例です。
 
@@ -254,6 +235,7 @@ depup は、固定されていない依存について公開済みのバージ�
 - [更新されないとき](docs/usage.ja.md#更新されないとき): `--verbose` で表示されるスキップの理由
 - [コマンドラインリファレンス](docs/cli-reference.ja.md): すべてのオプション、テキスト・JSON・diff の出力、終了コード
 - [エコシステムとモノレポ](docs/ecosystems.ja.md): Python の依存グループ、npm のバージョン範囲、ワークスペース、Tauri の対応範囲
+- [depup の脆弱性を非公開で報告する](SECURITY.md#脆弱性の報告)
 
 ## 設定
 
@@ -267,7 +249,7 @@ depup は、固定されていない依存について公開済みのバージ�
 | プロジェクトの制限 | `.depup.toml` | 配布元・名前・任意の版で例外を絞り込み、mise のツールごとの更新幅を設定 |
 | モノレポのディレクトリ | プロジェクトのルートの `.depup` | 追加で処理するディレクトリ |
 | 全言語の待機期間 | pnpm の `minimumReleaseAge`（`.npmrc` では `minimum-release-age`）、Bun の `minimumReleaseAge`、mise の `[settings].minimum_release_age` | マニフェストごとに利用者の指定と親ディレクトリからの継承を含め、最も長い期間を採用 |
-| [パッケージマネージャーの追加制約](docs/configuration.ja.md#パッケージマネージャーの公開期間) | Cargo・npm・Yarn・pip の公開期間、uv の `exclude-newer`、mise のグローバル・ローカル・ツール別の `minimum_release_age` | 対象の言語やツールにさらに厳しい制約があれば、候補選択とインストールに適用 |
+| [パッケージマネージャーの追加制約](docs/usage.ja.md#パッケージマネージャーごとの追加の制約) | Cargo・npm・Yarn・pip の公開期間、uv の `exclude-newer`、mise のグローバル・ローカル・ツール別の `minimum_release_age` | 対象の言語やツールにさらに厳しい制約があれば、候補選択とインストールに適用 |
 
 複数のマニフェストをまとめてインストールする場合や、Cargo ワークスペースで lockfile を共有する場合は、更新がないメンバーも含めて最も厳しい設定を使います。詳しくは [age フィルター](docs/usage.ja.md#age-フィルター)と[推移依存への適用範囲](docs/usage.ja.md#推移的依存と-age-フィルター)を参照してください。
 

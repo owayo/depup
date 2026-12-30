@@ -70,11 +70,17 @@ depup --exclude react
 # --only takes precedence if the same package is also excluded
 depup --only lodash --exclude lodash
 
-# Only update to versions at least 2 weeks old
+# Request a two-week cooldown (a longer project cooldown still applies)
 depup --age 2w
+
+# Update Node.js dependencies only
+depup --node
 
 # Update Python and Rust only
 depup --python --rust
+
+# Update httpx only in the Python dev group
+depup --python-group dependency-groups.dev --only httpx
 
 # Preview patch updates for httpx in the client extra
 depup --python-group project.optional-dependencies.client --only httpx --max-change patch -n
@@ -87,6 +93,9 @@ depup --swift
 
 # Update mise tool versions (mise.toml / .tool-versions)
 depup --mise
+
+# Allow GitHub Actions major updates that meet the cooldown
+depup --github-actions --max-change major
 
 # JSON output for CI/CD
 depup --json
@@ -108,9 +117,12 @@ depup --cd ./projects/myapp -n
 
 ### Text Output (Default)
 
-- `🔧` indicates development dependencies (such as devDependencies)
-- Known release dates are shown in `(yyyy/mm/dd HH:MM)` format; unavailable dates appear as `(release date unknown)`
-- Change type: `[major]`, `[minor]`, `[patch]`
+| Display | Meaning |
+|---|---|
+| `🔧` | Development dependency (such as devDependencies) |
+| `(yyyy/mm/dd HH:MM)` or `(release date unknown)` | Release date and time, or an indication that the date is unavailable |
+| `[major]` / `[minor]` / `[patch]` | Type of version change |
+
 - `✓ OSV` marks versions with no known OSV advisories. Updates allowed with remaining vulnerabilities carry no such mark. Normal text shows the fixed, introduced, and retained issue counts and warns that known vulnerabilities remain; `--verbose` adds all advisory IDs and severities. Canceled candidates say `candidate not applied` only when recovery completed; otherwise their installed state is reported as unverified. JSON retains the full `osv_risk_tradeoff` object with `baseline_versions`, `candidate_versions`, `fixed`, `introduced`, and `retained` arrays, each issue group having deduplicated `ids` and a normalized `severity`. The short `↳ OSV:` line counts excluded candidates; `--verbose` shows their versions and advisory IDs under `↳ OSV skipped:`.
 - When OSV excludes every eligible update, the reason is `no eligible update without known vulnerabilities`. Normal output includes the manifest baseline's vulnerability status and, when confirmed, a safe newer version with its age eligibility time. JSON includes this skip with reason `known_vulnerabilities` and structured `osv` details even without `--verbose`. Cargo age rollback notices also flag vulnerable destinations remaining in the final lockfile; these notices do not change the exit code
 - When the requirements of a Cargo workspace exclude the version depup selected first, the update row is followed by `↳ Cargo requirements exclude <VERSION> (<REQUIREMENTS>)`, where `<REQUIREMENTS>` lists the conflicting requirements separated by `;`. A dependency held at its current version for this reason is reported as `<NAME> remains at <VERSION>: Cargo requirements exclude ...` even without `--verbose`. JSON adds a `cargo_requirement` object with `candidate` and `requirements` to such an update, and lists the held dependency in `skips` with reason `cargo_requirement` even without `--verbose`. See [Requirements Between Direct Dependencies](ecosystems.md#requirements-between-direct-dependencies)
@@ -222,11 +234,11 @@ A code-2 failure does not stop the run. A failed lookup skips that dependency, a
 
 Final OSV lock verification exits with code 2 when a changed package retains vulnerable pre-run versions alongside new advisory-free versions. Updates remain applied; the warning identifies only the affected pre-run versions and suggests `--install --refresh-lock` for pnpm/Cargo. This differs from permitted severity trade-offs and candidate lookup warnings, which do not change the exit code. The JSON `errors` array retains the warning text.
 
-These lookup problems leave the exit code unchanged:
-
-- A failed `git ls-remote` for a Cargo git dependency (the dependency is skipped)
-- A registry that returns no usable versions (`fetch failed: no versions available`)
-- A missing `mise` command (mise config files are ignored with a warning)
+| Condition that leaves the exit code unchanged | What depup does |
+|---|---|
+| `git ls-remote` fails for a Cargo git dependency | Skips that dependency |
+| The registry returns no usable versions | Reports `fetch failed: no versions available` |
+| The `mise` command is missing | Warns and skips mise config files |
 
 There is no dedicated code for "updates available"; use `--json` to inspect the result in CI.
 
