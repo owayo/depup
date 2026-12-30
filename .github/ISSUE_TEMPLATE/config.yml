@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability privately / 脆弱性を非公開で報告する
+    url: https://github.com/owayo/depup/security/advisories/new
+    about: Keep details out of public issues. / 公開 Issue に詳細を書かず、こちらからお知らせください。
