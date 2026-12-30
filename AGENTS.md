@@ -133,7 +133,7 @@ tests/
 
 ## Development Commands
 
-開発コマンドの入口は `make help` (引数なしの `make` でも表示される)。ツールの版は `mise.toml` が正で、Rust のツールチェーンもここで固定している。各ターゲットは `mise exec --` 経由で固定した版を使う。CI の quality ジョブも `make setup` と `make ci` を呼ぶので、手元の `make ci` は CI と同じ検査になる。
+開発コマンドの入口は `make help` (引数なしの `make` でも表示される)。ツールの版は `mise.toml` が正で、Rust のツールチェーンもここで固定している。各ターゲットは `mise exec --` 経由で固定した版を使う。CI では Ubuntu の `quality` と macOS の `build` で `make setup` と `make ci` を呼ぶ。macOS の検査はビルドと同じランナーで行う（[ADR 0002](docs/adr/0002-macos-ci.md)）。Windows の `build` では `cargo test --locked --no-fail-fast` を直接実行する。
 
 ```bash
 make setup             # ツールチェーン (mise install) と依存の取得

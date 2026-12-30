@@ -3,8 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'README.*.md']
   pull_request:
     branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'README.*.md']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,17 +20,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 検査の中身は Makefile の ci が定義する (fmt-check / clippy / cargo test)。
-  # ここには OS 固有の準備だけを置き、検査コマンドを重ねて書かない
+  # macOS の検査は build の中で行い、ランナーの確保を 1 回にまとめる
   quality:
-    name: Quality (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # make ci を回す OS。Windows には入れない: ランナーの make は MinGW の mingw32-make の写しで、
-        # レシピの POSIX シェル前提 ($$(...)、[ -n ... ] など) の解釈に癖がある。Windows のテストは build で回す
-        os: [ubuntu-latest, macos-latest]
+    name: Quality (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,10 +105,22 @@ jobs:
         if: endsWith(matrix.target, '-linux-musl')
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
 
-      # Windows は quality で make ci を回さないので、配る OS の裏付けとしてここでテストする
+      - name: Show toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: mise ls --current
+
+      - name: Set up (macOS)
+        if: runner.os == 'macOS'
+        run: make setup
+
+      - name: Quality (macOS)
+        if: runner.os == 'macOS'
+        run: make ci
+
+      # Windows ランナーの MinGW 版 make では POSIX シェル用のレシピを扱えないため、Cargo を直接呼ぶ
       - name: Test (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
