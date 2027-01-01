@@ -40,6 +40,10 @@ pub const DEFAULT_CONFIG_CONTENT: &str = r#"# depup global configuration
 # Override per-run with --age <DURATION> or disable with --no-age.
 age = "1w"
 
+# For --submodule-tags only, trust Git dates when there is no GitHub Release.
+# Git dates can be backdated and may predate the push. Disabled by default.
+# submodule_tag_age_fallback = true
+
 # Check candidate versions against the OSV.dev vulnerability database
 # and prefer versions without known vulnerabilities (enabled by default).
 # Requires network access; on API errors depup keeps the original candidate.
@@ -75,7 +79,34 @@ osv_risk_tradeoff = true
 # packages = ["example-org/lib"]
 "#;
 
-/// `~/.config/depup/config.toml` の内容。
+/// 共通設定と実行モード固有の設定を同じ TOML から一度に読み込む。
+/// 共通設定だけを構造体リテラルで作る既存の利用者は [`GlobalConfig`] を引き続き使える。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[non_exhaustive]
+pub struct GlobalConfigFile {
+    #[serde(flatten)]
+    pub common: GlobalConfig,
+    /// サブモジュールのタグに GitHub Release がない場合、Git の日時を使う。
+    #[serde(default, deserialize_with = "deserialize_tag_age_fallback")]
+    pub submodule_tag_age_fallback: bool,
+}
+
+// 型の誤りで共通の age まで既定値に戻さない。
+fn deserialize_tag_age_fallback<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    match toml::Value::deserialize(deserializer)? {
+        toml::Value::Boolean(enabled) => Ok(enabled),
+        _ => {
+            eprintln!(
+                "Warning: submodule_tag_age_fallback must be a boolean. Git date fallback disabled."
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// `~/.config/depup/config.toml` の共通設定。
 ///
 /// 全フィールドはオプショナル。未指定時は組み込みデフォルトが使われる。
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -136,18 +167,71 @@ impl GlobalConfig {
             .join("config.toml")
     }
 
+    /// 既定パスの共通設定を読み込む。ファイルがなければ雛形を生成する。
+    pub fn load() -> Option<Self> {
+        GlobalConfigFile::load().map(|config| config.common)
+    }
+
+    /// ファイルを作らず、既定パスの共通設定を読み込む。
+    pub fn load_existing() -> Option<Self> {
+        GlobalConfigFile::load_existing().map(|config| config.common)
+    }
+
+    /// 指定パスの共通設定を読み込む。ファイルがなければ雛形を生成する。
+    pub fn load_from(path: &Path) -> Option<Self> {
+        GlobalConfigFile::load_from(path).map(|config| config.common)
+    }
+
+    /// 解釈できない値 (`age` / `max_change`) の警告。設定は実行の始めに 1 回だけ読むので、
+    /// 警告も読み込みのとき (進捗の表示の前) に 1 回だけ出す。以前は `age_duration` が
+    /// 呼ばれるたびに警告し、マニフェストの数だけ同じ警告を、進捗バーと混ぜて出していた (#176)
+    fn value_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(raw) = self.age.as_deref()
+            && let Err(error) = parse_duration(raw)
+        {
+            warnings.push(format!(
+                "invalid 'age' value in global config: {raw} ({error})"
+            ));
+        }
+        if let Some(raw) = self.max_change.as_deref()
+            && let Err(error) = ChangeLevel::parse(raw)
+        {
+            warnings.push(format!(
+                "invalid 'max_change' value in global config: {raw} ({error})"
+            ));
+        }
+        warnings
+    }
+
+    /// 設定の `age` を [`Duration`] に変換する。
+    ///
+    /// 未指定 or パース失敗の場合は `None`。警告は読み込みのとき (`load_from`) に 1 回だけ出す。
+    pub fn age_duration(&self) -> Option<Duration> {
+        parse_duration(self.age.as_deref()?).ok()
+    }
+
+    /// 設定の `max_change` を [`ChangeLevel`] に変換する。
+    ///
+    /// 未指定 or パース失敗の場合は `None`。警告は読み込みのとき (`load_from`) に 1 回だけ出す。
+    pub fn max_change_level(&self) -> Option<ChangeLevel> {
+        ChangeLevel::parse(self.max_change.as_deref()?).ok()
+    }
+}
+
+impl GlobalConfigFile {
     /// 既定パスから設定を読み込む。
     ///
     /// ファイルが存在しなければコメント付きの雛形を自動生成してから読み込む
     /// (生成に失敗した場合は警告を出して `None`)。
     /// パース失敗時も警告を出して `None` を返す。
     pub fn load() -> Option<Self> {
-        Self::load_from(&Self::default_path())
+        Self::load_from(&GlobalConfig::default_path())
     }
 
     /// dry-run とロック監査用。既定の設定がなければディレクトリもファイルも作らない。
     pub fn load_existing() -> Option<Self> {
-        let path = Self::default_path();
+        let path = GlobalConfig::default_path();
         if matches!(path.try_exists(), Ok(false)) {
             return None;
         }
@@ -173,7 +257,7 @@ impl GlobalConfig {
     fn read_with_warnings(path: &Path) -> Option<Self> {
         match Self::read_from(path) {
             Ok(config) => {
-                for warning in config.value_warnings() {
+                for warning in config.common.value_warnings() {
                     eprintln!("Warning: {warning}");
                 }
                 Some(config)
@@ -183,28 +267,6 @@ impl GlobalConfig {
                 None
             }
         }
-    }
-
-    /// 解釈できない値 (`age` / `max_change`) の警告。設定は実行の始めに 1 回だけ読むので、
-    /// 警告も読み込みのとき (進捗の表示の前) に 1 回だけ出す。以前は `age_duration` が
-    /// 呼ばれるたびに警告し、マニフェストの数だけ同じ警告を、進捗バーと混ぜて出していた (#176)
-    fn value_warnings(&self) -> Vec<String> {
-        let mut warnings = Vec::new();
-        if let Some(raw) = self.age.as_deref()
-            && let Err(error) = parse_duration(raw)
-        {
-            warnings.push(format!(
-                "invalid 'age' value in global config: {raw} ({error})"
-            ));
-        }
-        if let Some(raw) = self.max_change.as_deref()
-            && let Err(error) = ChangeLevel::parse(raw)
-        {
-            warnings.push(format!(
-                "invalid 'max_change' value in global config: {raw} ({error})"
-            ));
-        }
-        warnings
     }
 
     /// 設定ファイルを読んで解釈する。読めない・UTF-8 でない・TOML として解釈できないときは、
@@ -222,26 +284,12 @@ impl GlobalConfig {
                 path.display()
             )
         })?;
-        toml::from_str::<GlobalConfig>(&content).map_err(|error| {
+        toml::from_str::<Self>(&content).map_err(|error| {
             format!(
                 "failed to parse global config '{}': {error}",
                 path.display()
             )
         })
-    }
-
-    /// 設定の `age` を [`Duration`] に変換する。
-    ///
-    /// 未指定 or パース失敗の場合は `None`。警告は読み込みのとき (`load_from`) に 1 回だけ出す。
-    pub fn age_duration(&self) -> Option<Duration> {
-        parse_duration(self.age.as_deref()?).ok()
-    }
-
-    /// 設定の `max_change` を [`ChangeLevel`] に変換する。
-    ///
-    /// 未指定 or パース失敗の場合は `None`。警告は読み込みのとき (`load_from`) に 1 回だけ出す。
-    pub fn max_change_level(&self) -> Option<ChangeLevel> {
-        ChangeLevel::parse(self.max_change.as_deref()?).ok()
     }
 }
 
@@ -308,15 +356,17 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         std::fs::write(&path, utf16).unwrap();
-        let error = super::GlobalConfig::read_from(&path).err().unwrap();
+        let error = super::GlobalConfigFile::read_from(&path).err().unwrap();
         assert!(error.contains("not UTF-8"), "{error}");
         // 読み込みに失敗したとき (ディレクトリを指すなど)
-        let error = super::GlobalConfig::read_from(dir.path()).err().unwrap();
+        let error = super::GlobalConfigFile::read_from(dir.path())
+            .err()
+            .unwrap();
         assert!(error.starts_with("failed to read global config"), "{error}");
         // 同じ内容の UTF-8 (BOM 付き) は読める
         std::fs::write(&path, "\u{feff}age = \"2w\"\r\n").unwrap();
-        let config = super::GlobalConfig::read_from(&path).unwrap();
-        assert_eq!(config.age.as_deref(), Some("2w"));
+        let config = super::GlobalConfigFile::read_from(&path).unwrap();
+        assert_eq!(config.common.age.as_deref(), Some("2w"));
     }
 
     #[test]
@@ -405,9 +455,29 @@ mod tests {
     }
 
     #[test]
+    fn submodule_tag_age_preserves_common_settings() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        for (raw, enabled) in [("true", true), ("false", false), ("'true'", false)] {
+            std::fs::write(&path, format!(
+                "age = '3w'\nosv = false\nsubmodule_tag_age_fallback = {raw}\n[age_exempt]\ngithub = ['Example-dev']\n"
+            )).unwrap();
+            let file = GlobalConfigFile::load_from(&path).unwrap();
+            assert_eq!(file.submodule_tag_age_fallback, enabled);
+            assert_eq!(file.common.age.as_deref(), Some("3w"));
+            assert_eq!(file.common.osv, Some(false));
+            assert_eq!(file.common.age_exempt.github, ["example-dev"]);
+            let legacy = GlobalConfig::load_from(&path).unwrap();
+            assert_eq!(legacy.age_duration(), file.common.age_duration());
+        }
+    }
+
+    #[test]
     fn test_default_template_parses_cleanly() {
-        // 自動生成テンプレートが GlobalConfig としてパース可能であることを保証
-        let cfg: GlobalConfig = toml::from_str(DEFAULT_CONFIG_CONTENT).unwrap();
+        // 自動生成テンプレートが GlobalConfigFile としてパース可能であることを保証
+        let file: GlobalConfigFile = toml::from_str(DEFAULT_CONFIG_CONTENT).unwrap();
+        assert!(!file.submodule_tag_age_fallback);
+        let cfg = file.common;
         assert_eq!(cfg.age.as_deref(), Some("1w"));
         assert_eq!(
             cfg.osv,

@@ -1,4 +1,5 @@
-//! Git の待機期間には GitHub の Release 公開日時か署名の検証日時を必須とする。
+//! Git の待機期間には、サブモジュールのタグで明示した場合を除き、
+//! GitHub の Release 公開日時か署名の検証日時を必須とする。
 //! 取得した日時だけを共有し、例外と境界は利用するプロジェクトごとに判定する。
 use super::{GitRemote, GitRemoteSnapshot, is_allowed_git_url};
 use crate::registry::{GitHubTagsAdapter, is_valid_registry_id_segment, owners};
@@ -9,6 +10,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 type Date = DateTime<Utc>;
 type Entry = Arc<OnceCell<Option<Date>>>;
+const NO_FALLBACK: Option<std::future::Ready<Option<Date>>> = None;
 #[derive(Clone, Default)]
 pub(super) struct Dates(Arc<Mutex<HashMap<Target, Entry>>>);
 
@@ -20,11 +22,23 @@ pub(crate) enum GitAge {
     Unknown,
 }
 
+impl GitAge {
+    fn from_date(date: Option<Date>, cutoff: Date) -> Self {
+        match date {
+            Some(date) if date <= cutoff => Self::Eligible(date),
+            Some(date) => Self::TooNew(date),
+            None => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct Target {
     url: String,
     sha: String,
     tag: Option<String>,
+    // Git 日時を許可した結果は通常の判定や同一コミットへのタグの打ち直しに流用しない。
+    fallback_object: Option<String>,
 }
 
 /// URL を正規化して別のホストやパスの許可を流用しない。
@@ -97,13 +111,28 @@ impl GitRemote {
         snapshot: &GitRemoteSnapshot,
         name: &str,
     ) -> GitAge {
+        self.tag_age_with_fallback(github, rules, cutoff, snapshot, name, NO_FALLBACK)
+            .await
+    }
+
+    /// GitHub は API で日時を取得する。他の取得元だけ、例外の照合後に Git を起動する。
+    pub(crate) async fn tag_age_with_fallback(
+        &self,
+        github: &GitHubTagsAdapter,
+        rules: &AgeExemptions,
+        cutoff: Date,
+        snapshot: &GitRemoteSnapshot,
+        name: &str,
+        fallback: Option<impl Future<Output = Option<Date>>>,
+    ) -> GitAge {
         let target = GitObject {
             url: &snapshot.url,
             sha: snapshot.refs.tag_commit(name).unwrap_or_default(),
             tag: Some(name),
             tag_object: snapshot.refs.tags.get(name).map(String::as_str),
         };
-        self.evaluate_age(github, rules, cutoff, target).await
+        self.evaluate_age(github, rules, cutoff, target, fallback)
+            .await
     }
 
     pub(crate) async fn age(
@@ -121,7 +150,8 @@ impl GitRemote {
             tag,
             tag_object: None,
         };
-        self.evaluate_age(github, rules, cutoff, target).await
+        self.evaluate_age(github, rules, cutoff, target, NO_FALLBACK)
+            .await
     }
 
     async fn evaluate_age(
@@ -130,6 +160,7 @@ impl GitRemote {
         rules: &AgeExemptions,
         cutoff: Date,
         input: GitObject<'_>,
+        fallback: Option<impl Future<Output = Option<Date>>>,
     ) -> GitAge {
         let GitObject {
             url,
@@ -161,14 +192,20 @@ impl GitRemote {
         if let Some(evidence) = rules.package_or_owner(source, name, version) {
             return GitAge::Exempt(evidence);
         }
-        // Git 自体に記録された日時は作成者が指定できる。ほかのホストは明示例外だけ。
-        let Some(repo) = repo else {
+        if fallback.is_some() && !tag_object.is_some_and(full_sha) {
             return GitAge::Unknown;
+        }
+        let Some(repo) = repo else {
+            return match fallback {
+                Some(fetch) => GitAge::from_date(fetch.await, cutoff),
+                None => GitAge::Unknown,
+            };
         };
         let target = Target {
             url: url.to_owned(),
             sha,
             tag: tag.map(str::to_owned),
+            fallback_object: tag_object.filter(|_| fallback.is_some()).map(str::to_owned),
         };
         let entry = self
             .dates
@@ -199,14 +236,12 @@ impl GitRemote {
                 } else {
                     None
                 };
-                github.git_date(&repo, &target.sha, tag).await
+                github
+                    .git_date(&repo, &target.sha, tag, fallback.is_some())
+                    .await
             })
             .await;
-        match *date {
-            Some(date) if date <= cutoff => GitAge::Eligible(date),
-            Some(date) => GitAge::TooNew(date),
-            None => GitAge::Unknown,
-        }
+        GitAge::from_date(*date, cutoff)
     }
 }
 
@@ -319,41 +354,118 @@ mod tests {
         );
 
         let date = |month| format!("2025-{month:02}-01T00:00:00Z").parse::<Date>().ok();
-        assert_eq!(api.git_date("example/lib", SHA, None).await, None);
+        assert_eq!(api.git_date("example/lib", SHA, None, false).await, None);
         assert_eq!(
-            api.git_date("example/lib", SHA, Some(("v0.1.0", SHA)))
+            api.git_date("example/lib", SHA, Some(("v0.1.0", SHA)), false)
                 .await,
             None
         );
         assert_eq!(
-            api.git_date("example/lib", SHA, Some(("v0.1.0", TAG)))
+            api.git_date("example/lib", SHA, Some(("v0.1.0", TAG)), false)
                 .await,
             None
         );
         assert_eq!(
-            api.git_date("example/lib", SHA, Some(("v1.1.0", SHA)))
+            api.git_date("example/lib", SHA, Some(("v1.1.0", SHA)), false)
                 .await,
             date(1)
         );
         assert_eq!(
-            api.git_date("example/lib", SHA, Some(("v1.1.0", TAG)))
+            api.git_date("example/lib", SHA, Some(("v1.1.0", TAG)), false)
                 .await,
             date(2)
         );
         assert_eq!(
-            api.git_date("example/lib", SHA, Some(("v1.0.0", TAG)))
+            api.git_date("example/lib", SHA, Some(("v1.0.0", TAG)), false)
                 .await,
             date(3)
         );
         assert_eq!(
-            api.git_date("example/lib", SHA, Some(("v2.0.0", TAG)))
+            api.git_date("example/lib", SHA, Some(("v2.0.0", TAG)), false)
                 .await,
             None
         );
         assert_eq!(
-            api.git_date("example/lib", SHA, Some(("v1.0.0", &"c".repeat(40))))
+            api.git_date("example/lib", SHA, Some(("v1.0.0", &"c".repeat(40))), false)
                 .await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn submodule_fallback_only_accepts_missing_releases_and_isolates_cached_dates() {
+        let api = GitHubTagsAdapter::for_test(serve_routes(vec![
+            (
+                "/repos/example/lib/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                OK,
+                r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"committer":{"date":"2025-01-01T00:00:00Z"}}}"#,
+            ),
+            (
+                "/repos/example/lib/git/tags/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                OK,
+                r#"{"object":{"type":"commit","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"tagger":{"date":"2025-02-01T00:00:00Z"}}"#,
+            ),
+            (
+                "/repos/example/lib/releases/tags/v2.0.0",
+                OK,
+                r#"{"published_at":"2025-03-01T00:00:00Z"}"#,
+            ),
+            (
+                "/repos/example/lib/releases/tags/v3.0.0",
+                OK,
+                r#"{"published_at":null}"#,
+            ),
+            (
+                "/repos/example/lib/releases/tags/v4.0.0",
+                OK,
+                r#"{"draft":true,"published_at":"2024-01-01T00:00:00Z"}"#,
+            ),
+            (
+                "/repos/example/lib/releases/tags/v5.0.0",
+                "403 Forbidden\r\n",
+                "",
+            ),
+            (
+                "/repos/example/lib/releases/tags/v6.0.0",
+                OK,
+                r#"{"published_at":"invalid"}"#,
+            ),
+        ]));
+        let remote = GitRemote::new();
+        let rules = AgeExemptions::default();
+        let january: Date = "2025-01-01T00:00:00Z".parse().unwrap();
+        let february: Date = "2025-02-01T00:00:00Z".parse().unwrap();
+        let march: Date = "2025-03-01T00:00:00Z".parse().unwrap();
+        let mut snapshot = GitRemoteSnapshot::new(URL, Default::default());
+        for major in 1..=6 {
+            snapshot
+                .refs
+                .tags
+                .insert(format!("v{major}.0.0"), SHA.into());
+        }
+        // GitHub での認証失敗や不完全な応答を Git コマンドで補ってはならない。
+        let fallback = || Some(async { panic!("unexpected Git fetch") });
+        let check =
+            |name| remote.tag_age_with_fallback(&api, &rules, january, &snapshot, name, fallback());
+        assert_eq!(check("v1.0.0").await, GitAge::Eligible(january));
+        assert_eq!(check("v2.0.0").await, GitAge::TooNew(march));
+        for tag in ["v3.0.0", "v4.0.0", "v5.0.0", "v6.0.0"] {
+            assert_eq!(check(tag).await, GitAge::Unknown, "{tag}");
+        }
+        assert_eq!(
+            remote
+                .tag_age(&api, &rules, january, &snapshot, "v1.0.0")
+                .await,
+            GitAge::Unknown
+        );
+        // 同じ名前、同じコミットでも、あとで注釈を付けたらその日時を確認し直す。
+        snapshot.refs.tags.insert("v1.0.0".into(), TAG.into());
+        snapshot.refs.tags.insert("v1.0.0^{}".into(), SHA.into());
+        assert_eq!(
+            remote
+                .tag_age_with_fallback(&api, &rules, january, &snapshot, "v1.0.0", fallback())
+                .await,
+            GitAge::TooNew(february)
         );
     }
 

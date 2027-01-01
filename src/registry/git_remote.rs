@@ -107,6 +107,16 @@ pub(crate) struct GitRemoteSnapshot {
     pub(crate) stable_tags: OnceLock<Vec<String>>,
 }
 
+impl GitRemoteSnapshot {
+    pub(crate) fn new(url: &str, refs: GitRemoteRefs) -> Self {
+        Self {
+            url: url.to_owned(),
+            refs,
+            stable_tags: OnceLock::new(),
+        }
+    }
+}
+
 type CachedRemote = Arc<OnceCell<Result<Arc<GitRemoteSnapshot>, GitRemoteError>>>;
 
 /// URL 単位でキャッシュする `git ls-remote` クライアント
@@ -161,13 +171,7 @@ impl GitRemote {
         };
         // 失敗も同じ実行内で共有する。別 URL の取得やタグの整列中はマップをロックしない。
         entry
-            .get_or_init(|| async {
-                Ok(Arc::new(GitRemoteSnapshot {
-                    url: url.to_owned(),
-                    refs: fetch().await?,
-                    stable_tags: OnceLock::new(),
-                }))
-            })
+            .get_or_init(|| async { Ok(Arc::new(GitRemoteSnapshot::new(url, fetch().await?))) })
             .await
             .clone()
     }

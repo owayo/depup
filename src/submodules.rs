@@ -1,10 +1,10 @@
 //! Git サブモジュールの作業ツリーを、親リポジトリの gitlink を基準に更新する。
 
 use crate::cli::CliArgs;
-use crate::domain::{ChangeLevel, SubmoduleOutcome, SubmoduleResult, UpdateSummary, cutoff_from};
+use crate::domain::{ChangeLevel, SubmoduleOutcome, SubmoduleResult, UpdateSummary};
 use crate::orchestrator::{OrchestratorError, OrchestratorResult};
 use crate::registry::{
-    GitAge, GitHubTagsAdapter, GitRemote, GitRemoteRefs, parse_ls_remote_output,
+    GitAge, GitHubTagsAdapter, GitRemote, GitRemoteRefs, GitRemoteSnapshot, parse_ls_remote_output,
 };
 use crate::update::{UpdateFilter, compare_semver_versions};
 use anyhow::{Context, Result, bail, ensure};
@@ -16,40 +16,33 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 use tokio::process::Command;
 
-struct Policy<'a> {
-    filter: &'a UpdateFilter,
-    cutoff: Option<DateTime<Utc>>,
-    git: &'a GitRemote,
-    github: &'a GitHubTagsAdapter,
+mod tag_date;
+
+pub(crate) struct SubmoduleUpdater<'a> {
+    pub(crate) filter: &'a UpdateFilter,
+    pub(crate) cutoff: Option<DateTime<Utc>>,
+    pub(crate) git: &'a GitRemote,
+    pub(crate) github: &'a GitHubTagsAdapter,
+    pub(crate) tag_age_fallback: bool,
 }
 
-pub(crate) async fn run(
-    args: &CliArgs,
-    filter: &UpdateFilter,
-    now: DateTime<Utc>,
-    git: &GitRemote,
-    github: &GitHubTagsAdapter,
-) -> OrchestratorResult {
-    let policy = Policy {
-        filter,
-        cutoff: filter.min_age.and_then(|age| cutoff_from(now, age)),
-        git,
-        github,
-    };
-    let mut summary = UpdateSummary::new(args.dry_run);
-    let mut errors = Vec::new();
-    let mut results = Vec::new();
-    if let Err(error) = update_submodules(args, &policy, &mut results).await {
-        errors.push(OrchestratorError::ManifestDetectionError(format!(
-            "{}: {error:#}",
-            args.path.display()
-        )));
-    }
-    summary.submodules = Some(results);
-    OrchestratorResult {
-        summary,
-        write_results: Vec::new(),
-        errors,
+impl SubmoduleUpdater<'_> {
+    pub(crate) async fn run(&self, args: &CliArgs) -> OrchestratorResult {
+        let mut summary = UpdateSummary::new(args.dry_run);
+        let mut errors = Vec::new();
+        let mut results = Vec::new();
+        if let Err(error) = update_submodules(args, self, &mut results).await {
+            errors.push(OrchestratorError::ManifestDetectionError(format!(
+                "{}: {error:#}",
+                args.path.display()
+            )));
+        }
+        summary.submodules = Some(results);
+        OrchestratorResult {
+            summary,
+            write_results: Vec::new(),
+            errors,
+        }
     }
 }
 
@@ -58,7 +51,7 @@ const PROBE_CONCURRENCY: usize = 4;
 
 async fn update_submodules(
     args: &CliArgs,
-    policy: &Policy<'_>,
+    policy: &SubmoduleUpdater<'_>,
     results: &mut Vec<SubmoduleResult>,
 ) -> Result<()> {
     let scope = args.path.canonicalize()?;
@@ -358,7 +351,7 @@ async fn prepare(
     key: &str,
     path: &str,
     args: &CliArgs,
-    policy: &Policy<'_>,
+    policy: &SubmoduleUpdater<'_>,
 ) -> Result<Check<Plan>> {
     let source = match inspect(root, key, path, args.submodule_tags).await? {
         Check::Ready(source) => source,
@@ -366,17 +359,17 @@ async fn prepare(
     };
     let dir = root.join(path);
     let remote = &source.remote.name;
-    let candidates = if let Some(reference) = &source.branch {
-        vec![branch_target(&dir, remote, reference.clone()).await?]
+    let (candidates, snapshot) = if let Some(reference) = &source.branch {
+        (
+            vec![branch_target(&dir, remote, reference.clone()).await?],
+            None,
+        )
     } else {
         // --refs は付けない。注釈付きタグの指すコミットは ^{} の行にある。
         let output = git(&dir, &["ls-remote", "--tags", "--", remote]).await?;
-        match tag_targets(
-            &parse_ls_remote_output(&output),
-            &source.from,
-            args.max_change,
-        ) {
-            Ok(tags) => tags,
+        let refs = parse_ls_remote_output(&output);
+        match tag_targets(&refs, &source.from, args.max_change) {
+            Ok(tags) => (tags, Some(GitRemoteSnapshot::new(&source.remote.url, refs))),
             Err(reason) => return Ok(Check::Skipped(reason)),
         }
     };
@@ -397,19 +390,38 @@ async fn prepare(
             if index == TAG_DATE_LIMIT {
                 return Ok(Check::Skipped("age check stopped at the tag lookup limit"));
             }
-            let tag = candidate.reference.strip_prefix("refs/tags/");
-            match policy
-                .git
-                .age(
-                    policy.github,
-                    &policy.filter.age_exempt,
-                    cutoff,
-                    &source.remote.url,
-                    &candidate.commit,
-                    tag,
-                )
-                .await
-            {
+            let rules = &policy.filter.age_exempt;
+            let age = if let Some(snapshot) = &snapshot {
+                let name = candidate
+                    .reference
+                    .strip_prefix("refs/tags/")
+                    .context("invalid tag reference")?;
+                let fallback = policy.tag_age_fallback.then(|| {
+                    tag_date::fetch(
+                        &dir,
+                        &source.remote.url,
+                        &candidate,
+                        snapshot.refs.tags.get(name),
+                    )
+                });
+                policy
+                    .git
+                    .tag_age_with_fallback(policy.github, rules, cutoff, snapshot, name, fallback)
+                    .await
+            } else {
+                policy
+                    .git
+                    .age(
+                        policy.github,
+                        rules,
+                        cutoff,
+                        &source.remote.url,
+                        &candidate.commit,
+                        None,
+                    )
+                    .await
+            };
+            match age {
                 GitAge::Eligible(_) | GitAge::Exempt(_) => {}
                 GitAge::TooNew(_) => continue,
                 GitAge::Unknown => {
@@ -786,6 +798,12 @@ fn check_git_status(output: &Output, args: &[&str]) -> Result<()> {
 }
 
 async fn git_output(dir: &Path, args: &[&str]) -> Result<Output> {
+    git_output_in(dir, args, None).await
+}
+
+// 日時確認の fetch だけ一時リポジトリに向ける。SSH コマンドの作業ディレクトリや
+// サブモジュール側で設定した core.sshCommand は通常の fetch と同じものを使う。
+async fn git_output_in(dir: &Path, args: &[&str], probe: Option<(&Path, &str)>) -> Result<Output> {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
@@ -795,7 +813,6 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<Output> {
             "-c",
             "protocol.ext.allow=never",
         ])
-        .args(args)
         // Git hook などから呼ばれても、親の index やオブジェクトを子のコマンドで使わない。
         .env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")
@@ -810,6 +827,13 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<Output> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    if let Some((repo, url)) = probe {
+        command
+            .env("GIT_DIR", repo)
+            .env("DEPUP_PROBE_URL", url)
+            .arg("--config-env=remote.origin.url=DEPUP_PROBE_URL");
+    }
+    command.args(args);
     if matches!(args[0], "fetch" | "ls-remote") {
         let override_ssh =
             Box::pin(git_output(dir, &["config", "--get", "core.sshCommand"])).await?;
@@ -819,6 +843,12 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<Output> {
             override_ssh.status.success() && !override_ssh.stdout.trim_ascii().is_empty(),
         ) {
             command.env("GIT_SSH_COMMAND", ssh);
+        } else if probe.is_some()
+            && override_ssh.status.success()
+            && std::env::var_os("GIT_SSH_COMMAND").is_none()
+        {
+            let ssh = String::from_utf8(override_ssh.stdout)?;
+            command.env("GIT_SSH_COMMAND", ssh.trim_end_matches(['\r', '\n']));
         }
     }
     if !matches!(args[0], "checkout" | "fetch") {

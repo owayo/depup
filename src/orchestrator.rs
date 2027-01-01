@@ -17,7 +17,7 @@ use crate::domain::{
     Dependency, GitReference, Language, ManifestUpdateResult, SkipReason, UpdateResult,
     UpdateSummary,
 };
-use crate::global_config::GlobalConfig;
+use crate::global_config::{GlobalConfig, GlobalConfigFile};
 
 mod age;
 mod cargo_requirements;
@@ -218,6 +218,7 @@ pub struct Orchestrator {
     osv_checker: Option<OsvChecker>,
     /// グローバル設定 (~/.config/depup/config.toml)
     global_config: Option<GlobalConfig>,
+    submodule_tag_age_fallback: bool,
 }
 
 /// オーケストレータの実行結果
@@ -460,15 +461,27 @@ impl Orchestrator {
             git_remote: GitRemote::new(),
             osv_checker,
             global_config: None,
+            submodule_tag_age_fallback: false,
         })
     }
 
     /// グローバル設定をセットする (CLI > プロジェクト設定 の解決に使う)
-    pub fn with_global_config(mut self, mut config: Option<GlobalConfig>) -> Self {
-        if let Some(config) = &mut config {
-            config.age_exempt.verified = Default::default();
-        }
-        self.global_config = config;
+    pub fn with_global_config(self, config: Option<GlobalConfig>) -> Self {
+        self.with_config_file(config.map(|common| GlobalConfigFile {
+            common,
+            ..Default::default()
+        }))
+    }
+
+    /// モード固有の設定を含むグローバル設定ファイルを適用する。
+    pub fn with_config_file(mut self, config: Option<GlobalConfigFile>) -> Self {
+        self.submodule_tag_age_fallback = config
+            .as_ref()
+            .is_some_and(|c| c.submodule_tag_age_fallback);
+        self.global_config = config.map(|mut file| {
+            file.common.age_exempt.verified = Default::default();
+            file.common
+        });
         self
     }
 
@@ -774,13 +787,14 @@ impl Orchestrator {
             }
             let github = GitHubTagsAdapter::new(self.client.clone());
             if self.args.submodules {
-                return crate::submodules::run(
-                    &self.args,
-                    &filter,
-                    self.evaluated_at,
-                    &self.git_remote,
-                    &github,
-                )
+                return crate::submodules::SubmoduleUpdater {
+                    filter: &filter,
+                    cutoff: resolved.policy.cutoff(),
+                    git: &self.git_remote,
+                    github: &github,
+                    tag_age_fallback: self.submodule_tag_age_fallback,
+                }
+                .run(&self.args)
                 .await;
             }
             let hub = crate::registry::docker_hub::DockerHub::new(&self.client);

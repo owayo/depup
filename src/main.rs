@@ -13,7 +13,7 @@ use clap::Parser;
 use depup::cli::CliArgs;
 use depup::config::DepupConfig;
 use depup::domain::ReferenceOutcome;
-use depup::global_config::{GlobalConfig, resolve_max_change, resolve_osv};
+use depup::global_config::{GlobalConfigFile, resolve_max_change, resolve_osv};
 use depup::install::InstallPlan;
 use depup::orchestrator::Orchestrator;
 use depup::output::{OutputConfig, create_formatter};
@@ -72,11 +72,12 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
 
     // グローバル設定 (~/.config/depup/config.toml) を読み込み、
     // CLI > config > 組み込みデフォルトの優先順位で age / osv を確定する。
-    let global_config = if args.dry_run || args.audit_lock {
-        GlobalConfig::load_existing()
+    let config_file = if args.dry_run || args.audit_lock {
+        GlobalConfigFile::load_existing()
     } else {
-        GlobalConfig::load()
+        GlobalConfigFile::load()
     };
+    let global_config = config_file.as_ref().map(|config| &config.common);
     // age はプロジェクト設定 (pnpm/bun の minimumReleaseAge) と統合判定するため
     // orchestrator 側の build_filter で最終解決する。main では生の CLI 値を保持。
     if args.submodules {
@@ -98,10 +99,10 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     }
     args.osv = !args.submodules
         && !args.github_actions
-        && resolve_osv(args.osv, args.no_osv, global_config.as_ref());
+        && resolve_osv(args.osv, args.no_osv, global_config);
     // プロジェクトごとの mise の更新幅に適用するため、CLI の明示指定を保持する。
     let orchestrator_args = args.clone();
-    args.max_change = resolve_max_change(args.max_change, global_config.as_ref());
+    args.max_change = resolve_max_change(args.max_change, global_config);
     args.validate_refresh_lock().map_err(anyhow::Error::msg)?;
 
     // verbose モードではバージョン情報を表示
@@ -136,7 +137,7 @@ async fn run(args: CliArgs) -> anyhow::Result<ExitCode> {
     };
 
     // オーケストレーターを作成 (global_config を渡して age 解決に利用)
-    let orchestrator = Orchestrator::new(orchestrator_args)?.with_global_config(global_config);
+    let orchestrator = Orchestrator::new(orchestrator_args)?.with_config_file(config_file);
 
     if args.audit_lock {
         let dirs = monorepo_config.map_or_else(

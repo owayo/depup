@@ -22,6 +22,10 @@
 # 実行ごとに --age <DURATION> で上書き、または --no-age で無効化できます。
 age = "1w"
 
+# --submodule-tags で GitHub Release がないときに Git の日時を使います。
+# Git の日時は過去に設定でき、push より前の場合もあります。既定では無効です。
+# submodule_tag_age_fallback = true
+
 # 更新候補を OSV.dev の脆弱性データベースで照会し、
 # 既知の脆弱性がない版を優先します（デフォルトで有効）。
 # ネットワーク接続が必要です。API エラー時は元の候補を採用します。
@@ -56,6 +60,20 @@ osv_risk_tradeoff = true
 既存の設定ファイルに `osv_risk_tradeoff` がなくても、脆弱性を修正する更新は、脆弱性が残る場合も条件付きで許可します。件数の数え方と比較基準は「[脆弱性チェック](usage.ja.md#脆弱性チェックosvdev)」を参照してください。
 
 [GitHub Actions](ecosystems.ja.md#github-actions) にもグローバル設定の `patch` 制限が適用されます。メジャー更新を許可するときは、コマンドラインで `--max-change major` を指定してください。ワークフローの参照には公開者による age の例外を適用しません。
+
+### GitHub Release がないサブモジュールのタグ
+
+GitHub Release がない[サブモジュールのタグ](ecosystems.ja.md#git-サブモジュール)に Git の日時を使うには、`~/.config/depup/config.toml` の**最初のテーブルより前**に次の行を追加します。
+
+```toml
+submodule_tag_age_fallback = true
+```
+
+既定は `false` です。すべてのプロジェクトの `--submodules --submodule-tags` に適用されます。待機期間の長さは変わりません。ブランチの追跡、Cargo の Git 依存、Swift、GitHub Actions には影響しません。
+
+Git の日時は作成者が過去に設定できます。古いコミットに今日付けた軽量タグが、すぐに更新対象になることもあります。これらの日時を信頼できる場合にだけ有効にしてください。
+
+型を間違えて `"true"` のような文字列を指定すると、警告を出してこのオプションだけを無効にします。Rust からこの設定を使う場合は、`GlobalConfigFile::load()` の戻り値を `Orchestrator::with_config_file` に渡します。従来の `GlobalConfig` は共通設定だけを扱います。
 
 ## 確認済みの公開者による age の例外
 

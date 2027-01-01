@@ -84,7 +84,7 @@ src/
     github_tags.rs   - GitHub Tags (Swift と GitHub Actions の一覧取得・日付検証。Actions は公開日とコミット日時の両方を確認)
     docker_hub.rs    - GitHub Actions のジョブ・サービスで使う公開イメージ。sites.rs が container 短縮形と container.image、services.<name>.image を拾う。タグ全体の digest と tag_last_pushed を同じ応答から取得し、初回・再更新ともプロジェクトの age を適用する。GitHub の認証情報と age の例外は使わない (#273)
     git_remote.rs    - git ls-remote で branch/tag/HEAD を取得 (Rust git 依存向け)
-    git_remote/age.rs - Cargo の Git 依存とサブモジュールの待機期間と例外を照合。GitHub のタグは Release の公開日、タグなしのコミットは署名の検証日時も確認する。orchestrator/git.rs が候補選択と install 後の最終 lock 監査で共用
+    git_remote/age.rs - Cargo の Git 依存とサブモジュールの待機期間と例外を照合。GitHub のタグは Release の公開日、タグなしのコミットは署名の検証日時も確認する。グローバル設定の submodule_tag_age_fallback はサブモジュールのタグ専用。GitHub の Release 照会が 404 のときと、ほかの取得元で submodules/tag_date.rs が一時リポジトリで ID を照合できたときに Git の日時を使う。orchestrator/git.rs の候補選択と install 後の最終 lock 監査には適用しない
     mise_registry.rs - mise ls-remote --json でツールのバージョン一覧を取得
   update/
     filter.rs        - フィルタ設定

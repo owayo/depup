@@ -543,13 +543,14 @@ impl GitHubTagsAdapter {
             .map_err(|e| self.invalid_response(package, format!("failed to parse JSON: {e}")))
     }
 
-    /// Cargo Git のタグには Release の公開日、タグなしのコミットには GitHub が
-    /// 署名を検証した日時が必要。Git 自体の日時は待機期間を延ばす側にだけ使う。
+    /// タグには原則 Release の公開日、タグなしのコミットには署名の検証日時が必要。
+    /// サブモジュールで明示的に許可した場合だけ、Release の 404 を許容する。
     pub(super) async fn git_date(
         &self,
         repo: &str,
         sha: &str,
         tag: Option<(&str, &str)>,
+        allow_missing_release: bool,
     ) -> Option<DateTime<Utc>> {
         #[derive(Deserialize)]
         struct Commit {
@@ -588,7 +589,18 @@ impl GitHubTagsAdapter {
         };
         let mut url = reqwest::Url::parse(&self.repo_url(repo, "releases/tags")).ok()?;
         url.path_segments_mut().ok()?.push(name);
-        latest = latest.max(self.published_at(repo, url.as_str()).await.ok()??);
+        // published_at() は下書きや公開日時の欠落も None にするため、404 と区別する。
+        match self
+            .get_json::<GitHubRelease>(url.as_str(), repo)
+            .await
+            .ok()?
+        {
+            Some(release) if !release.draft => {
+                latest = latest.max(self.parse_date(repo, &release.published_at?).ok()?);
+            }
+            None if allow_missing_release => {}
+            _ => return None,
+        }
         if object != commit.sha {
             let annotation = self
                 .get_json::<GitHubTagObject>(

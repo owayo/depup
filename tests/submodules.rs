@@ -12,7 +12,15 @@ const SUBMODULE: &str = "third_party/test module";
 const OTHER: &str = "vendor/other";
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    git_at(dir, args, None)
+}
+
+fn git_at(dir: &Path, args: &[&str], date: Option<&str>) -> String {
+    let mut command = Command::new("git");
+    if let Some(date) = date {
+        command.env("GIT_COMMITTER_DATE", date);
+    }
+    let output = command
         .current_dir(dir)
         .args([
             "-c",
@@ -803,6 +811,94 @@ async fn branch_uses_default_global_and_exempt_age_policies() {
             outcome => panic!("{config}: {outcome:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn tag_age_fallback_respects_git_dates_and_keeps_dry_run_read_only() {
+    use clap::Parser;
+    use depup::cli::CliArgs;
+    use depup::domain::SubmoduleOutcome;
+    use depup::orchestrator::Orchestrator;
+
+    let fixture = Fixture::new();
+    let upstream = &fixture.upstream;
+    let dir = fixture.parent.join(SUBMODULE);
+    let old = Some("2020-01-01T00:00:00Z");
+    let future = Some("2099-01-01T00:00:00Z");
+    git_at(upstream, &["commit", "--amend", "--no-edit"], old);
+    let eligible = git(upstream, &["rev-parse", "HEAD"]);
+    git(upstream, &["tag", "v1.0.0"]);
+    git_at(
+        upstream,
+        &["tag", "-a", "v1.1.0", "-m", "Recent tag"],
+        future,
+    );
+
+    let run = async |config: &str, tags: bool, preview: bool| {
+        let mut args = CliArgs::parse_from(["depup", "--submodules", "--only", SUBMODULE]);
+        args.submodule_tags = tags;
+        args.dry_run = preview;
+        args.path = fixture.parent.clone();
+        let result = Orchestrator::new(args)
+            .unwrap()
+            .with_config_file(Some(toml::from_str(config).unwrap()))
+            .run()
+            .await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.summary.submodules.unwrap().remove(0).outcome
+    };
+    let enabled = "submodule_tag_age_fallback = true";
+    for (config, tags) in [
+        ("", true),
+        ("submodule_tag_age_fallback = false", true),
+        (enabled, false),
+    ] {
+        let outcome = run(config, tags, true).await;
+        assert!(
+            matches!(outcome, SubmoduleOutcome::Skipped { ref reason } if reason.contains("age")),
+            "{outcome:?}"
+        );
+    }
+    // 新しい注釈の付いたタグを飛ばし、軽量タグではコミット日時を使う。
+    let preview = run(enabled, true, true).await;
+    assert!(
+        matches!(&preview, SubmoduleOutcome::Updated { reference, to, .. }
+            if reference == "refs/tags/v1.0.0" && *to == eligible),
+        "{preview:?}"
+    );
+    assert_eq!(fixture.head(SUBMODULE), fixture.old);
+    assert_eq!(git(&dir, &["tag"]), "");
+    assert!(
+        !Command::new("git")
+            .current_dir(&dir)
+            .args(["cat-file", "-e", &eligible])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 古い注釈でもコミットが新しければ不可。両方が古いタグだけを採用する。
+    git_at(upstream, &["tag", "-a", "v1.2.0", "-m", "Old tag"], old);
+    git_at(
+        upstream,
+        &["commit", "--allow-empty", "-m", "Future commit"],
+        future,
+    );
+    git_at(
+        upstream,
+        &["tag", "-a", "v1.3.0", "-m", "Old annotation"],
+        old,
+    );
+    git(upstream, &["tag", "v1.4.0"]);
+    let applied = run(enabled, true, false).await;
+    assert!(
+        matches!(&applied, SubmoduleOutcome::Updated { reference, to, .. }
+            if reference == "refs/tags/v1.2.0" && *to == eligible),
+        "{applied:?}"
+    );
+    assert_eq!(fixture.head(SUBMODULE), eligible);
+    assert_eq!(git(&dir, &["tag"]), "");
 }
 
 #[test]

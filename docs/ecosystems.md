@@ -148,7 +148,13 @@ For each submodule, depup checks the numbered tags that start with a four-digit 
 
 Both lightweight and annotated tags resolve to the commit they point to. This mode ignores the branch setting and skips the submodule if no remote tag matches.
 
-The waiting period applies to both modes, including dry runs. The default is one week. The global `age` setting, `--age`, `--no-age` and project minimum release age follow the same precedence as for dependencies. depup checks the resolved remote URL and commit, and the tag in tag mode, using the same dates and [age exemptions as Cargo Git dependencies](configuration.md#cargo-git-dependencies). It skips the submodule if it cannot verify the age or if the branch tip is too recent. For tags, depup tries the next lower version when a tag is too recent and checks up to 20 candidates.
+The waiting period applies to both modes, including dry runs. The default is one week. The global `age` setting, `--age`, `--no-age` and project minimum release age follow the same precedence as for dependencies. By default, depup checks the resolved remote URL and commit, and the tag in tag mode, using the same dates and [age exemptions as Cargo Git dependencies](configuration.md#cargo-git-dependencies). It skips the submodule if it cannot verify the age or if the branch tip is too recent. For tags, depup tries the next lower version when a tag is too recent and checks up to 20 candidates.
+
+With [`submodule_tag_age_fallback = true`](configuration.md#submodule-tags-without-a-github-release), depup can also check tags without a GitHub Release.
+
+- On GitHub, a published Release still counts toward the waiting period. Only a 404 from the tag’s Release lookup allows Git dates alone. API errors, drafts and missing or invalid dates in a returned Release cause depup to skip the submodule.
+- On other Git hosts, depup fetches the candidate tag into a temporary repository and checks the tag and commit IDs against the remote listing.
+- For an annotated tag, depup uses the later of the tagger and committer dates. A lightweight tag has no creation date, so depup uses the committer date. Neither date establishes when the tag was pushed.
 
 With `--submodule-tags`, pass `--max-change patch` or `--max-change minor` to limit the search to newer versions in the same minor or major series. An explicit `--max-change` (including `major`) requires one unambiguous version among remote tags pointing to the parent’s recorded commit. Without that option, the search is unrestricted by version, even if the global configuration sets `max_change`. Branch mode warns if you pass `--max-change`. Both modes warn if you explicitly request OSV options or `--include-pinned`, which do not apply to submodules.
 

@@ -22,6 +22,10 @@ The generated file looks like this:
 # Override per-run with --age <DURATION> or disable with --no-age.
 age = "1w"
 
+# For --submodule-tags only, trust Git dates when there is no GitHub Release.
+# Git dates can be backdated and may predate the push. Disabled by default.
+# submodule_tag_age_fallback = true
+
 # Check candidate versions against the OSV.dev vulnerability database
 # and prefer versions without known vulnerabilities (enabled by default).
 # Requires network access; on API errors depup keeps the original candidate.
@@ -57,6 +61,20 @@ A key that is missing from the file falls back to the built-in default (`age = "
 Updates that fix existing vulnerabilities may still be allowed under severity and count limits, even when an existing configuration file has no `osv_risk_tradeoff` key. See [Vulnerability Check](usage.md#vulnerability-check-osvdev) for the counting rules and baseline requirements.
 
 [GitHub Actions](ecosystems.md#github-actions) honors a global `patch` limit. To allow a new major, pass `--max-change major` on the command line. Publisher exemptions do not apply to workflow references.
+
+### Submodule tags without a GitHub Release
+
+To use Git dates for [submodule tags](ecosystems.md#git-submodules) without a GitHub Release, add this line **before the first table** in `~/.config/depup/config.toml`.
+
+```toml
+submodule_tag_age_fallback = true
+```
+
+The default is `false`. This setting applies to `--submodules --submodule-tags` across all projects. It keeps the configured waiting period and leaves branch tracking, Cargo Git dependencies, Swift and GitHub Actions unchanged.
+
+Git dates can be backdated. A lightweight tag created today on an old commit may qualify immediately. Enable this option only if you trust those dates.
+
+If the value has the wrong type, such as the string `"true"`, depup warns and disables only this option. In Rust, pass the result of `GlobalConfigFile::load()` to `Orchestrator::with_config_file` to apply the option. The existing `GlobalConfig` type handles shared settings only.
 
 ## Age Exemptions by Verified Publisher
 
