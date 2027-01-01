@@ -169,6 +169,8 @@ depup --github-actions --dry-run --diff
 depup --github-actions
 ```
 
+If you hit the GitHub API rate limit, set `GITHUB_TOKEN` or `GH_TOKEN` in your environment. For GitHub API requests, depup checks `GITHUB_TOKEN` first, then `GH_TOKEN`, skipping empty or whitespace-only values. If neither has a value, depup sends unauthenticated requests.
+
 See the [CLI examples](docs/cli-reference.md#examples) for more ways to select packages and set a cooldown.
 
 The following examples show output for Python and Tauri projects.

@@ -169,6 +169,8 @@ depup --github-actions --dry-run --diff
 depup --github-actions
 ```
 
+GitHub API のレート制限に達したら、環境変数 `GITHUB_TOKEN` または `GH_TOKEN` を設定してください。depup は GitHub API へのリクエスト時に `GITHUB_TOKEN`、`GH_TOKEN` の順に参照し、空文字や空白だけの値は読み飛ばします。どちらにも値がなければ、認証なしでリクエストを送ります。
+
 [CLI の使用例](docs/cli-reference.ja.md#使用例)では、更新対象の絞り込みや待機期間の指定も紹介しています。
 
 Python のプロジェクトと Tauri のプロジェクトでの出力例です。
